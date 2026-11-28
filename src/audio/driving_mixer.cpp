@@ -222,6 +222,13 @@ struct DrivingAudio::Impl {
         }
         return std::nullopt;
     }
+    std::optional<Found> find_vehicle_sample(std::string_view role, std::string_view name) const {
+        if (auto sample = find_by_name(role, name)) return sample;
+        // The snow2a bank uses alp-prefixed names for the ice skid slots.
+        if (name == "SFX_iceskidfront") return find_by_name(role, "SFX_alp_iceskidFront");
+        if (name == "SFX_iceskidback") return find_by_name(role, "SFX_alp_iceskidBack");
+        return std::nullopt;
+    }
     SampleInfo info_of(const Found& f) {
         const auto smp = sample_of(f);
         SampleInfo i;
@@ -390,7 +397,8 @@ void DrivingAudio::start_vehicle(const VehicleConfig& cfg) {
         const auto v = static_cast<VehicleVoice>(i);
         if (v == VehicleVoice::RoadNoise) continue;
         const VoiceSource src = voice_source(v, cfg.player_skids);
-        if (auto f = impl_->find_by_name(src.bank_role, src.name)) link.voice[i] = impl_->add_voice(*f, true, false).id;
+        if (auto f = impl_->find_vehicle_sample(src.bank_role, src.name))
+            link.voice[i] = impl_->add_voice(*f, true, false).id;
     }
     impl_->bind_road_noise(link);
 }

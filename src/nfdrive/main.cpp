@@ -359,7 +359,7 @@ int run(int argc, char** argv) {
         }
     };
     Run run{level, renderer, o.car};
-    const bool alpine_lighting = desc->viv == "MIS3";
+    const bool alpine_lighting = level.snow_track();
     SceneRenderer::Handle sky_handle{}, snow_underlay{};
     if (alpine_lighting) {
         renderer.set_key_light(level.key_light_direction(), level.key_light_colour());

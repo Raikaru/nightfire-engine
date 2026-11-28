@@ -266,7 +266,7 @@ Vec3 vec3_at(Bytes b, std::size_t off) { return {load<float>(b, off), load<float
 
 // ---------------------------------------------------------------------------------------------------
 
-TrackCollision TrackCollision::load(const CarpFile& carp) {
+TrackCollision TrackCollision::load(const CarpFile& carp, std::span<const std::size_t> inactive_instances) {
     const Directory dir(carp.file());
     const Record* cdat_head = dir.head("CDat");
     if (!cdat_head) throw FormatError("track has no CDat group");
@@ -308,6 +308,8 @@ TrackCollision TrackCollision::load(const CarpFile& carp) {
     constexpr std::string_view kPrefix = "CARP::";
     for (std::size_t i = 0; i < ci->count; ++i) {
         const Bytes rec = slice(instances, i * kInstanceBytes, kInstanceBytes);
+        const std::size_t map_instance = nf::load<std::uint16_t>(rec, 0x1A);
+        if (std::ranges::find(inactive_instances, map_instance) != inactive_instances.end()) continue;
         if (nf::load<std::uint16_t>(rec, 0x1E) != 0x7372)  // bytes 'r','s': the `sr` tag stored reversed
             throw FormatError("collision instance without article reference");
         const auto ref = reference.find(nf::load<std::uint16_t>(rec, 0x1C));

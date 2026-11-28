@@ -31,6 +31,8 @@ struct MovieScreen::Impl {
         return gamedir + "/MOVIES/30_FPS/" + name;
     }
 
+    bool present(media::MoviePlayer& player, const std::string& shot, long max_frames, bool mpc, bool audible);
+
     PadState menu_pad() {
         PadState s;
         const bool* k = SDL_GetKeyboardState(nullptr);
@@ -63,6 +65,23 @@ bool MovieScreen::play(std::uint32_t id, const std::string& shot, long max_frame
     }
     std::printf("movie %08X: %dx%d %.1fs%s\n", id, player.video().width, player.video().height,
                 player.video().duration, player.audio().present ? " +audio" : "");
+    return s.present(player, shot, max_frames, false, true);
+}
+
+bool MovieScreen::play_mpc(std::span<const std::uint8_t> bytes, bool audible, const std::string& shot, long max_frames) {
+    media::MoviePlayer player;
+    if (!player.open_mpc(bytes)) {
+        std::fprintf(stderr, "movie: %s (fallback transition)\n", player.error().c_str());
+        return false;
+    }
+    std::printf("driving movie: %dx%d %.2fs at %.3f fps%s\n", player.video().width, player.video().height,
+                player.video().duration, player.video().fps, player.audio().present ? " +audio" : "");
+    return impl_->present(player, shot, max_frames, true, audible);
+}
+
+bool MovieScreen::Impl::present(media::MoviePlayer& player, const std::string& shot,
+                                long max_frames, bool mpc, bool audible) {
+    auto& s = *this;
     if (s.music) s.music->pause_music(true);
     struct MusicResume {
         audio::AudioSystem* m;
@@ -87,7 +106,7 @@ bool MovieScreen::play(std::uint32_t id, const std::string& shot, long max_frame
     const SDL_AudioSpec spec{SDL_AUDIO_S16, player.audio().channels, player.audio().sample_rate};
     const double bytes_per_second = spec.freq * spec.channels * sizeof(std::int16_t);
     // Queue the decoded track before starting the device so video rendering never has to feed it.
-    if (!pcm.empty() && shot.empty() && audio_bytes <= std::numeric_limits<int>::max()) {
+    if (audible && !pcm.empty() && shot.empty() && audio_bytes <= std::numeric_limits<int>::max()) {
         audio.initialized = SDL_InitSubSystem(SDL_INIT_AUDIO);
         if (audio.initialized)
             audio.stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
@@ -103,6 +122,7 @@ bool MovieScreen::play(std::uint32_t id, const std::string& shot, long max_frame
     int previous_queued = int(audio.stream ? audio_bytes : 0);
     double last_audio_progress = 0.0;
     PadHistory hist;
+    hist.push(s.menu_pad());
     while (!done) {
         const double wall = double(SDL_GetTicksNS() - t0) * 1e-9;
         int queued = audio.stream ? SDL_GetAudioStreamQueued(audio.stream) : 0;
@@ -167,7 +187,8 @@ bool MovieScreen::play(std::uint32_t id, const std::string& shot, long max_frame
         if (!frame.rgba.empty()) {
             const ui::Layout layout = ui::Layout::from_canvas_width(s.ui.canvas_width());
             float movie_w = layout.width(), movie_h = layout.height();
-            const float movie_aspect = float(frame.width) / float(std::max(frame.height, 1)) * ui::kPssPixelAspect;
+            const float movie_aspect = mpc ? 4.0f / 3.0f
+                : float(frame.width) / float(std::max(frame.height, 1)) * ui::kPssPixelAspect;
             if (layout.width() * ui::kScreenXScale / layout.height() > movie_aspect)
                 movie_w = movie_h * movie_aspect / ui::kScreenXScale;
             else

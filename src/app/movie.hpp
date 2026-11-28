@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 
 #include "render/window.hpp"
@@ -37,6 +38,8 @@ public:
     // by the file) with the audio clock simulated, then saves the frame.
     // Returns false when the file is missing/unplayable (caller falls back).
     bool play(std::uint32_t id, const std::string& shot = {}, long max_frames = -1);
+    bool play_mpc(std::span<const std::uint8_t> bytes, bool audible,
+                  const std::string& shot = {}, long max_frames = -1);
 
 private:
     struct Impl;

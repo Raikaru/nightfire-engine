@@ -31,6 +31,8 @@ public:
     DrivingLevel(const std::filesystem::path& gamedir, const LevelDesc& desc, std::span<DetachedTrackMesh> detached = {});
 
     const LevelDesc& desc() const { return desc_; }
+    bool snow_track() const { return desc_.viv == "MIS3" || desc_.viv == "MIS4"; }
+    std::span<const std::size_t> inactive_track_instances() const;
     const CarpFile& carp() const { return *carp_; }
     const ElfImage& elf() const { return elf_; }
     const SceneMesh& track() const { return track_; }

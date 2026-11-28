@@ -25,12 +25,14 @@ struct DrivingHud {
     float damage01 = 0;            // 0 = pristine .. 1 = wreck
     SecondaryKind secondary = SecondaryKind::None;
     int secondary_ammo = 0;
+    bool machine_gun_selected = false;
     int gadget_smoke = 0, gadget_oil = 0, gadget_emp = 0, gadget_boost = 0, gadget_shield = 0;
     bool shielded = false, boosting = false;
     std::string objective;         // current objective line (SMissionManager objective text)
     std::string message;           // transient feed line (pickups, hits, warnings)
     float message_timer = 0;       // seconds left to show it
     float time_s = 0;              // mission clock
+    float time_remaining = 0;      // countdown in timed driving missions
     int lap = 1, laps = 1;         // race only
     int position = 1;              // race standing
     std::vector<HudBlip> blips;    // radar (capped by the filler)

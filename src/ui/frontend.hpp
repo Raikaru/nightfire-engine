@@ -86,6 +86,7 @@ struct MissionResults {
     std::uint32_t subtitle_label = 0;  // rank subtitle (label 0x2b), 0 = leave the script text
     std::string next_target_text;  // next rank target (label 0x168)
     std::uint32_t medal_sprite = 0;    // medal sprite hash (label 0x166), 0 = no medal
+    bool show_score = true;
     int bonus_kind = 0;            // Menu_SetLevelBonus kind the results awarded (P_NFBONUS chain)
     std::string bonus_text;        // P_NFBONUS bonus lines (label 0x1d0), empty = none
     bool leads_to_wingame = false;  // P_NFBONUS accept goes to P_WINGAME (else P_NFMAP)

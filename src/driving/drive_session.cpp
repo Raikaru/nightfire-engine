@@ -12,6 +12,9 @@ namespace {
 // separate parts (0x0D, 0x0E, 0x13); wheels are recognised by shape (see `is_wheel`).
 constexpr int kBodyPart = 0x00;
 constexpr int kVanquishExtraParts[] = {0x0D, 0x0E, 0x13};
+// The exterior bind poses also place the bonnet, boot lid, mirrors, front
+// grille, number plate and both exhausts. Keep the seats behind the glazing.
+constexpr int kVanquishExterior[] = {0, 3, 0x0a, 0x0b, 0x0e, 0x11, 0x12, 0x21, 0x28, 0x29};
 
 // A wheel part is a small, roughly round mesh centred on the model origin (wheel-local space): extents
 // about the wheel diameter in Y and Z, a tyre width in X.
@@ -116,7 +119,7 @@ static bool road_start(const CarpFile& carp, Vec3& pos, float& yaw) {
 
 DriveSession::DriveSession(DrivingLevel& level, const std::string& car)
     : car_(car),
-      collision_(TrackCollision::load(level.carp())),
+      collision_(TrackCollision::load(level.carp(), level.inactive_track_instances())),
       rays_(std::make_unique<Rays>(collision_)),
       camera_ini_(CameraIni::parse(level.read_text("data\\render\\camera.ini"))) {
     // Vehicle model.
@@ -130,7 +133,8 @@ DriveSession::DriveSession(DrivingLevel& level, const std::string& car)
     const CarpFile carp(model);
     const ElfImage elf = carp.load_elf();
     car_shapes_ = parse_ssh(level.read_file("data\\car\\model\\" + stem + ".ssh"));
-    auto parts = build_vehicle_parts(carp, elf, stem == "supersnow");
+    const bool vanquished = level.desc().viv == "MIS4";
+    auto parts = build_vehicle_parts(carp, elf, stem == "supersnow" || vanquished, vanquished);
     Vec3 lo{}, hi{};
     const bool vanquish = stem.rfind("vanquish", 0) == 0 && stem != "vanquishsub";
     int wheel_count = 0;
@@ -144,12 +148,31 @@ DriveSession::DriveSession(DrivingLevel& level, const std::string& car)
         }
     }
     if (body_.batches.empty()) throw FormatError("vehicle model " + stem + " has no body mesh");
-    if (vanquish)
+    if (vanquish && !vanquished)
         for (const VehiclePart& p : parts)
             for (int id : kVanquishExtraParts)
                 if (p.id == id) body_.batches.insert(body_.batches.end(), p.mesh.batches.begin(), p.mesh.batches.end());
     Vec3 half{};
     for (int a = 0; a < 3; ++a) body_center_[a] = (lo[a] + hi[a]) / 2, half[a] = (hi[a] - lo[a]) / 2;
+    if (vanquish && vanquished) {
+        std::erase_if(parts, [](const VehiclePart& part) {
+            return std::ranges::find(kVanquishExterior, part.id) == std::end(kVanquishExterior);
+        });
+        for (auto& part : parts)
+            if (part.id == 0x0e)
+                for (auto& batch : part.mesh.batches)
+                    if (batch.shape == "glsd") {
+                        // The original material selects its crack layer when
+                        // damaged. Render the intact pane for the opening pass.
+                        batch.shape = "glas";
+                        batch.translucent = true;
+                    }
+        SceneMesh assembled = build_bound_vehicle_body(carp, parts, 0x29);
+        if (!assembled.batches.empty()) {
+            body_ = std::move(assembled);
+            body_center_[1] += 0.70f;  // the exterior shell's offset in the Vanquish bind table
+        }
+    }
     if (kind_ == PlayerKind::Sled && stem == "supersnow") {
         const auto gun = std::ranges::find(parts, 0x0c, &VehiclePart::id);
         if (gun != parts.end()) mounted_gun_ = gun->mesh;
@@ -169,7 +192,6 @@ DriveSession::DriveSession(DrivingLevel& level, const std::string& car)
         Attributes::parse_flat(level.read_text("data\\tuning\\physics\\physical\\default.tun")));
     const VehicleParams params = VehicleParams::load(attrs);
     params_ = params;
-    wheel_radius_ = params.wheel_radius;
     if (kind_ == PlayerKind::Car) vehicle_ = std::make_unique<Vehicle>(params, globals, half);
     const float top_speed = params.gear_limit[5] > 0 ? params.gear_limit[5] : 60.0f;
     if (kind_ == PlayerKind::Sub) sub_ = std::make_unique<Submarine>(params, top_speed);
@@ -202,11 +224,8 @@ Mat4 DriveSession::body_matrix() const { return player_body_matrix(); }
 Mat4 DriveSession::wheel_matrix(int w) const {
     if (kind_ != PlayerKind::Car) return player_body_matrix();  // sleds/subs/flyers have no wheels
     const WheelPose& p = vehicle_->wheels()[w];
-    // Hub: the suspension attachment point (bottom of the body box), moved by the spring extension.
-    const Vec3 attach = vehicle_->body().axes().to_local(p.position - vehicle_->body().position());
-    const Vec3 hub{attach[0], attach[1] + wheel_radius_ - (vehicle_->params().spring_rest_length - p.compression), attach[2]};
     const Mat4 body_rot = vehicle_->model_matrix();   // body origin -> world (box centre)
-    Mat4 m = mul(body_rot, translation(hub));
+    Mat4 m = mul(body_rot, translation(vehicle_->wheel_hub(std::size_t(w))));
     if (w < 2) m = mul(m, rot_y(p.steer_angle));
     m = mul(m, rot_x(p.spin_phase * 6.2831853f));
     return m;

@@ -808,7 +808,7 @@ int run(int argc, char** argv) {
             }
             checkpoint = option->checkpoint;
         }
-        DriveSessionApp session(*ctx, window, ui, text, args.drive, args.car, cfg, args.mute, checkpoint);
+        DriveSessionApp session(*ctx, window, ui, text, args.drive, args.car, cfg, args.mute, checkpoint, menu_audio_ptr);
         if (!session.ready()) return 1;
         if (args.frames >= 0 || !args.shot.empty() || !args.inputs.empty()) {
             DriveHeadless h;
@@ -818,12 +818,17 @@ int run(int argc, char** argv) {
             session.run_headless(h);
             return 0;
         }
+        bool show_mission_select = false;
         while (true) {
             const DriveResult r = session.run_interactive();
             if (r.exit == DriveExit::Restart) continue;
+            if (r.exit == DriveExit::MissionSelect) {
+                args.first_page = kPageMissionSelect;
+                show_mission_select = true;
+            }
             break;
         }
-        return 0;
+        if (!show_mission_select) return 0;
     }
 
     // ---- full game loop: frontend -> session -> results -> frontend ----
@@ -1016,11 +1021,17 @@ int run(int argc, char** argv) {
             if (result.action == FrontendResult::Action::StartMission) {
                 // The mission map can also name a driving mission: launch it on the DRIVING side.
                 if (const auto* mission = driving::driving_mission_for_id(result.level_id)) {
-                    DriveSessionApp drive(*ctx, window, ui, text, std::string(mission->name), "", cfg, args.mute);
+                    AppConfig driving_cfg = cfg;
+                    driving_cfg.difficulty = std::clamp(result.difficulty - 1, 0, 2);
+                    DriveSessionApp drive(*ctx, window, ui, text, std::string(mission->name), "", driving_cfg,
+                                          args.mute, std::nullopt, menu_audio_ptr);
                     if (drive.ready()) {
                         while (true) {
                             const DriveResult dr = drive.run_interactive();
-                            if (dr.exit != DriveExit::Restart) break;
+                            if (dr.exit == DriveExit::Restart) continue;
+                            if (dr.exit == DriveExit::MissionSelect)
+                                continue_mission(SpResult{SpExit::MissionSelect}, result.difficulty);
+                            break;
                         }
                     }
                     continue;
@@ -1080,11 +1091,17 @@ int run(int argc, char** argv) {
         if ((chained & 0x0F000000) == 0x09000000) {
             const auto* mission = driving::driving_mission_for_id(chained);
             if (!mission) continue;
-            DriveSessionApp drive(*ctx, window, ui, text, std::string(mission->name), "", cfg, args.mute);
+            AppConfig driving_cfg = cfg;
+            driving_cfg.difficulty = std::clamp(pending_difficulty - 1, 0, 2);
+            DriveSessionApp drive(*ctx, window, ui, text, std::string(mission->name), "", driving_cfg,
+                                  args.mute, std::nullopt, menu_audio_ptr);
             if (!drive.ready()) continue;
             while (true) {
                 const DriveResult dr = drive.run_interactive();
-                if (dr.exit != DriveExit::Restart) break;
+                if (dr.exit == DriveExit::Restart) continue;
+                if (dr.exit == DriveExit::MissionSelect)
+                    continue_mission(SpResult{SpExit::MissionSelect}, pending_difficulty);
+                break;
             }
             continue;
         }

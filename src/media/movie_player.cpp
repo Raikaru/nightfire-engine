@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
+
+#include "assets/driving_audio.hpp"
 
 extern "C" {
 #include <libavformat/avformat.h>
@@ -126,6 +129,9 @@ bool extract_audio(const std::string& path, std::vector<std::int16_t>& out, int&
 
 struct MoviePlayer::Impl {
     AVFormatContext* format = nullptr;
+    AVIOContext* io = nullptr;
+    std::vector<std::uint8_t> mpc_video;
+    std::size_t mpc_position = 0, mpc_frames = 0;
     AVCodecContext* video_codec = nullptr;
     SwsContext* scaler = nullptr;
     AVFrame* decoded = nullptr;
@@ -145,6 +151,19 @@ struct MoviePlayer::Impl {
         if (packet) av_packet_free(&packet);
         if (video_codec) avcodec_free_context(&video_codec);
         if (format) avformat_close_input(&format);
+        if (io) {
+            av_freep(&io->buffer);
+            avio_context_free(&io);
+        }
+    }
+
+    static int read_mpc(void* opaque, std::uint8_t* buffer, int size) {
+        auto& s = *static_cast<Impl*>(opaque);
+        const auto count = std::min(std::size_t(size), s.mpc_video.size() - s.mpc_position);
+        if (!count) return AVERROR_EOF;
+        std::memcpy(buffer, s.mpc_video.data() + s.mpc_position, count);
+        s.mpc_position += count;
+        return int(count);
     }
 };
 
@@ -161,19 +180,15 @@ double MoviePlayer::audio_position() const {
     return double(s.audio.position) / double(s.audio.channels * s.audio.sample_rate);
 }
 
-bool MoviePlayer::open(const std::string& path) {
+bool MoviePlayer::open_video(const std::string& source) {
     Impl& s = *impl_;
-    if (avformat_open_input(&s.format, path.c_str(), nullptr, nullptr) != 0) {
-        s.error = "avformat cannot open " + path;
-        return false;
-    }
     if (avformat_find_stream_info(s.format, nullptr) < 0) {
-        s.error = "avformat cannot probe " + path;
+        s.error = "avformat cannot probe " + source;
         return false;
     }
     s.video_stream = av_find_best_stream(s.format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     if (s.video_stream < 0) {
-        s.error = "no video stream in " + path;
+        s.error = "no video stream in " + source;
         return false;
     }
     AVStream* stream = s.format->streams[s.video_stream];
@@ -191,7 +206,7 @@ bool MoviePlayer::open(const std::string& path) {
     s.time_base = av_q2d(stream->time_base);
     s.video_info.width = s.video_codec->width;
     s.video_info.height = s.video_codec->height;
-    if (stream->avg_frame_rate.num > 0 && stream->avg_frame_rate.den > 0)
+    if (!s.io && stream->avg_frame_rate.num > 0 && stream->avg_frame_rate.den > 0)
         s.video_info.fps = av_q2d(stream->avg_frame_rate);
     else if (stream->r_frame_rate.num > 0 && stream->r_frame_rate.den > 0)
         s.video_info.fps = av_q2d(stream->r_frame_rate);
@@ -202,18 +217,85 @@ bool MoviePlayer::open(const std::string& path) {
         s.error = "cannot allocate decode buffers";
         return false;
     }
-    // Audio is demuxed manually (libavformat skips Sony's private audio): failure just means silence.
+    return true;
+}
+
+void MoviePlayer::set_audio(std::vector<std::int16_t> pcm, int rate, int channels) {
+    Impl& s = *impl_;
+    s.audio.pcm = std::move(pcm);
+    s.audio.sample_rate = rate;
+    s.audio.channels = channels;
+    s.audio_info = {true, rate, channels, double(s.audio.pcm.size()) / double(channels * rate)};
+}
+
+bool MoviePlayer::open(const std::string& path) {
+    Impl& s = *impl_;
+    if (avformat_open_input(&s.format, path.c_str(), nullptr, nullptr) != 0) {
+        s.error = "avformat cannot open " + path;
+        return false;
+    }
+    if (!open_video(path)) return false;
+    // Sony private-stream packets carry PCM and are skipped by libavformat.
     std::vector<std::int16_t> pcm;
     int rate = 48000, channels = 2;
     std::string audio_error;
-    if (extract_audio(path, pcm, rate, channels, audio_error)) {
-        s.audio.pcm = std::move(pcm);
-        s.audio.sample_rate = rate;
-        s.audio.channels = channels;
-        s.audio_info.present = true;
-        s.audio_info.sample_rate = rate;
-        s.audio_info.channels = channels;
-        s.audio_info.duration = rate > 0 ? double(s.audio.pcm.size()) / double(channels * rate) : 0;
+    if (extract_audio(path, pcm, rate, channels, audio_error))
+        set_audio(std::move(pcm), rate, channels);
+    return true;
+}
+
+bool MoviePlayer::open_mpc(std::span<const std::uint8_t> container) {
+    Impl& s = *impl_;
+    std::vector<std::uint8_t> ea_audio;
+    std::size_t pictures = 0;
+    // The Criterion stream alternates MPCh MPEG-2 picture payloads with
+    // standard EA audio blocks. Both lengths include the eight-byte header.
+    while (container.size() >= 8) {
+        const auto size = read_le32(container.data() + 4);
+        if (size < 8 || size > container.size()) break;
+        const auto block = container.first(size);
+        const std::string_view tag(reinterpret_cast<const char*>(block.data()), 4);
+        if (tag == "MPCh") {
+            s.mpc_video.insert(s.mpc_video.end(), block.begin() + 8, block.end());
+            ++pictures;
+        } else if (tag == "SCHl" || tag == "SCCl" || tag == "SCDl" || tag == "SCEl") {
+            ea_audio.insert(ea_audio.end(), block.begin(), block.end());
+        } else {
+            break;
+        }
+        container = container.subspan(size);
+    }
+    if (!container.empty() || s.mpc_video.empty()) {
+        s.error = "invalid MPC chunk stream";
+        return false;
+    }
+
+    constexpr int kBufferSize = 32768;
+    auto* buffer = static_cast<std::uint8_t*>(av_malloc(kBufferSize));
+    if (buffer)
+        s.io = avio_alloc_context(buffer, kBufferSize, 0, &s, &Impl::read_mpc, nullptr, nullptr);
+    if (!s.io) av_free(buffer);
+    s.format = avformat_alloc_context();
+    if (!s.io || !s.format) {
+        s.error = "cannot allocate MPC video input";
+        return false;
+    }
+    s.format->pb = s.io;
+    s.format->flags |= AVFMT_FLAG_CUSTOM_IO;
+    const auto* mpeg = av_find_input_format("mpegvideo");
+    if (!mpeg || avformat_open_input(&s.format, nullptr, mpeg, nullptr) < 0) {
+        s.error = "avformat cannot open MPC video";
+        return false;
+    }
+    if (!open_video("MPC")) return false;
+    s.video_info.duration = double(pictures) / s.video_info.fps;
+    if (!ea_audio.empty()) {
+        try {
+            const EaStream track(std::move(ea_audio));
+            set_audio(track.decode_all(), int(track.info().sample_rate), int(track.info().channels));
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "movie: MPC audio: %s\n", e.what());
+        }
     }
     return true;
 }
@@ -261,9 +343,13 @@ bool MoviePlayer::next_video(MovieFrame& frame) {
     const int stride[1] = {frame.width * 4};
     sws_scale(s.scaler, s.decoded->data, s.decoded->linesize, 0, s.decoded->height, dst, stride);
     // libswscale writes RGBA (R first); our pixels keep R in the low byte on little-endian.
-    frame.pts = s.decoded->best_effort_timestamp == AV_NOPTS_VALUE
+    if (s.io) {
+        frame.pts = double(s.mpc_frames++) / s.video_info.fps;
+    } else {
+        frame.pts = s.decoded->best_effort_timestamp == AV_NOPTS_VALUE
                     ? 0
                     : double(s.decoded->best_effort_timestamp) * s.time_base;
+    }
     return true;
 }
 

@@ -38,7 +38,8 @@ public:
     static constexpr Vec3 kGateCenter{1637.73f, -170.45f, 278.61f};
     static constexpr Vec3 kGratePosition{916.941f, -92.586f, 134.562f};
     static constexpr std::string_view kSpeech[] = {
-        "sno_r_bond_1.asf", "sno_r_zoe_10a.asf", "sno_r_zoe_10b.asf", "chicken.asf", "gateclose.asf", "007logo.asf", "bridgeblow.asf", "chalet.asf",
+        "sno_r_bond_1.asf", "sno_r_zoe_10a.asf", "sno_r_zoe_10b.asf", "chicken.asf", "gateclose.asf",
+        "007logo.asf", "bridgeblow.asf", "chalet.asf", "snowcave.asf", "sno_r_bond_10.asf",
     };
 
     struct Guard {
@@ -74,6 +75,16 @@ public:
         float scale;
     };
 
+    struct ChaletGuest {
+        Vec3 position, retreat;
+        float yaw;
+        float step_distance = 0;
+        bool startled = false;
+    };
+    const auto& chalet_guests() const { return chalet_guests_; }
+    float chalet_rail_age(std::size_t rail) const { return clock_ - chalet_rail_at_[rail]; }
+    bool chalet_rail_broken(std::size_t rail) const { return chalet_rail_at_[rail] >= 0; }
+
     AlpineEscape(DriveSession& session, const CarpFile& carp, const MissionData& data, const TrackRenderExtras& extras,
                  AlpineCheckpoint checkpoint = AlpineCheckpoint::Garage);
 
@@ -102,7 +113,7 @@ public:
     bool exterior() const {
         return timer_cut() || garage_blast_cut() || stage_ == Stage::RoadCut ||
                stage_ == Stage::HeadOn || stage_ == Stage::GateCut || stage_ == Stage::BridgeCut ||
-               stage_ == Stage::ChaletExit;
+               stage_ == Stage::ChaletExit || stage_ == Stage::CaveJump || trail_end();
     }
     bool checkpoint() const { return passed_opening_; }
     bool in_chalet() const { return stage_ == Stage::ChaletInterior; }
@@ -130,6 +141,8 @@ public:
     bool armor() const { return armor_; }
     float armor_points() const { return armor_points_; }
     bool took_damage() const { return took_damage_; }
+    unsigned shots_fired() const { return shots_fired_; }
+    unsigned weapon_hits() const { return weapon_hits_; }
     const char* objective() const;
 
 private:
@@ -140,7 +153,8 @@ private:
 
     enum class Stage {
         Garage, Escape, RoadCut, Chase, Pursuit, HeadOn, ForestRun, GateCut,
-        GateApproach, GateHold, GateClear, BridgeCut, Ravine, ChaletInterior, ChaletExit, ChaletChase, TrailEnd
+        GateApproach, GateHold, GateClear, BridgeCut, Ravine, ChaletInterior, ChaletExit, ChaletChase,
+        CaveJump, TrailEnd
     };
 
     struct ScenePath {
@@ -156,6 +170,8 @@ private:
     void begin_chalet_chase(std::size_t route_point);
     void advance_bridge(DriveSession& session);
     void advance_chalet(DriveSession& session);
+    void update_chalet(const DriveSession& session, std::vector<SoundEvent>& sounds);
+    Vec3 sample_chase(float distance) const;
     void follow_scene_sled(DriveSession& session, const Mat4& pose, float height_offset);
     void update_helicopter();
     float tick_helicopter_attack(const DriveSession& session, std::vector<SoundEvent>& sounds);
@@ -190,6 +206,7 @@ private:
     float door_lift_ = 0, exit_door_lift_ = 0;
     float speed_ = 0, heading_ = 1.079f;
     float turn_rate_ = 0;
+    unsigned shots_fired_ = 0, weapon_hits_ = 0;
     float course_y_, heave_speed_ = 0;
     float chase_distance_ = 0;
     std::size_t opening_end_ = 0;
@@ -200,8 +217,21 @@ private:
     ScenePath bridge_camera_, bridge_sled_, bridge_heli_, ravine_heli_;
     ScenePath chalet_interior_, chalet_exit_sled_, chalet_exit_camera_, chalet_reverse_camera_;
     ScenePath chalet_pursuer_path_, chalet_heli_, post_chalet_heli_;
+    ScenePath cave_sled_, cave_camera_, cave_heli_;
     std::size_t chalet_entry_ = 0, chalet_rejoin_ = 0, chalet_pursuer_ = 0;
+    std::size_t lower_forest_ = 0;
+    std::size_t chalet_runout_ = 0;
     float chalet_door_at_ = -1, chalet_window_at_ = -1;
+    float chalet_rail_at_[2]{-1, -1};
+    Trigger chalet_speech_{}, chalet_mix_{};
+    bool chalet_spoke_ = false, chalet_mix_started_ = false;
+    // Stand near the lodge furniture and retreat toward the sides of the room.
+    std::array<ChaletGuest, 4> chalet_guests_{{
+        {{1853.0f, -237.28f, 32.6f}, {1855.2f, -237.28f, 33.4f}, -1.2f},
+        {{1859.3f, -237.28f, 23.9f}, {1858.1f, -237.28f, 21.8f}, 0.7f},
+        {{1868.3f, -241.78f, 12.8f}, {1869.5f, -241.78f, 9.6f}, -0.8f},
+        {{1873.0f, -241.78f, 14.6f}, {1875.7f, -241.78f, 16.2f}, -1.8f},
+    }};
     std::optional<Mat4> helicopter_;
     float bridge_destroyed_at_ = -1;
     float helicopter_attack_at_ = 0;

@@ -13,11 +13,14 @@
 #include "ui/renderer.hpp"
 #include "ui/text.hpp"
 
+namespace nf::audio { class AudioSystem; }
+
 namespace nf::app {
 
 enum class DriveExit {
     QuitToMenu,
     Restart,
+    MissionSelect,
 };
 
 struct DriveResult {
@@ -36,7 +39,8 @@ class DriveSessionApp {
 public:
     DriveSessionApp(AppContext& ctx, Window& window, ui::Renderer& ui, ui::TextRenderer& text,
                     const std::string& level, const std::string& car, const AppConfig& cfg, bool mute = false,
-                    std::optional<driving::AlpineCheckpoint> checkpoint = std::nullopt);
+                    std::optional<driving::AlpineCheckpoint> checkpoint = std::nullopt,
+                    audio::AudioSystem* menu_audio = nullptr);
     ~DriveSessionApp();
 
     DriveSessionApp(const DriveSessionApp&) = delete;

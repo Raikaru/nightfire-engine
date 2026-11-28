@@ -25,9 +25,12 @@ constexpr float kHeadOnSeconds = 3.4f;
 constexpr float kGateCutSeconds = 3.8f;
 constexpr float kSceneFps = 30.0f;
 constexpr float kChaletInteriorFps = 15.0f;
-constexpr float kChaletExitCameraFps = 50.0f;
 constexpr float kChaletExitFrame = 72.0f;
+constexpr float kChaletReverseFrame = 200.0f;
 constexpr float kChaletReverseSeconds = 3.8f;
+constexpr int kChaletSpeechElement = 178;
+constexpr int kChaletMixElement = 179;
+constexpr Vec3 kChaletRails[] = {{1861.463f, -236.707f, 24.018f}, {1882.946f, -241.196f, 1.224f}};
 constexpr float kBridgeFireFrame = 188.0f;
 constexpr float kBridgeBlastFrame = 214.0f;
 constexpr float kStrafeTravel = 0.25f;
@@ -137,7 +140,7 @@ Mat4 AlpineEscape::ScenePath::pose(float frame) const {
 AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const MissionData& data,
                            const TrackRenderExtras& extras, AlpineCheckpoint checkpoint)
     : course_y_(kGarageStart[1] - Snowmobile::kRideHeight) {
-    if (data.route.size() < 143) throw FormatError("MIS3 opening route is incomplete");
+    if (data.route.size() < 256) throw FormatError("MIS3 snowmobile route is incomplete");
     session.sled().set_scripted_pose(kGarageStart, heading_, 0);
     // rn 128 onward runs out through the garage and across the compound. The
     // stock road cut takes over at the first collision path, before rn 143.
@@ -185,25 +188,38 @@ AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const Mi
     chalet_reverse_camera_ = ScenePath::load(carp, "path_ChaletExitCamera2");
     chalet_pursuer_path_ = ScenePath::load(carp, "path_EnemyPathChalet");
     chalet_heli_ = ScenePath::load(carp, "path_HeliChalet");
+    if (const auto event = std::ranges::find(data.triggers, kChaletSpeechElement, &Trigger::element);
+        event != data.triggers.end())
+        chalet_speech_ = *event;
+    if (const auto event = std::ranges::find(data.triggers, kChaletMixElement, &Trigger::element);
+        event != data.triggers.end())
+        chalet_mix_ = *event;
     post_chalet_heli_ = ScenePath::load(carp, "path_PostChaletHeli");
+    cave_sled_ = ScenePath::load(carp, "path_cavejump");
+    cave_camera_ = ScenePath::load(carp, "path_CaveJumpCamera");
+    cave_heli_ = ScenePath::load(carp, "path_HeliCaveJump");
     const Vec3 entry = chalet_interior_.positions.front().value;
     chase_path_.push_back(entry - kUp * (0.48f + Snowmobile::kRideHeight));
     chalet_entry_ = chase_path_.size();
 
     // The cut leaves the sled on the first bend beyond the lodge. Keep the
     // preceding route points so the pursuing sled can follow the same trail.
-    chase_path_.insert(chase_path_.end(), data.route.begin() + 92, data.route.begin() + 93);
+    chalet_runout_ = chase_path_.size();
+    chase_path_.push_back(chalet_exit_sled_.positions.back().value - kUp * (0.48f + Snowmobile::kRideHeight));
+    chase_path_.push_back(data.route[92]);
     chase_path_.insert(chase_path_.end(), data.route.begin() + 94, data.route.begin() + 98);
     chase_path_.push_back({1928.2f, -251.0f, -39.5f});
     chalet_rejoin_ = chase_path_.size() - 1;
     chase_path_.insert(chase_path_.end(), data.route.begin() + 98, data.route.begin() + 109);
-    // The stock first-person chase keeps going past the authored main road
-    // nodes. These last points follow the stock replay to the lower forest bend.
+    // Join the separately indexed road branch below the lodge.
     chase_path_.insert(chase_path_.end(), {
         {1992.0f, -274.4f, -215.2f}, {2001.7f, -277.2f, -229.2f},
         {2013.4f, -279.4f, -241.9f}, {2025.6f, -281.1f, -253.4f},
         {2039.2f, -284.6f, -261.7f}, {2059.9f, -288.8f, -267.6f},
     });
+    lower_forest_ = chase_path_.size() - 2;
+    chase_path_.insert(chase_path_.end(), data.route.begin() + 241, data.route.begin() + 255);
+    chase_path_.push_back(cave_sled_.positions.front().value - kUp * Snowmobile::kRideHeight);
     chase_distances_.push_back(0.0f);
     for (std::size_t i = 1; i < chase_path_.size(); ++i) {
         const Vec3 delta = chase_path_[i] - chase_path_[i - 1];
@@ -289,11 +305,13 @@ void AlpineEscape::start_at(DriveSession& session, AlpineCheckpoint checkpoint) 
         stage_time_ = (chase_distances_[point] - chase_distances_[bridge_entry_]) / 23.0f;
         helicopter_attack_at_ = clock_ + 1.2f;
     } else if (checkpoint == AlpineCheckpoint::Pursuit || checkpoint == AlpineCheckpoint::LowerForest) {
-        point = checkpoint == AlpineCheckpoint::Pursuit ? chalet_rejoin_ : chase_path_.size() - 2;
+        point = checkpoint == AlpineCheckpoint::Pursuit ? chalet_rejoin_ : lower_forest_;
         begin_chalet_chase(point);
         stage_time_ = (chase_distances_[point] - chase_distances_[chalet_rejoin_]) / 23.0f;
         chalet_door_at_ = chalet_window_at_ = clock_ - 10.0f;
     }
+    if (chalet_chase())
+        std::ranges::fill(chalet_rail_at_, clock_ - 10.0f);
     if (checkpoint == AlpineCheckpoint::Chalet || chalet_chase()) {
         bridge_destroyed_at_ = clock_ - 10.0f;
         ravine_armor_collected_ = true;
@@ -342,6 +360,15 @@ void AlpineEscape::advance_driver(DriveSession& session) {
         }
     }
     if (stage_ == Stage::TrailEnd) return;
+    if (stage_ == Stage::CaveJump) {
+        const float frame = stage_time_ * kSceneFps;
+        follow_scene_sled(session, cave_sled_.pose(frame), 0.0f);
+        if (frame >= cave_camera_.end_frame()) {
+            stage_ = Stage::TrailEnd;
+            speed_ = 0;
+        }
+        return;
+    }
     if (stage_ == Stage::BridgeCut) {
         advance_bridge(session);
         return;
@@ -380,7 +407,7 @@ void AlpineEscape::advance_driver(DriveSession& session) {
     const float target_speed = (stage_ == Stage::Ravine || chalet_chase()) ? 23.0f
         : stage_ == Stage::HeadOn || approach ? 8.0f
         : stage_ == Stage::Escape && !cut ? 15.0f : 19.0f;
-    const bool stopping = (approach && waypoint_ == gate_stop_) || (chalet_chase() && waypoint_ + 1 == path.size());
+    const bool stopping = approach && waypoint_ == gate_stop_;
     const float brake_speed = stopping ? std::max(2.0f, std::sqrt(15.0f * length(path[waypoint_] - p))) : target_speed;
     const float desired_speed = std::min(target_speed, brake_speed);
     speed_ += std::clamp(desired_speed - speed_, -9.0f * kStep, 8.0f * kStep);
@@ -461,9 +488,9 @@ void AlpineEscape::advance_driver(DriveSession& session) {
         follow_ground(session, first + kUp * Snowmobile::kRideHeight);
         lock_.reset();
     } else {
-        stage_ = Stage::TrailEnd;
-        speed_ = 0;
-        session.sled().set_scripted_pose(session.player_position(), heading_, 0, sled_up_);
+        stage_ = Stage::CaveJump;
+        stage_time_ = 0;
+        lock_.reset();
     }
 }
 
@@ -496,8 +523,18 @@ void AlpineEscape::follow_scene_sled(DriveSession& session, const Mat4& pose, fl
 
 void AlpineEscape::advance_chalet(DriveSession& session) {
     if (in_chalet()) {
-        const float frame = stage_time_ * kChaletInteriorFps;
-        follow_scene_sled(session, chalet_interior_.pose(frame), 0.48f);
+        const float frame = std::min(stage_time_ * kChaletInteriorFps, kChaletExitFrame);
+        Mat4 pose = chalet_interior_.pose(frame);
+        // Join the independent tracks during the last part of the drop.
+        // Their endpoints are a little over a metre apart.
+        if (frame > kChaletExitFrame - 6.0f) {
+            const float t = (frame - (kChaletExitFrame - 6.0f)) / 6.0f;
+            const Mat4 end = chalet_interior_.pose(kChaletExitFrame);
+            const Vec3& start = chalet_exit_sled_.positions.front().value;
+            for (int axis = 0; axis < 3; ++axis)
+                pose[12 + axis] += (start[axis] - end[12 + axis]) * t * t * (3.0f - 2.0f * t);
+        }
+        follow_scene_sled(session, pose, 0.48f);
         if (frame >= kChaletExitFrame) {
             stage_ = Stage::ChaletExit;
             stage_time_ = 0;
@@ -506,27 +543,70 @@ void AlpineEscape::advance_chalet(DriveSession& session) {
         return;
     }
 
-    const float reverse_shot = chalet_exit_camera_.end_frame() / kChaletExitCameraFps;
-    const float frame = stage_time_ * kChaletExitCameraFps;
-    if (stage_time_ <= reverse_shot) {
+    const float reverse_shot = kChaletReverseFrame / kSceneFps;
+    const float frame = stage_time_ * kSceneFps;
+    if (frame <= kChaletReverseFrame) {
         follow_scene_sled(session, chalet_exit_sled_.pose(frame), 0.48f);
         return;
     }
 
-    // The second camera watches the pursuer cross the snow. Under that cut
-    // Zoe is already driving toward the point where Bond gets control back.
-    const Vec3 start = chalet_exit_sled_.positions.back().value - kUp * 0.48f;
+    // Accelerate from the landed pose along the adjoining road branch while
+    // the reverse angle watches the pursuit.
     const float elapsed = stage_time_ - reverse_shot;
     const float t = std::clamp(elapsed / kChaletReverseSeconds, 0.0f, 1.0f);
-    const Vec3 end = chase_path_[chalet_rejoin_] + kUp * Snowmobile::kRideHeight;
-    const Vec3 position = start + (end - start) * t;
-    heading_ = yaw_to(end - start);
-    turn_rate_ = 0;
-    course_y_ = position[1] - Snowmobile::kRideHeight;
-    follow_ground(session, position);
+    const float start = chase_distances_[chalet_runout_], end = chase_distances_[chalet_rejoin_];
+    const float distance = start + (end - start) * t * t;
+    const Vec3 position = sample_chase(distance);
+    const Vec3 tangent = sample_chase(distance + 3.0f) - sample_chase(std::max(start, distance - 2.0f));
+    turn_sled(yaw_to(tangent), heading_, turn_rate_);
+    speed_ = 2.0f * t * (end - start) / kChaletReverseSeconds;
+    course_y_ = position[1];
+    follow_ground(session, {position[0], session.player_position()[1], position[2]});
     if (t < 1.0f) return;
 
     begin_chalet_chase(chalet_rejoin_);
+}
+
+void AlpineEscape::update_chalet(const DriveSession& session, std::vector<SoundEvent>& sounds) {
+    const Vec3 sled = session.player_position();
+    if (in_chalet()) {
+        if (!chalet_door_broken()) {
+            chalet_door_at_ = clock_;
+            sounds.push_back({"SFX_WoodStruct2", kChaletDoor, 1.0f});
+        }
+        if (!chalet_spoke_ && length(sled - chalet_speech_.pos) < chalet_speech_.radius) {
+            chalet_spoke_ = true;
+            sounds.push_back({std::string(kSpeech[9]), {}, 1.0f, true});
+        }
+        if (!chalet_mix_started_ && length(sled - chalet_mix_.pos) < chalet_mix_.radius) {
+            chalet_mix_started_ = true;
+            sounds.push_back({std::string(kSpeech[7]), {}, 0.93f, true});
+        }
+    }
+    if (stage_ == Stage::ChaletExit && !chalet_window_broken() && sled[0] > kChaletWindow[0]) {
+        chalet_window_at_ = clock_;
+        sounds.push_back({"SFX_GlassShatter2", kChaletWindow, 1.0f});
+    }
+    for (std::size_t i = 0; i < std::size(kChaletRails); ++i) {
+        if ((i == 0 ? in_chalet() : stage_ == Stage::ChaletExit) && !chalet_rail_broken(i) &&
+            sled[0] - sled[2] >= kChaletRails[i][0] - kChaletRails[i][2] - 0.8f) {
+            chalet_rail_at_[i] = clock_;
+            sounds.push_back({"SFX_WoodStruct1", kChaletRails[i], 0.85f});
+        }
+    }
+    if (!in_chalet() && stage_ != Stage::ChaletExit) return;
+    for (auto& guest : chalet_guests_) {
+        const Vec3 offset = sled - guest.position;
+        if (!guest.startled && std::abs(offset[1]) < 2.4f && length(offset) < 8.0f)
+            guest.startled = true;
+        if (!guest.startled) continue;
+        Vec3 travel = guest.retreat - guest.position;
+        travel[1] = 0;
+        guest.step_distance = std::min(length(travel), 3.65f * kStep);
+        if (guest.step_distance <= 0.001f) continue;
+        guest.position += unit(travel) * guest.step_distance;
+        guest.yaw = yaw_to(travel);
+    }
 }
 
 void AlpineEscape::begin_chalet_chase(std::size_t route_point) {
@@ -551,7 +631,9 @@ void AlpineEscape::update_helicopter() {
         helicopter_ = chalet_heli_.pose(stage_ == Stage::ChaletExit ? stage_time_ * kSceneFps : 0.0f);
     } else if (chalet_chase()) {
         helicopter_ = post_chalet_heli_.pose(stage_time_ * kSceneFps);
-    } else if (!trail_end()) {
+    } else if (stage_ == Stage::CaveJump || trail_end()) {
+        helicopter_ = cave_heli_.pose(stage_time_ * kSceneFps);
+    } else {
         helicopter_.reset();
     }
 }
@@ -656,10 +738,17 @@ void AlpineEscape::update_camera(const DriveSession& session) {
         camera_.target = pos * 0.16f + kGarageBlast * 0.84f;
         return;
     }
+    if (stage_ == Stage::CaveJump || trail_end()) {
+        const Mat4 pose = cave_camera_.pose(stage_time_ * kSceneFps);
+        camera_.eye = {pose[12], pose[13], pose[14]};
+        camera_.target = camera_.eye + Vec3{pose[0], pose[1], pose[2]};
+        camera_.up = {pose[4], pose[5], pose[6]};
+        return;
+    }
     if (stage_ == Stage::ChaletExit) {
-        const float frame = stage_time_ * kChaletExitCameraFps;
-        const Mat4 pose = frame <= chalet_exit_camera_.end_frame() ? chalet_exit_camera_.pose(frame)
-            : chalet_reverse_camera_.pose(frame - chalet_exit_camera_.end_frame());
+        const float frame = stage_time_ * kSceneFps;
+        const Mat4 pose = frame <= kChaletReverseFrame ? chalet_exit_camera_.pose(frame)
+            : chalet_reverse_camera_.pose(frame - kChaletReverseFrame);
         camera_.eye = {pose[12], pose[13], pose[14]};
         camera_.target = camera_.eye + Vec3{pose[0], pose[1], pose[2]};
         camera_.up = {pose[4], pose[5], pose[6]};
@@ -721,19 +810,20 @@ bool AlpineEscape::visible(const DriveSession& session, const Vec3& target) cons
     return !session.collision().segment_hit(camera_.eye, target, hit) || hit.t > 0.985f;
 }
 
+Vec3 AlpineEscape::sample_chase(float distance) const {
+    distance = std::clamp(distance, 0.0f, chase_distances_.back());
+    const auto it = std::ranges::upper_bound(chase_distances_, distance);
+    const std::size_t i = std::clamp<std::size_t>(it - chase_distances_.begin(), 1, chase_path_.size() - 1);
+    const float span = std::max(0.01f, chase_distances_[i] - chase_distances_[i - 1]);
+    return chase_path_[i - 1] + (chase_path_[i] - chase_path_[i - 1]) * ((distance - chase_distances_[i - 1]) / span);
+}
+
 void AlpineEscape::place_sled(Guard& guard, const DriveSession& session, float distance, float lane,
                               bool oncoming, bool was_active) {
-    const auto sample = [&](float d) {
-        d = std::clamp(d, 0.0f, chase_distances_.back());
-        const auto it = std::ranges::upper_bound(chase_distances_, d);
-        const std::size_t i = std::clamp<std::size_t>(it - chase_distances_.begin(), 1, chase_path_.size() - 1);
-        const float span = std::max(0.01f, chase_distances_[i] - chase_distances_[i - 1]);
-        return chase_path_[i - 1] + (chase_path_[i] - chase_path_[i - 1]) * ((d - chase_distances_[i - 1]) / span);
-    };
     distance = std::clamp(distance, 0.0f, chase_distances_.back());
-    const Vec3 delta = sample(distance + 4.0f) - sample(distance - 4.0f);
+    const Vec3 delta = sample_chase(distance + 4.0f) - sample_chase(distance - 4.0f);
     const Vec3 forward = unit(Vec3{delta[0], 0, delta[2]});
-    guard.position = sample(distance) + cross(kUp, forward) * lane;
+    guard.position = sample_chase(distance) + cross(kUp, forward) * lane;
     GroundHit ground;
     if (session.collision().ground_below(guard.position + kUp * 1.6f, ground) &&
         std::abs(ground.point[1] - guard.position[1]) <= 2.4f)
@@ -970,6 +1060,7 @@ void AlpineEscape::tick_gun(const PadState& pad, const DriveSession& session, st
             return;
         }
         --grenade_ammo_;
+        ++shots_fired_;
         grenade_ = {.pos=camera_.eye + firing * 1.25f, .vel=firing * 36.0f + kUp * 1.7f, .life=2.0f};
         sounds.push_back({"SFX_grenadefire", camera_.eye, 0.85f});
         return;
@@ -980,6 +1071,7 @@ void AlpineEscape::tick_gun(const PadState& pad, const DriveSession& session, st
         return;
     }
     --ammo_;
+    ++shots_fired_;
     shot_seconds_ = 0.055f;
     sounds.push_back({"SFX_sno_snomachFire", camera_.eye, 0.85f});
     shot_end_ = camera_.eye + firing * kAimRange;
@@ -1005,6 +1097,7 @@ void AlpineEscape::tick_gun(const PadState& pad, const DriveSession& session, st
         shot_end_ = camera_.eye + firing * nearest;
         detonate(*barrel, session, sounds);
     } else if (victim) {
+        ++weapon_hits_;
         shot_end_ = camera_.eye + firing * guard_distance;
         damage_guard(*victim, 12.0f, firing * 2.5f + kUp * 0.85f, sounds);
     }
@@ -1051,14 +1144,7 @@ float AlpineEscape::tick(const PadState& pad, DriveSession& session, std::vector
     token_notice_ = std::max(0.0f, token_notice_ - kStep);
     advance_driver(session);
     update_helicopter();
-    if (in_chalet() && !chalet_door_broken()) {
-        chalet_door_at_ = clock_;
-        sounds.push_back({"SFX_WoodStruct2", kChaletDoor, 1.0f});
-    }
-    if (stage_ == Stage::ChaletExit && !chalet_window_broken() && session.player_position()[0] > kChaletWindow[0]) {
-        chalet_window_at_ = clock_;
-        sounds.push_back({"SFX_GlassShatter2", kChaletWindow, 1.0f});
-    }
+    update_chalet(session, sounds);
     if (stage_ == Stage::BridgeCut && stage_time_ * kSceneFps >= kBridgeFireFrame &&
         (stage_time_ - kStep) * kSceneFps < kBridgeFireFrame) {
         if (const auto rocket = bridge_rocket()) sounds.push_back({"SFX_RocketFire", *rocket, 1.0f});
@@ -1107,8 +1193,8 @@ float AlpineEscape::tick(const PadState& pad, DriveSession& session, std::vector
             sounds.push_back({std::string(kSpeech[4]), {}, 0.93f, true});
         else if (stage_ == Stage::BridgeCut)
             sounds.push_back({std::string(kSpeech[6]), {}, 0.93f, true});
-        else if (stage_ == Stage::ChaletExit)
-            sounds.push_back({std::string(kSpeech[7]), {}, 0.93f, true});
+        else if (stage_ == Stage::CaveJump)
+            sounds.push_back({std::string(kSpeech[8]), {}, 0.93f, true});
     }
     update_camera(session);
     if (pursuing_helicopter() && !ravine_armor_collected_ &&

@@ -28,7 +28,7 @@ constexpr std::uint32_t kDsPages[4] = {0x4000003A, 0x4000003B, 0x4000003C, 0x400
 constexpr std::uint32_t kDsRecordsSelector = 0x10000174;
 // P_NFRESULTS labels.
 constexpr std::uint32_t kScoreLine = 0x10000167, kNameLine = 0x100001D1, kSubLine = 0x1000002B,
-                        kNextLine = 0x10000168, kMedalPic = 0x10000166;
+                        kNextLine = 0x10000168, kMedalPic = 0x10000166, kScoreCaption = 0x10000001;
 // P_NFSTATS list.
 constexpr std::uint32_t kStatsList = 0x10000022;
 // P_NFBONUS labels.
@@ -180,10 +180,17 @@ bool Frontend::Impl::p_ds_rewards(ui::Control&, const ui::Msg& m) {
 // (P_NFBONUS) when the mission awarded one, else reports MissionDone for the game to continue.
 bool Frontend::Impl::p_nf_results(ui::Control&, const ui::Msg& m) {
     if (m.type == kPageShown) {
-        if (!mission_results.score_text.empty()) set_text(kScoreLine, mission_results.score_text);
+        if (mission_results.show_score) {
+            if (!mission_results.score_text.empty()) set_text(kScoreLine, mission_results.score_text);
+            if (!mission_results.next_target_text.empty()) set_text(kNextLine, mission_results.next_target_text);
+        } else {
+            send(kScoreCaption, kSetFlags, 1);
+            send(kSubLine, kSetFlags, 1);
+            send(kScoreLine, kSetFlags, 1);
+            send(kNextLine, kSetFlags, 1);
+        }
         if (!mission_results.name_line.empty()) set_text(kNameLine, mission_results.name_line);
         if (mission_results.subtitle_label) set_label(kSubLine, mission_results.subtitle_label);
-        if (!mission_results.next_target_text.empty()) set_text(kNextLine, mission_results.next_target_text);
         if (mission_results.medal_sprite) send(kMedalPic, kSetSprite, mission_results.medal_sprite, 0);
     } else if (m.type == kAccept) {
         if (mission_results.bonus_kind != 0)

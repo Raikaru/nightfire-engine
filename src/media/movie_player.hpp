@@ -39,6 +39,8 @@ public:
 
     // Opens path (a .PSS file). Returns false with describe() set on failure.
     bool open(const std::string& path);
+    // Opens an archived Criterion MPC stream with MPEG-2 video and EA audio blocks.
+    bool open_mpc(std::span<const std::uint8_t> container);
     const std::string& error() const;
     const MovieVideoInfo& video() const;
     const MovieAudioInfo& audio() const;
@@ -52,6 +54,8 @@ public:
     double audio_position() const;  // seconds consumed so far
 
 private:
+    bool open_video(const std::string& source);
+    void set_audio(std::vector<std::int16_t> pcm, int rate, int channels);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

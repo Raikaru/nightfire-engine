@@ -1,7 +1,7 @@
 // Single-player ACTION session: build, tick, draw, pause and end-mission.
 #include "app/session_sp.hpp"
 
-#include "app/menu_music.hpp"
+#include "app/campaign_results.hpp"
 #include "app/movie.hpp"
 
 #include <SDL3/SDL.h>
@@ -16,7 +16,6 @@
 
 #include "assets/bin_archive.hpp"
 #include "assets/character.hpp"
-#include "assets/credit_data.hpp"
 #include "assets/cutscene.hpp"
 #include "assets/level.hpp"
 #include "assets/menu_validate.hpp"
@@ -94,7 +93,7 @@ Camera interpolate_camera(const Vec3& previous_eye, float previous_yaw, float pr
     return camera_for_eye_yaw_pitch(eye, yaw, pitch);
 }
 // P_ENDMISSION lives in the level-bin menu script (frontend_level.cpp); P_NFRESULTS in the frontend script.
-constexpr std::uint32_t kPageEndMission = 0x40000042, kPageResults = 0x40000036;
+constexpr std::uint32_t kPageEndMission = 0x40000042;
 
 // Menu pad from the keyboard plus the first gamepad's buttons (the shared menu bindings).
 PadState menu_pad(SDL_Gamepad* gamepad) { return input_bindings().sample(InputContext::Menu, gamepad); }
@@ -951,64 +950,16 @@ struct SpSession::Impl {
     }
 
     void setup_results(Frontend& menu, bool persist) {
-        const std::string codename = user_config.profile.empty() ? "Bond" : user_config.profile;
-        const std::uint32_t base = mission_base != 0 ? mission_base : level_id;
-        Profile profile = load_profile(codename).value_or(fresh_profile(codename));
-        profile.difficulty = std::uint32_t(launch.difficulty);
-        menu.set_profile(std::move(profile));
-
-        MissionResults results;
-        PlrStats::Score score{};
-        if (score_tables_ok_) score = plr_.compute(score_tables_, base, launch.difficulty, mission_won);
-        int medal = 0;
-        if (score.valid) {
-            results.score_text = separate_number(score.total);
-            const auto* row = score_tables_.find(base);
-            while (medal < 4 && score.total >= row->totals[std::size_t(medal)]) ++medal;
-            results.medal_sprite = kCampaignMedalSprites[medal];
-            if (medal != 0) results.name_line = std::string(ctx.assets.strings.label(0x2cb - medal));
-            results.next_target_text = separate_number(row->totals[std::size_t(std::min(medal, 3))]);
-        }
-        const auto seconds = play_frames / unsigned(timing.FRAME_RATE_INT);
-        char time[32];
-        std::snprintf(time, sizeof(time), "%llu:%02llu", static_cast<unsigned long long>(seconds / 60),
-                      static_cast<unsigned long long>(seconds % 60));
-        results.stats = {{"Time", time},
-                         {"Shots", std::to_string(plr_.shots())},
-                         {"Hits", std::to_string(plr_.hits())},
-                         {"Kills", std::to_string(plr_.kills())},
-                         {"007 Tokens", std::to_string(plr_.bond_count())}};
-        if (score.valid && score.total > std::uint32_t(std::max(0, menu.profile().best_score(base))))
-            results.stats.emplace_back("Best", "New!");
-        results.leads_to_wingame = !ctx.sp_data.levels.empty() && base == ctx.sp_data.levels.back().value;
-        if (results.leads_to_wingame)
-            menu.set_credits(load_credits(ctx.action_elf, ctx.assets.strings));
-        menu.complete_mission(base, int(score.total), medal);
-        if (persist && !nf::save_profile(menu.profile()))
-            std::fprintf(stderr, "nightfire: could not save mission progress for %s\n", codename.c_str());
-
-        menu.set_dossier(DossierInfo{.mission_level = base});
-        menu.set_mission_results(std::move(results));
+        configure_campaign_results(menu, ctx, user_config, mission_base != 0 ? mission_base : level_id,
+                                   launch.difficulty, plr_, play_frames / unsigned(timing.FRAME_RATE_INT),
+                                   score_tables_ok_ ? &score_tables_ : nullptr, persist);
     }
 
     // Headless results shot (the interactive run_results drove the same page with live input).
     void draw_results_shot(const std::string& path) {
         Frontend menu(ctx.assets, ctx.menu, &ctx.mp_data, &ctx.sp_data);
         setup_results(menu, false);
-        menu.open(FrontendMode::MainMenu, kPageResults);
-        PadHistory hist;
-        for (int i = 0; i < 30; ++i) {
-            hist.push({});
-            menu.update(hist);
-        }
-        int w, h;
-        window.begin_frame(w, h);
-        ui.begin(w, h);
-        ui::select_prompts(0, InputContext::Menu);
-        menu.draw(ui, text);
-        ui.end();
-        if (!window.save_bmp(path)) throw std::runtime_error("cannot write shot");
-        std::printf("results -> %s\n", path.c_str());
+        draw_campaign_results(menu, window, ui, text, path);
     }
 
     SpResult run_results() {
@@ -1021,46 +972,7 @@ struct SpSession::Impl {
             MovieScreen screen(window, ui, text, audio.get(), gamepad, ctx.gamedir);
             screen.play(movie);
         }
-        play_menu_music(menu_audio, kMenuBondTheme, config.music_volume);
-        menu.open(FrontendMode::MainMenu, kPageResults);
-        PadHistory hist;
-        bool wait_release = true;
-        while (!menu.wants_close()) {
-            SDL_Event e;
-            while (SDL_PollEvent(&e)) {
-                if (e.type == SDL_EVENT_QUIT) return SpResult{SpExit::QuitToMenu};
-            }
-            const PadState s = menu_pad(gamepad);
-            if (wait_release) {
-                if (s.buttons == 0) wait_release = false;
-                hist.push({});
-            } else {
-                hist.push(s);
-            }
-            menu.update(hist);
-            if (menu.page_id() == 0x40000002) break;
-            if (menu_audio) {
-                pump_menu_sounds(menu.take_sounds(), [this](std::uint32_t id) { menu_audio->play_sfx(id); });
-                menu_audio->update();
-                menu_audio->update();
-            }
-            // Results chain movies (wingame): play fullscreen, then run the post-movie transition.
-            if (std::uint32_t movie = menu.take_movie_request()) {
-                stop_menu_music(menu_audio);
-                MovieScreen screen(window, ui, text, audio.get(), gamepad, ctx.gamedir);
-                screen.play(movie);
-                menu.movie_finished();
-            }
-            int w, h;
-            window.begin_frame(w, h);
-            ui.begin(w, h);
-            ui::select_prompts(0, InputContext::Menu);
-            menu.draw(ui, text);
-            ui.end();
-            window.swap();
-            SDL_Delay(33);
-        }
-        if (menu.result().action == FrontendResult::Action::MissionDone)
+        if (run_campaign_results(menu, window, ui, text, ctx, config, menu_audio, gamepad))
             return SpResult{SpExit::MissionSelect, false, true};
         return SpResult{SpExit::QuitToMenu, false, true, 0};
     }

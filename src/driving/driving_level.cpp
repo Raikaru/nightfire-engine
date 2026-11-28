@@ -36,13 +36,22 @@ const LevelDesc* find_level(std::string_view name) {
     return nullptr;
 }
 
+std::span<const std::size_t> DrivingLevel::inactive_track_instances() const {
+    // These avalanche set pieces are activated by the original mission script.
+    // At the opening checkpoint, they would otherwise block the road.
+    static constexpr std::size_t vanquished_avalanche[] = {861, 862, 863};
+    if (desc_.viv == "MIS4") return vanquished_avalanche;
+    return {};
+}
+
 DrivingLevel::DrivingLevel(const std::filesystem::path& gamedir, const LevelDesc& desc, std::span<DetachedTrackMesh> detached)
     : desc_(desc), archive_(gamedir / "DRIVING" / (std::string(desc.viv) + ".VIV")) {
     const std::string crp_path = "data\\track\\" + std::string(desc.track) + ".crp";
     crp_ = read_file(crp_path);
     carp_ = std::make_unique<CarpFile>(crp_);
     elf_ = carp_->load_elf();
-    track_ = build_track_scene(*carp_, elf_, detached, desc.viv == "MIS3" ? &render_extras_ : nullptr);
+    track_ = build_track_scene(*carp_, elf_, detached, snow_track() ? &render_extras_ : nullptr, desc.viv == "MIS4",
+                               inactive_track_instances());
 
     // `sn` records name the shape libraries of the object (sub_1A9600), slot order = TEX<slot>.
     std::vector<std::pair<int, std::string>> sn;
@@ -94,7 +103,7 @@ DrivingLevel::DrivingLevel(const std::filesystem::path& gamedir, const LevelDesc
         const Attributes light = Attributes::parse_flat(read_text(light_path));
         const std::array<float, 4> sky = light.get_vec4("ambientsky{world}", {1, 1, 1, 0});
         ambient_ = {sky[0], sky[1], sky[2]};
-        if (desc.viv == "MIS3") {
+        if (snow_track()) {
             constexpr float to_rad = std::numbers::pi_v<float> / 180.0f;
             const float yaw = light.get_float("light1angley{world}", 0) * to_rad;
             const float pitch = light.get_float("light1anglex{world}", -90) * to_rad;

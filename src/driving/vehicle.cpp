@@ -79,6 +79,14 @@ Vehicle::Vehicle(const VehicleParams& params, const PhysicsGlobals& globals, con
     reset({0, 0, 0}, 0);
 }
 
+Vec3 Vehicle::wheel_hub(std::size_t wheel) const {
+    // WheelPose::position is the world-space probe from before this tick's
+    // integration. The model must follow the current body and its local mount.
+    Vec3 hub = wheel_local_[wheel];
+    hub[1] += params_.wheel_radius - params_.spring_rest_length + wheel_poses_[wheel].compression;
+    return hub;
+}
+
 void Vehicle::reset(const Vec3& position, float yaw) {
     body_.reset(position, axes_from_yaw(yaw));
     wheel_ = {};

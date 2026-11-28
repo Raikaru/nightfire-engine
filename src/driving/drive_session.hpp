@@ -99,7 +99,6 @@ private:
     Vec3 half_{};                    // half extents of the body box
     Vec3 body_center_{};             // model-space centre of the body box
     SceneMesh mounted_gun_, gun_mount_, gunner_body_;
-    float wheel_radius_ = 0.35f;
     std::size_t ticks_ = 0;
 };
 

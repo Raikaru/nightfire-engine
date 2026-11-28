@@ -138,6 +138,7 @@ private:
     RoadNetwork road_;
     DriveSession session_;
     WeaponSet player_weapons_;
+    bool machine_gun_selected_ = false;
     WeaponSpec player_spec_;
     int max_traffic_ = 0;
     std::vector<std::string> traffic_cars_;

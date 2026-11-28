@@ -10,6 +10,18 @@ namespace nf::driving {
 namespace {
 
 constexpr float kDt = 1.0f / 60.0f;
+constexpr float kVanquishTimeLimit = 300.0f;
+constexpr int kVanquishMissileLoad = 30;
+
+WeaponSpec player_weapon_spec(DrivingLevel& level, std::string_view car) {
+    WeaponSpec spec = WeaponSpec::load(level.vehicle_attributes(car));
+    // The stock Vanquish equips these in the mission, rather than in its pvehicle attributes.
+    if (level.desc().viv == "MIS4" && car == level.desc().player_car) {
+        spec.missiles = true;
+        spec.machine_guns = true;
+    }
+    return spec;
+}
 
 std::string lower_of(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -53,12 +65,26 @@ Mission::Mission(DrivingLevel& level, const std::string& car, bool alpine_gunner
       data_(MissionData::load(level.carp())),
       road_(data_.route.empty() ? RoadNetwork::build(data_.road) : RoadNetwork::build_route(data_.route)),
       session_(level, car.empty() ? player_car_for(level.desc().viv, data_) : car),
-      player_weapons_(WeaponSpec::load(level.vehicle_attributes(session_.car())), 150.0f) {
+      player_weapons_(player_weapon_spec(level, session_.car()), 150.0f) {
     if (alpine_gunner && level.desc().viv == "MIS3" && session_.car() == "supersnow") {
         alpine_ = std::make_unique<AlpineEscape>(session_, level.carp(), data_, level.render_extras(), checkpoint);
         spawn_ai(true);
         hud_.objective = alpine_->objective();
         return;
+    }
+    const bool vanquish_chase = level.desc().viv == "MIS4";
+    if (vanquish_chase) {
+        // Start on the opening straight on the road side of its barricades.
+        constexpr std::size_t uphill = 23, downhill = 22;
+        if (data_.route.size() > uphill) {
+            const Vec3& from = data_.route[uphill];
+            const Vec3& to = data_.route[downhill];
+            session_.place_at_start(from + (to - from) * 0.45f, yaw_between(from, to));
+        }
+        const int missiles = player_weapons_.ammo(SecondaryKind::Missiles);
+        if (player_weapons_.spec().missiles)
+            player_weapons_.add_ammo(SecondaryKind::Missiles, kVanquishMissileLoad - missiles);
+        hud_.time_remaining = kVanquishTimeLimit;
     }
     // Ambient traffic budget (world/*.atr MAX_TRAFFIC: 20 in Paris, 0 elsewhere).
     try {
@@ -176,7 +202,7 @@ Mission::Mission(DrivingLevel& level, const std::string& car, bool alpine_gunner
     // Start-line validation (the Paris rs#0 start faces into a start-line barrier): roll each
     // of the first walk nodes forward with gas and keep the first from which the car actually
     // drives away. Data-driven, no hardcoded coords.
-    if (session_.kind() == PlayerKind::Car && !spine_.empty()) {
+    if (session_.kind() == PlayerKind::Car && !vanquish_chase && !spine_.empty()) {
         PadState gas;
         gas.buttons |= kPadCross;
         for (std::size_t k = 0; k < spine_.size() && k < 40; ++k) {
@@ -202,14 +228,17 @@ Mission::Mission(DrivingLevel& level, const std::string& car, bool alpine_gunner
     const std::string v(level.desc().viv);
     if (v == "MIS01") objective_ = "Escape Paris! Follow the route to the safe house.";
     else if (v == "MIS3") objective_ = "Outrun the pursuit! Reach the end of the ridge.";
-    else if (v == "MIS4") objective_ = "Lose the alpine police! Follow the pass down.";
+    else if (v == "MIS4") objective_ = "Race to meet Q at the extraction point.";
     else if (v == "MIS11") objective_ = "Run the trench! Torpedo mines and subs in your way.";
     else if (v == "MIS13A") objective_ = "Push through the jungle to the extraction point.";
     else if (v == "MIS13B") objective_ = "Fly the river! Reach the island base.";
     else if (v == "MIS13C") objective_ = "Destroy the island base defences, then land!";
     else if (v == "RACE") objective_ = "Win the race! 3 laps.";
     else objective_ = "Reach the finish!";
-    message("GO!", 3.0f);
+    hud_.objective = objective_;
+    hud_.secondary = player_weapons_.selected();
+    hud_.secondary_ammo = player_weapons_.ammo(hud_.secondary);
+    if (!vanquish_chase) message("GO!", 3.0f);
 }
 
 Mission::~Mission() = default;
@@ -261,7 +290,8 @@ int Mission::car_model(const std::string& car) {
         CarModel m;
         m.shapes = std::move(shapes);
         const bool yard_sedan = alpine_ && car == "paris_hench";
-        auto parts = build_vehicle_parts(carp, elf, yard_sedan);
+        const bool vanquished = level_.desc().viv == "MIS4";
+        auto parts = build_vehicle_parts(carp, elf, yard_sedan || vanquished, vanquished);
         int wheels = 0;
         for (VehiclePart& p : parts) {
             if (p.id == 0 && m.body.batches.empty()) {
@@ -422,7 +452,6 @@ void Mission::tick(const PadState& pad) {
         const bool had_armor = alpine_->armor();
         const bool had_ravine_armor = alpine_->ravine_armor_collected();
         const bool reached_checkpoint = alpine_->checkpoint();
-        const bool reached_end = alpine_->trail_end();
         const bool gate_destroyed = alpine_->gate_destroyed();
         const int previous_grenades = alpine_->grenade_ammo();
         const float damage = alpine_->tick(pad, session_, sfx_);
@@ -435,8 +464,13 @@ void Mission::tick(const PadState& pad) {
         if (!gate_destroyed && alpine_->gate_destroyed()) message("Objective complete", 3.0f);
         if (!had_ravine_armor && alpine_->ravine_armor_collected())
             message("Picked up Armor", 2.0f);
-        if (!reached_end && alpine_->trail_end()) message("Lower forest checkpoint", 6.0f);
         if (damage > 0) damage_player(damage, 0, "Enemy fire");
+        if (alpine_->trail_end() && state_ == MissionState::Running) {
+            state_ = MissionState::Won;
+            banner_ = "MISSION COMPLETE";
+            hud_.won = true;
+            hud_.banner = banner_;
+        }
         hud_.damage01 = 1.0f - player_weapons_.health() / player_weapons_.max_health();
         hud_.objective = alpine_->objective();
         hud_.time_s = float(++ticks_) * kDt;
@@ -460,6 +494,7 @@ void Mission::tick(const PadState& pad) {
     hud_.damage01 = 1.0f - player_weapons_.health() / player_weapons_.max_health();
     hud_.secondary = player_weapons_.selected();
     hud_.secondary_ammo = player_weapons_.ammo(hud_.secondary);
+    hud_.machine_gun_selected = machine_gun_selected_;
     hud_.shielded = player_weapons_.shielded();
     hud_.boosting = player_weapons_.boost_now();
     hud_.time_s = clock_;
@@ -543,7 +578,9 @@ void Mission::build_gates() {
      // without driving) and never a fixed blunder radius (looping routes start within
      // metres of their own later gates).
      gates_.clear();
-     if (spine_.empty() || road_.empty()) return;
+     // MIS4's roadside volumes cue radio, pursuit and set pieces. Treating
+     // them as checkpoints teleports the player back from a legal drive line.
+     if (spine_.empty() || road_.empty() || level_.desc().viv == "MIS4") return;
      std::vector<char> used(data_.triggers.size(), 0);
      for (std::size_t k = 0; k < spine_.size(); ++k) {
          const Vec3 p = road_.node(std::size_t(spine_[k])).pos;
@@ -1135,7 +1172,7 @@ void Mission::tick_player(const PadState& pad) {
     const Vec3 fwd = session_.player_forward();
     const Vec3 muzzle = pp + fwd * 3.0f + Vec3{0, 1.0f, 0};
     // R1 secondary / L1 gadget / R2+D-pad secondary cycle (drivecfg.def).
-    if (fire_pad_.pressed(kPadR1) && player_weapons_.selected() != SecondaryKind::None) {
+    if (!machine_gun_selected_ && fire_pad_.pressed(kPadR1) && player_weapons_.selected() != SecondaryKind::None) {
         if (!player_weapons_.fire_secondary(now, muzzle, fwd, true, projectiles_, sfx_))
             sfx_.push_back({"SFX_DryFire", muzzle, 0.6f});
     }
@@ -1149,16 +1186,20 @@ void Mission::tick_player(const PadState& pad) {
             if (player_weapons_.fire_gadget(now, g, at, fwd, true, zones_, sfx_)) break;
         }
     }
-    if (fire_pad_.pressed(kPadR2) || fire_pad_.pressed(kPadRight)) {
+    const bool next_weapon = fire_pad_.pressed(kPadR2) || fire_pad_.pressed(kPadRight);
+    const bool prev_weapon = fire_pad_.pressed(kPadLeft);
+    const bool vanquish_weapons = level_.desc().viv == "MIS4" && session_.car() == level_.desc().player_car;
+    if (vanquish_weapons && (next_weapon || prev_weapon)) {
+        machine_gun_selected_ = !machine_gun_selected_;
+    } else if (next_weapon) {
         player_weapons_.select_next();
         message("Secondary: " + std::to_string(int(player_weapons_.selected())), 1.5f);
-    }
-    if (fire_pad_.pressed(kPadLeft)) {
+    } else if (prev_weapon) {
         player_weapons_.select_prev();
         message("Secondary: " + std::to_string(int(player_weapons_.selected())), 1.5f);
     }
-    // Machine guns (when fitted) fire while R1 is held, alongside any secondary.
-    if (fire_pad_.now.held(kPadR1) && player_weapons_.spec().machine_guns)
+    // Other missions with independent guns keep their existing simultaneous fire.
+    if ((!vanquish_weapons || machine_gun_selected_) && fire_pad_.now.held(kPadR1) && player_weapons_.spec().machine_guns)
         if (player_weapons_.fire_primary(now, muzzle, fwd, 0.02f, sfx_)) {
             // Hitscan vs AI (120 m cone; SWeaponManager_FirePrimary/ActActor_SpawnWeapon).
             // The demo driver aims like a player would: nearest live target in range.
@@ -1493,7 +1534,15 @@ Mission::PlayerDebug Mission::player_debug() const {
 }
 
 void Mission::tick_objectives(float now) {
-    (void)now;
+    if (state_ != MissionState::Running) return;
+    if (level_.desc().viv == "MIS4") {
+        hud_.time_remaining = std::max(0.0f, kVanquishTimeLimit - now);
+        if (hud_.time_remaining <= 0.0f) {
+            state_ = MissionState::Lost;
+            banner_ = "MISSION FAILED - time expired";
+            return;
+        }
+    }
     if (spine_.empty()) {
         for (const AiCar& a : ai_) {
             if (!a.driver->weapons().alive()) continue;
@@ -1559,10 +1608,7 @@ Mat4 Mission::ai_wheel_matrix(std::size_t i, int wheel) const {
     if (a.driver->dyn() != AiDynamics::Car) return a.driver->body_matrix();
     const Vehicle& v = a.driver->vehicle();
     const WheelPose& p = v.wheels()[std::size_t(wheel)];
-    const Vec3 attach = v.body().axes().to_local(p.position - v.body().position());
-    const float rest = v.params().spring_rest_length, wr = v.params().wheel_radius;
-    const Vec3 hub{attach[0], attach[1] + wr - (rest - p.compression), attach[2]};
-    Mat4 m = mul(v.model_matrix(), translation(hub));
+    Mat4 m = mul(v.model_matrix(), translation(v.wheel_hub(std::size_t(wheel))));
     if (wheel < 2) m = mul(m, rot_y(p.steer_angle));
     const float spin = p.spin_phase * 6.2831853f, c = std::cos(spin), s = std::sin(spin);
     const Mat4 rx{1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, 0, 0, 1};

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <set>
 #include <unordered_map>
 
@@ -97,12 +98,34 @@ struct Decoder {
     const ElfImage& elf;
     const std::unordered_map<std::uint32_t, ChainState>& state_of;   // chain object -> bound material state
     float uv_scale;
+    bool linked_geometry = false;
+
+    std::optional<std::size_t> geometry_tag(std::uint32_t chain) const {
+        const auto primitive = u32(elf, chain);
+        // A relocated command in the primitive setup points to its DMA CALL.
+        // That call can pass through a vertex-colour block before reaching the
+        // geometry RET tag. The bytes after the primitive belong to the next one.
+        for (std::size_t offset = u32(elf, primitive); offset + 8 <= primitive; offset += 4) {
+            if ((u32(elf, offset) & 0xffff0000u) != 0x04000000u || !elf.is_pointer(offset + 4)) continue;
+            std::size_t tag = u32(elf, offset + 4);
+            for (int depth = 0; depth < 4 && tag + 16 <= elf.data.size(); ++depth) {
+                const auto command = u32(elf, tag) & 0xffff0000u;
+                if (command == 0x60000000u) return tag;
+                if (command != 0x50000000u || !elf.is_pointer(tag + 4)) break;
+                tag = u32(elf, tag + 4);
+            }
+        }
+        return std::nullopt;
+    }
 
     bool decode(std::uint32_t chain, ChainData& out) const {
-        const std::size_t tag = chain + 8;
+        const auto packet = linked_geometry ? geometry_tag(chain) : std::optional<std::size_t>{chain + 8};
+        if (!packet || *packet + 16 > elf.data.size()) return false;
+        const std::size_t tag = *packet;
         const std::uint32_t qwc = u32(elf, tag) & 0xFFFF;
         std::size_t pos = tag + 8;
         const std::size_t end = tag + 16 + std::size_t(qwc) * 16;
+        if (end > elf.data.size()) return false;
         std::uint32_t n = 0;
         std::vector<std::uint8_t> bounds;
         std::vector<std::array<std::uint16_t, 3>> pos16;
@@ -200,7 +223,9 @@ struct Decoder {
 
 }  // namespace
 
-SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span<DetachedTrackMesh> detached, TrackRenderExtras* extras) {
+SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span<DetachedTrackMesh> detached,
+                            TrackRenderExtras* extras, bool authored_draw_lists,
+                            std::span<const std::size_t> inactive_instances) {
     const auto& entries = carp.entries();
 
     // Texture objects and per-relocation state symbols.
@@ -243,7 +268,7 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                         update_primitive_state(cur, elf.symbols[r->second].name);
                     }
                 }
-                if (!state_of.try_emplace(chain, cur).second) continue;
+                if (!state_of.try_emplace(chain, cur).second || authored_draw_lists) continue;
                 // GeoPrim names identify their render model. Adjacent DMA lists can belong to
                 // unrelated articles, even when their model instances share one material table.
                 const auto name_offset = u32(elf, obj + 0x14);
@@ -256,6 +281,20 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                 model_chains["__Model:::" + std::string(name.substr(prefix.size(), suffix - prefix.size()))]
                     .push_back(chain);
             }
+        if (authored_draw_lists) {
+            // MIS4 packs the render lists separately from the GeoPrim names,
+            // which can refer to a previous model in the stream.
+            constexpr std::size_t kDrawListOffset = 0xcc;
+            for (const auto& [model, descriptor] : model_symbol) {
+                const auto slot = std::size_t(descriptor) + kDrawListOffset;
+                if (slot + 4 > elf.data.size() || !elf.is_pointer(slot)) continue;
+                const auto list = u32(elf, slot);
+                if (!std::ranges::binary_search(lists, list)) continue;
+                auto& packets = model_chains[model];
+                for (std::uint32_t k = 0; k < u32(elf, list + 8) / 2; ++k)
+                    packets.push_back(u32(elf, list + 16 + 8 * k));
+            }
+        }
     }
 
     // Articles.
@@ -287,7 +326,8 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                 if (e.index == 1 && (!detached.empty() || extras)) a.animated_parts = carp.payload(e);
             } else if (extras && e.tag == "ef" && e.index == 1) a.lamp_effects = carp.payload(e);
         }
-        if (extras && !detached.empty() && a.name == "BigBridgeExplosion")
+        if (extras && !detached.empty() && (a.name == "BigBridgeExplosion" ||
+            a.name == "CHAL_LoftRail_Smash" || a.name == "CHAL_Balc_Smash"))
             for (std::size_t m = entries[h].first_member; m < entries[h].first_member + entries[h].count; ++m)
                 if (entries[m].tag == "aq") a.piece_keys[entries[m].index] = carp.payload(entries[m]);
         for (auto& [k, e] : as) {
@@ -318,8 +358,8 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
     if (!inst_table) throw FormatError("track world group has no instance table");
     const Bytes inst = carp.payload(*inst_table);
 
-    const Decoder dec{elf, state_of, kTrackUvScale};
-    if (extras) {
+    const Decoder dec{elf, state_of, kTrackUvScale, authored_draw_lists};
+    if (extras && !authored_draw_lists) {
         // A terrain model's first geometry packet can carry the preceding
         // model's GeoPrim name. Use the order in the ELF and the two CARP
         // bounds to recover it before instancing the meshes.
@@ -536,6 +576,7 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
     const std::size_t count = inst_table->count;
     for (std::size_t i = 0; i < count; ++i) {
         ++scene.instances;
+        if (std::ranges::find(inactive_instances, i) != inactive_instances.end()) continue;
         const std::size_t base = i * 64;
         const auto ref = world_ref.find(load<std::uint16_t>(inst, base + 28));
         std::size_t art = SIZE_MAX;
@@ -563,11 +604,13 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
         placement[15] = 1;
         std::vector<std::pair<int, Mat4>> wanted;
         const Article& article = articles[art];
-        const bool sky = extras && (article.name == "sky01_G" || article.name == "sky02_G");
+        const bool sky = extras && (article.name == "sky01_G" || article.name == "sky02_G" ||
+                                    article.name == "sky01_snow2" || article.name == "sky04_snow2cloud");
         if (sky) placement[12] = placement[13] = placement[14] = 0;
         const bool lamp_fixture = extras && article.name == "POBG_parkinglotlight";
         if (extras && (article.name == "CHAL_ChandLight" || article.name == "CHAL_LightPool" ||
-                       article.name == "CHAL_LightSide" || article.name == "CHAL_LightLampNS")) {
+                       article.name == "CHAL_LightSide" || article.name == "CHAL_LightLampNS" ||
+                       article.name == "CHAL_glowlight")) {
             const float height = article.name == "CHAL_LightLampNS" ? 1.4f : 0.0f;
             extras->lamps.push_back({placement[12], placement[13] + height, placement[14]});
         }
@@ -586,6 +629,8 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
         const bool bomb = extras && !detached.empty() && article.name == "bomb";
         const bool garage_wreck = extras && !detached.empty() && article.name == "NOBG_Garage_Explode";
         const bool bridge = extras && !detached.empty() && article.name == "BigBridgeExplosion";
+        const int chalet_rail = !extras || detached.empty() ? -1
+            : article.name == "CHAL_LoftRail_Smash" ? 0 : article.name == "CHAL_Balc_Smash" ? 1 : -1;
         constexpr int bomb_digits[] = {13, 12, 10};
         if (bomb) {
             // The placed reference is just one digit. Part 8 contains the
@@ -620,6 +665,11 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                 local[15] = 1;
                 wanted.emplace_back(part_id, local);
             }
+        } else if (chalet_rail >= 0) {
+            // The event placement names LOD 1. Each LOD 0 mesh has an aq
+            // record whose first frame contains its intact bind transform.
+            for (const auto& [key, frames] : article.piece_keys)
+                wanted.emplace_back(key - 1, identity());
         } else if ((garage_door || lamp_fixture || propane_tank || lookout) && !article.animated_parts.empty()) {
             // These objects need all the visible pieces in
             // their placed variant's bind table, not just the referenced leaf.
@@ -676,7 +726,8 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
         // exporter bounds of single-piece Alpine articles. The shutter Base
         // describes a panel in its own frame, before the bind transform.
         const bool castle_gate = article.name == "Castle_Door_Left" || article.name == "Castle_Door_Right";
-        const bool check_bounds = extras && article.has_bounds && (!article.multipart || garage_door || castle_gate);
+        const bool check_bounds = extras && !authored_draw_lists && article.has_bounds &&
+                                  (!article.multipart || garage_door || castle_gate);
         // The front wall panels are exported on the opposite side of the
         // thin local Z slab described by their bounds.
         const bool chalet_facade = article.name == "CHAL_WallDoorExt";
@@ -693,12 +744,14 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
             if (!pm.ok) continue;
             const bool broken_ends = bridge && wanted_part == 36;
             const bool bridge_piece = bridge && wanted_part != 34 && !broken_ends;
-            const Mat4 m = bridge_piece ? identity() : mul(placement, local);
+            const bool animated_piece = bridge_piece || chalet_rail >= 0;
+            const Mat4 m = animated_piece ? identity() : mul(placement, local);
             TrackAnimatedPiece* debris = nullptr;
-            if (bridge_piece) {
-                const auto keys = article.piece_keys.find(wanted_part - 33);
+            if (animated_piece) {
+                const auto keys = article.piece_keys.find(bridge_piece ? wanted_part - 33 : wanted_part + 1);
                 if (keys == article.piece_keys.end()) continue;
-                debris = &extras->bridge_debris.emplace_back(TrackAnimatedPiece{{}, placement, {}});
+                auto& pieces = bridge_piece ? extras->bridge_debris : extras->chalet_rails[chalet_rail];
+                debris = &pieces.emplace_back(TrackAnimatedPiece{{}, placement, {}});
                 for (std::size_t i = 0; i + 32 <= keys->second.size(); i += 32) {
                     const Bytes frame = keys->second.subspan(i, 32);
                     debris->frames.push_back({{f32(frame, 0), f32(frame, 4), f32(frame, 8), f32(frame, 12)},
@@ -718,7 +771,7 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                 // slightly different lengths in their render/collision data.
                 const bool wood_fence = cd.shape == "wdnf" &&
                                         (article.name == "fence_00" || article.name == "fence_00_l");
-                if ((sky && !is_sky_shape(cd.shape)) ||
+                if ((sky && !authored_draw_lists && !is_sky_shape(cd.shape)) ||
                     (article.name == "CHAL_Window_Smash" && !chain_fits_article(cd, article)) ||
                     (check_bounds && !wood_fence && !chain_fits_article(cd, article) &&
                      !(chalet_facade && chain_fits_article(cd, article, true)))) continue;
@@ -749,7 +802,10 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                 }
                 append_triangles(b, first, cd);
             }
-            if (debris && (debris->mesh.batches.empty() || debris->frames.empty())) extras->bridge_debris.pop_back();
+            if (debris && (debris->mesh.batches.empty() || debris->frames.empty())) {
+                auto& pieces = bridge_piece ? extras->bridge_debris : extras->chalet_rails[chalet_rail];
+                pieces.pop_back();
+            }
         }
         if (!any) ++scene.unresolved;
     }
@@ -864,7 +920,8 @@ SceneMesh build_bound_vehicle_body(const CarpFile& carp, std::span<const Vehicle
     return body;
 }
 
-std::vector<VehiclePart> build_vehicle_parts(const CarpFile& carp, const ElfImage& elf, bool primary_lod_only) {
+std::vector<VehiclePart> build_vehicle_parts(const CarpFile& carp, const ElfImage& elf, bool primary_lod_only,
+                                             bool linked_geometry) {
     (void)carp;
     std::unordered_map<std::uint32_t, std::string> shape_at;
     for (const TarBinding& b : tar_bindings(elf)) shape_at[b.data_offset] = b.shape_name;
@@ -905,7 +962,7 @@ std::vector<VehiclePart> build_vehicle_parts(const CarpFile& carp, const ElfImag
         }
     }
 
-    const Decoder dec{elf, state_of, kVehicleUvScale};
+    const Decoder dec{elf, state_of, kVehicleUvScale, linked_geometry};
     std::vector<VehiclePart> parts;
     for (const auto& [id, list] : chains_of) {
         VehiclePart part;
