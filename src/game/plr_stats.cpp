@@ -1,6 +1,8 @@
 // Player mission statistics: counters, scoring tables and the GetScore port.
 #include "game/plr_stats.hpp"
 
+#include <bit>
+
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -70,9 +72,20 @@ void PlrStats::log_shot_hit_scenery() {
 
 void PlrStats::reset_for_mission() {
     detections_ = shots_ = hits_ = dispatched_ = disabled_ = surrendered_ = spawned_ = bond_ = 0;
+    bond_move_mask_ = 0;
     health_ = 0;
     elapsed_100ths_ = 0;
 }
+
+bool PlrStats::log_bond_move(unsigned channel) {
+    if (channel < kFirstBondMoveChannel || channel > kLastBondMoveChannel) return false;
+    const auto bit = std::uint16_t(1u << (channel - kFirstBondMoveChannel));
+    if (bond_move_mask_ & bit) return false;
+    bond_move_mask_ |= bit;
+    return true;
+}
+
+unsigned PlrStats::bond_move_count() const { return std::popcount(bond_move_mask_); }
 
 const PlrScoreRow* PlrScoreTables::find(std::uint32_t level) const {
     for (const PlrScoreRow& r : rows)
@@ -136,7 +149,7 @@ PlrStats::Score PlrStats::compute(const PlrScoreTables& tables, std::uint32_t le
     auto cu = [&](int i, int w) -> std::uint32_t& { return *reinterpret_cast<std::uint32_t*>(&b[std::size_t(i) * 20 + std::size_t(w) * 4]); };
 
     // Targets from the live counters (the action fill).
-    cu(0, 2) = bond_;
+    cu(0, 2) = bond_move_count();
     cu(1, 2) = dispatched_;
     cu(2, 2) = disabled_;
     cu(3, 2) = surrendered_;

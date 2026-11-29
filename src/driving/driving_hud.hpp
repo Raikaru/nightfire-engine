@@ -27,6 +27,11 @@ struct DrivingHud {
     int secondary_ammo = 0;
     bool machine_gun_selected = false;
     int gadget_smoke = 0, gadget_oil = 0, gadget_emp = 0, gadget_boost = 0, gadget_shield = 0;
+    bool smoke_available = false;
+    float smoke_time = 0;          // Q-Smoke trailing emission, seconds remaining
+    bool emp_selected = false;
+    int bond_tokens = 0;
+    int enemies_remaining = -1;   // Airstrip dispatch objective
     bool shielded = false, boosting = false;
     std::string objective;         // current objective line (SMissionManager objective text)
     std::string message;           // transient feed line (pickups, hits, warnings)

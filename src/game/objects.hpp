@@ -92,7 +92,7 @@ struct TriggerObject {
     std::uint16_t gate_channel = 0;  // +36 = param 52 (0 = always armed)
     std::uint16_t disable_channel = 0;  // Trigger_Update suppression channel
     std::uint16_t touch_mask = 8;   // Trigger_Hit: player 8, drone 0x10
-    std::uint16_t inputs[8]{};      // +38.. = params 52/56/... (multiplex inputs)
+    std::uint16_t inputs[8]{};      // +38.. = params 52/56/... (mux channels or touch actor filters)
     std::uint16_t cooldown = 0;      // +60 countdown
     std::uint16_t extra = 0;        // +58 (movie id / level id low word for LoadLevel/MoviePlayer)
     float rate = 0;                 // +8: spline anim rate for roving volumes
@@ -100,8 +100,6 @@ struct TriggerObject {
     std::uint32_t script_hash = 0;  // MoviePlayer script to play
     bool once_fired = false;        // TouchOnce latch
     bool touched = false;           // touch state last tick (rising edges)
-    int seq_pos = 0;                // MultiplexSeq progress
-    float seq_tick = 0;             // MultiplexSeq last-advance tick
     std::uint32_t value = 0;        // SS value channel (param 3): out |= channels[value]
 };
 
@@ -114,7 +112,7 @@ struct DoorObject {
     std::uint16_t group = 0;
     std::uint16_t open_sound = 0, close_sound = 0, locked_sound = 0;
     std::uint16_t open_signal = 0, cut_signal = 0; // signal-operated track / laser lock
-    bool signal_driven = false, laser_lock = false;
+    bool signal_driven = false, laser_lock = false, action_opens = false;
     float lock_heat = 0, cooling_delay = 0;
     float progress = 0;      // +80: 0 closed .. 1 open (`Door_Interp`)
     float rate = 0;          // +84: 1 / param 4 (or 1 / FRAME_RATE)
@@ -168,6 +166,7 @@ public:
         bool is_player = true;
         int slot = -1;  // player slot for use-presses and hurt, -1 = drone
         std::optional<CylinderQuery> capsule;
+        std::uint32_t skin_hash = 0; // actor identity for authored touch filters
     };
     // `hurt(slot, damage, type, from)`: damage sink (players), null = ignore.
     using HurtSink = std::function<void(int, float, DamageType, const std::array<float, 3>&)>;
@@ -195,8 +194,13 @@ public:
         bool auto_play = false;  // param 2 == 1: play at level start
         std::uint16_t trigger_channel = 0;  // param 6: play on rising edge
         bool preload = false;  // param 2: load and pose before the trigger
+        std::uint16_t flags = 0;  // param 5: bit 4 enables the Action button
+        bool action_requested = false;
         CutscenePlayer* staged = nullptr;
         bool started = false;
+        bool latch_on_action = false;  // One-shot ScriptPlayer writes its switch channel when used.
+        bool switch_visual = false;  // Switch_Create attaches a staged script to the wall switch.
+        bool laser_console = false;
     };
     // One live script entity (`Script_CreateEntity`): model hash + interpolated key pose.
     // Entity hashes name models (`SP_SetPosRot` drives the object); poses are key offsets
@@ -214,6 +218,10 @@ public:
         float angle = 0;
     };
     const std::vector<DrawOverride>& draws() const { return draws_; }
+    void add_weapon_drop(const Placement& model, int weapon, int rounds);
+    void update_weapon_drops(const std::vector<Toucher>& touchers, float dt_frames, WeaponSystem& weapons,
+                             const CollisionWorld& world, const CollisionWorld* moving);
+    void append_weapon_drops(std::vector<Placement>& models) const;
     unsigned take_bond_pickups() { const auto count = bond_pickups_; bond_pickups_ = 0; return count; }
     std::optional<Vec3> update_searchlights(const std::vector<Toucher>& touchers, const CollisionWorld& world,
                                            float frames, const CollisionWorld* moving = nullptr);
@@ -225,16 +233,21 @@ public:
     const std::vector<ScriptPlayerAnchor>& script_players() const { return script_players_; }
     std::vector<ScriptPlayerAnchor>& script_players() { return script_players_; }
     std::vector<SoundRequest> take_sounds();
+    bool transient_channel(int channel) const { return transient_channels_[std::size_t(channel)]; }
     // Use-action entry for Movement's `Player_Activate` probe (Cross): toggles the nearest
     // door / switch / lock / monitor / fusebox in the sphere, true when something took it.
     bool activate_at(const Vec3& center, float radius);
+    std::uint16_t alarm_switch_near(const Vec3& point) const;
     // Music events (`MusicTrigger_Update`: id with value 2) for the music hook.
     std::vector<std::uint32_t> take_music();
     // HUD text (`Hint_Update`, locked doors): (label, frames, type).
+    static constexpr int kPickupTextType = 6;  // Pickup_Handler's Text_AddMsg type
     struct Text {
         std::uint32_t label = 0;
         int frames = 180;
         int type = 1;
+        std::uint32_t arg_label = 0;
+        int count = 0;
     };
     std::vector<Text> take_texts();
 
@@ -263,15 +276,24 @@ public:
         float hp = 50;
         std::uint32_t sound = 0;
         std::uint16_t gate = 0;  // Destroy gate channel (param 1); 0 = damage-driven
+        std::uint16_t out_channel = 0;  // Destroy_Smash writes param 0
         bool broken = false;
         std::array<float, 3> center{};
         float radius = 1;
         std::size_t damaged_model = SIZE_MAX;
+        std::size_t damaged_placement = SIZE_MAX;  // disabled reference for a separately placed wreck
         bool precise_hits = false;
     };
     const std::vector<Breakable>& breakables() const { return breakables_; }
 
 private:
+    struct LaserTrip {
+        std::size_t placement;
+        std::uint16_t output, disable;
+        std::vector<PathKey> path;
+        float duration = 0;
+        float phase = 0;
+    };
     struct Sensor {
         std::size_t placement = 0;
         std::uint16_t alarm_channel = 0, gate_channel = 0;
@@ -304,8 +326,14 @@ private:
         std::uint16_t out = 0;  // Lock/Monitor/FuseBox unlock channel (param 1)
         std::uint32_t label = 0;
         std::uint16_t sound = 0, disable = 0;  // Hint sound and disable channel
-        std::uint32_t event = 0;             // MusicTrigger event id (param 2)
         bool fired = false;                  // one-shot latches (Hint/SoundTrigger)
+    };
+    struct MusicTrigger {
+        std::uint16_t channel, stop_channel;
+        std::uint32_t event;
+        bool once;
+        float remaining = 0;
+        bool retired = false;
     };
     struct PickupObj {
         std::size_t placement = 0;
@@ -313,9 +341,16 @@ private:
         std::uint32_t arg0 = 0, arg1 = 0;
         std::uint16_t channel = 0;
         std::uint32_t sound = 245;  // pickup jingle (param 4, 0xFFFF = default)
-        std::uint32_t respawn = 0;  // frames until it comes back (param 6, 0 = never)
+        std::uint16_t respawn_units = 0;  // param 5: 10 s units, 0 = one-shot, 0xFFFF = always present
         float respawn_in = 0;
         bool taken = false;
+    };
+    struct WeaponDrop {
+        Placement model;
+        Vec3 center;
+        float reach;
+        int weapon, rounds;
+        float remaining;
     };
     struct StaticNote {  // ambience/visual/static: kept for census + renderer only
         std::size_t placement = 0;
@@ -327,10 +362,12 @@ private:
     void object_bounds(std::size_t placement, std::array<float, 3>& mn, std::array<float, 3>& mx) const;
     bool touch_test(std::size_t placement, const Toucher& t) const;
     bool use_door(DoorObject& d);  // `Door_Activate` toggle/deny for one use edge
+    void smash(Breakable& b);
     bool use_switch(Switch& sw);   // switch toggle / lock-out set for one use edge
     void tick_switches(const std::vector<Toucher>& touchers, const std::vector<bool>& use_pressed);
     void tick_damage(const std::vector<Toucher>& touchers, const WeaponEvents& weapon_events, float dt_frames,
                      WeaponSystem* weapons, const HurtSink& hurt);
+    bool collect_arms_pickup(WeaponSystem& weapons, int slot, bool ammo_only, int id, int rounds);
 
     Level& level_;
     std::uint32_t level_id_ = 0;
@@ -338,6 +375,9 @@ private:
     sp::SwitchChannels& channels_;
     CollisionWorld trigger_volumes_;
     std::vector<TriggerObject> triggers_;
+    std::vector<LaserTrip> laser_trips_;
+    std::array<bool, 256> transient_channels_{};
+    float laser_test_remaining_ = 0;
     std::vector<DoorObject> doors_;
     std::vector<Breakable> breakables_;
     std::vector<Sensor> sensors_;
@@ -346,7 +386,9 @@ private:
     std::vector<Turret> turrets_;
     std::vector<Volume> volumes_;
     std::vector<Switch> switches_;
+    std::vector<MusicTrigger> music_triggers_;
     std::vector<PickupObj> pickups_;
+    std::vector<WeaponDrop> weapon_drops_;
     std::vector<StaticNote> statics_;
     std::vector<TriggerObject> multiplex_;  // types 3/4/5/12 live here (same update, no volume)
     std::vector<ThirdCamAnchor> thirdcams_;
@@ -373,6 +415,7 @@ private:
     std::uint16_t exit_channel_ = 0;
     unsigned bond_pickups_ = 0;
     std::array<std::uint8_t, 256> prev_{};  // channel snapshot for rising edges
+    std::array<std::uint64_t, 256> channel_activated_{};
     std::uint64_t tick_ = 0;
 
     static CollisionWorld make_volumes(Level& level);

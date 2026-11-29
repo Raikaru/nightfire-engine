@@ -27,6 +27,7 @@ struct RoadHandling {
     float speed_limit = 0;   // horizontal m/s, zero uses the original physics limit
     float boost_headroom = 0;
     bool wall_slide = false;
+    bool require_ground = false;
 };
 
 // A player/AI car simulated the way PBondCar::ProcessPhysics does (sub_18CEF8 with the tyre model
@@ -46,6 +47,7 @@ public:
     // Puts the car at rest with its body centre at `position` facing yaw (forward = (sin yaw, 0, cos yaw)).
     // Also the original's InitializeCarVariables (sub_187350): gear 1, timers cleared, no ground cached.
     void reset(const Vec3& position, float yaw);
+    void set_scene_pose(const Vec3& position, const Axes& axes, const Vec3& velocity);
 
     // Advances one fixed 60 Hz tick (kTickDt) with the controller state of this tick.
     void step(const DriveInput& input, const CollisionWorld& world);
@@ -82,6 +84,10 @@ public:
     // Shove the whole car (car-car separation in Mission): translates the body; the wheel
     // poses re-derive from it on the next step.
     void nudge(const Vec3& dp) { body_.set_position(body_.position() + dp); }
+    void resolve_car_contact(const Vec3& displacement, const Vec3& velocity_change) {
+        nudge(displacement);
+        body_.add_momentum(velocity_change * body_.mass());
+    }
     const VehicleParams& params() const { return params_; }
     const std::optional<SegmentHit>& wall_scrape() const { return wall_scrape_; }
 

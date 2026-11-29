@@ -58,9 +58,9 @@ PadState poll_pad(SDL_Gamepad* gamepad) {
     if (key(SDL_SCANCODE_S, SDL_SCANCODE_DOWN)) pad.buttons |= kPadSquare;
     if (key(SDL_SCANCODE_SPACE)) pad.buttons |= kPadCircle;
     if (key(SDL_SCANCODE_C)) pad.buttons |= kPadTriangle;
-    if (key(SDL_SCANCODE_Q)) pad.buttons |= kPadL2;
+    if (key(SDL_SCANCODE_V)) pad.buttons |= kPadL2;
     if (key(SDL_SCANCODE_J)) pad.buttons |= kPadR1;
-    if (key(SDL_SCANCODE_K)) pad.buttons |= kPadL1;
+    if (key(SDL_SCANCODE_Q, SDL_SCANCODE_K)) pad.buttons |= kPadL1;
     if (key(SDL_SCANCODE_X)) pad.buttons |= kPadR2;
     if (key(SDL_SCANCODE_Z)) pad.buttons |= kPadLeft;
     const int steer = int(key(SDL_SCANCODE_D, SDL_SCANCODE_RIGHT)) - int(key(SDL_SCANCODE_A, SDL_SCANCODE_LEFT));
@@ -359,13 +359,16 @@ int run(int argc, char** argv) {
         }
     };
     Run run{level, renderer, o.car};
+    renderer.upload_track_props(run.mission.session().track_props());
     const bool alpine_lighting = level.snow_track();
+    const bool paris_lighting = desc->viv == "MIS01";
     SceneRenderer::Handle sky_handle{}, snow_underlay{};
-    if (alpine_lighting) {
+    if (alpine_lighting || paris_lighting) {
         renderer.set_key_light(level.key_light_direction(), level.key_light_colour());
         sky_handle = renderer.upload(level.render_extras().sky);
-        snow_underlay = renderer.upload(build_snow_underlay(run.mission.session().collision(), level.track()));
     }
+    if (alpine_lighting)
+        snow_underlay = renderer.upload(build_snow_underlay(run.mission.session().collision(), level.track()));
     std::printf("%.*s: %zu track instances (%zu unresolved), %zu batches, %zu AI, %zu pickups\n",
                 int(desc->name.size()), desc->name.data(), track.instances, track.unresolved,
                 track.batches.size(), run.mission.ai().size(), run.mission.pickups().size());
@@ -414,10 +417,8 @@ int run(int argc, char** argv) {
         }
         audio->update_vehicle(vs, SoundPath{});
         for (const SoundEvent& s : mission.drain_sfx()) {
-            // Bank roles: weapons in Generic, engine voices in Engine, impacts in Collisions.
-            if (!audio->play_sample("Generic", s.name, {.volume = s.volume})) 
-                if (!audio->play_sample("Engine", s.name, {.volume = s.volume}))
-                    audio->play_sample("Collisions", s.name, {.volume = s.volume});
+            for (const auto role : {"Generic", "Engine", "Collisions", "Smackables"})
+                if (audio->play_sample(role, s.name, {.volume = s.volume})) break;
         }
         if (!o.wav.empty()) {
             std::int16_t block[800 * 2];
@@ -444,7 +445,8 @@ int run(int argc, char** argv) {
         Mat4 vp;
         Vec3 eye{0, 0, 0}, view_target{0, 0, 0}, view_up{0, 1, 0};
         if (!o.free_camera) {
-            const CameraPose& c = session.camera_pose();
+            const auto& scene = mission.vanquish_scene_camera();
+            const CameraPose& c = scene ? *scene : session.camera_pose();
             vp = mul(perspective(c.fovy, float(w) / float(h), c.znear, c.zfar), drive_view_matrix(c.eye, c.target, c.up));
             eye = c.eye;
             view_target = c.target;
@@ -458,15 +460,19 @@ int run(int argc, char** argv) {
             renderer.set_view_lights(eye, level.render_extras().lamps, session.player_position(), session.player_forward());
             renderer.draw_sky(sky_handle, vp, eye);
             renderer.draw(snow_underlay, vp, identity(), true, 0.0f, o.free_camera ? 0.5f : session.camera_pose().znear);
+        } else if (paris_lighting) {
+            renderer.draw_sky(sky_handle, vp, eye);
+            renderer.set_street_lights(eye, view_target, level.render_extras().street_lamps);
         }
         renderer.draw(track_handle, vp);
+        renderer.draw_track_props(vp, session.track_impacts());
         if (!o.free_camera) {
             renderer.draw(run.body, vp, session.player_body_matrix());
             if (session.has_wheels())
                 for (int i = 0; i < 4; ++i) renderer.draw(run.wheels[i], vp, session.wheel_matrix(i));
             for (std::size_t i = 0; i < mission.ai().size(); ++i) {
                 const AiCar& a = mission.ai()[i];
-                if (a.model < 0) continue;
+                if (!a.active || a.model < 0) continue;
                 if (a.driver->role() == AiRole::Heli) {
                     renderer.draw(run.ai[i].body, vp, mission.heli_matrix(*a.driver));
                     continue;

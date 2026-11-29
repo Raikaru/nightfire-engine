@@ -6,6 +6,34 @@
 #include <numbers>
 
 namespace nf::driving {
+namespace {
+
+SceneMesh paris_skydome() {
+    constexpr int rings = 12, sectors = 48;
+    constexpr float pi = std::numbers::pi_v<float>;
+    SceneMesh mesh;
+    auto& batch = mesh.batches.emplace_back();
+    batch.shape = "sky1";
+    batch.fogged = false;
+    for (int r = 0; r <= rings; ++r) {
+        const float elevation = -0.13f + (0.5f * pi + 0.13f) * float(r) / rings;
+        const float radius = std::cos(elevation);
+        for (int s = 0; s <= sectors; ++s) {
+            const float angle = 2.0f * pi * float(s) / sectors;
+            const float x = radius * std::cos(angle), z = radius * std::sin(angle);
+            batch.vertices.push_back({{1800.0f * x, 780.0f * std::sin(elevation), 1800.0f * z},
+                                      {0.5f + 0.49f * x, 0.5f + 0.49f * z}, 0xFF7C6E80});
+        }
+    }
+    for (unsigned r = 0; r < rings; ++r)
+        for (unsigned s = 0; s < sectors; ++s) {
+            const unsigned a = r * (sectors + 1) + s, b = a + sectors + 1;
+            batch.indices.insert(batch.indices.end(), {a, a + 1, b, b, a + 1, b + 1});
+        }
+    return mesh;
+}
+
+} // namespace
 
 const std::vector<LevelDesc>& driving_levels() {
     // Mission archives; names follow the track data (Paris prelude, Alps chase, ...).
@@ -50,8 +78,13 @@ DrivingLevel::DrivingLevel(const std::filesystem::path& gamedir, const LevelDesc
     crp_ = read_file(crp_path);
     carp_ = std::make_unique<CarpFile>(crp_);
     elf_ = carp_->load_elf();
-    track_ = build_track_scene(*carp_, elf_, detached, snow_track() ? &render_extras_ : nullptr, desc.viv == "MIS4",
+    const bool paris = desc.viv == "MIS01";
+    track_ = build_track_scene(*carp_, elf_, detached, snow_track() || paris ? &render_extras_ : nullptr,
+                               desc.viv == "MIS4" || paris,
                                inactive_track_instances());
+    // The Paris sky placements point at the original sky effects. Fall back to
+    // a camera-centered dome sampling the disc's circular sky texture.
+    if (paris && render_extras_.sky.batches.empty()) render_extras_.sky = paris_skydome();
 
     // `sn` records name the shape libraries of the object (sub_1A9600), slot order = TEX<slot>.
     std::vector<std::pair<int, std::string>> sn;
@@ -103,14 +136,43 @@ DrivingLevel::DrivingLevel(const std::filesystem::path& gamedir, const LevelDesc
         const Attributes light = Attributes::parse_flat(read_text(light_path));
         const std::array<float, 4> sky = light.get_vec4("ambientsky{world}", {1, 1, 1, 0});
         ambient_ = {sky[0], sky[1], sky[2]};
-        if (snow_track()) {
+        const auto colour = [&](const std::string& key, const std::array<float, 4>& fallback = {}) {
+            const auto value = light.get_vec4(key, fallback);
+            return Vec3{value[0], value[1], value[2]};
+        };
+        const auto direction = [&](const std::string& key, const std::string& group) {
             constexpr float to_rad = std::numbers::pi_v<float> / 180.0f;
-            const float yaw = light.get_float("light1angley{world}", 0) * to_rad;
-            const float pitch = light.get_float("light1anglex{world}", -90) * to_rad;
-            key_light_direction_ = {-std::sin(yaw) * std::cos(pitch), -std::sin(pitch),
-                                    -std::cos(yaw) * std::cos(pitch)};
-            const auto colour = light.get_vec4("light1{world}", {});
-            key_light_colour_ = Vec3{colour[0], colour[1], colour[2]} * 0.25f;
+            const float yaw = light.get_float(key + "angley" + group, 0) * to_rad;
+            const float pitch = light.get_float(key + "anglex" + group, -90) * to_rad;
+            return Vec3{-std::sin(yaw) * std::cos(pitch), -std::sin(pitch), -std::cos(yaw) * std::cos(pitch)};
+        };
+        if (snow_track() || paris) {
+            key_light_direction_ = direction("light1", "{world}");
+            key_light_colour_ = colour("light1{world}") * (paris ? 0.12f : 0.25f);
+        }
+        if (paris) {
+            character_ambient_ = colour("ambientsky{character}", {0.20f, 0.22f, 0.18f, 0});
+            character_ground_ = colour("ambientground{character}", {0.30f, 0.36f, 0.42f, 0});
+            for (std::size_t i = 0; i < character_light_colours_.size(); ++i) {
+                const std::string key = "light" + std::to_string(i + 1);
+                character_light_directions_[i] = direction(key, "{character}");
+                character_light_colours_[i] = colour(key + "{character}");
+            }
+        }
+    }
+    constexpr std::string_view glare_path = "data\\tuning\\Render\\Glare\\default.tun";
+    if (paris && has_file(glare_path)) {
+        const Attributes glare = Attributes::parse_flat(read_text(glare_path));
+        const auto glare_colour = [&](const std::string& key, const Vec3& fallback) {
+            const auto c = glare.get_vec4(key, {255, fallback[0] * 255.0f, fallback[1] * 255.0f, fallback[2] * 255.0f});
+            return Vec3{c[1], c[2], c[3]} * (c[0] / (255.0f * 255.0f));
+        };
+        for (TrackLamp& lamp : render_extras_.street_lamps) {
+            const std::string suffix = "{" + std::to_string(lamp.glare) + "}";
+            lamp.halo_colour = glare_colour("halocol" + suffix, lamp.halo_colour);
+            lamp.spike_colour = glare_colour("spikecol" + suffix, lamp.spike_colour);
+            lamp.halo_size = std::clamp(glare.get_float("halosize" + suffix, lamp.halo_size), 0.0f, 3.0f);
+            lamp.spike_size = std::clamp(glare.get_float("spikesize" + suffix, lamp.spike_size), 0.0f, 3.0f);
         }
     }
 }

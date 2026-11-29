@@ -283,7 +283,8 @@ void LevelRenderer::classify_placements() {
         }
         bool cel = (inst.flags & 0x8000) != 0;
         if (!cel && is_non_drawable_class(inst.object_class())) continue;
-        bool hidden = (model.flags & kModelHidden) || (!cel && (model.flags & 0x8000));
+        // Script templates are registered as models, then instantiated by EntityStart.
+        bool hidden = (model.flags & kModelHidden) || (!cel && ((model.flags & 0x8000) || (inst.flags & 0x2000)));
         if (hidden) hidden_.push_back(item);
         else if (model.flags & kModelWeaponLayer) weapon_.push_back(item);
         else if (model.flags & kModelAlphaList) alpha_.push_back(item);

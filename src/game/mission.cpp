@@ -1,12 +1,15 @@
 #include "game/mission.hpp"
+#include "audio/music_director.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 #include "assets/game_files.hpp"
 #include "assets/character.hpp"
 #include "game/drone.hpp"
 #include "game/drone_system.hpp"
+#include "game/drone_weap.hpp"
 #include "game/player.hpp"
 #include "game/sp_common.hpp"
 #include "game/weapons.hpp"
@@ -50,6 +53,13 @@ MissionSystem::MissionSystem(Level& level, std::uint32_t level_id, const Mission
         }
     }
     if (sp_) {
+        sp_->drones().callbacks().on_drop_weapon = [this](drone::Drone& d) { drop_drone_weapon(d); };
+        sp_->on_alarm_pressed = [this](const Vec3& point) {
+            const auto channel = objects_->alarm_switch_near(point);
+            if (channel == 0) return false;
+            set_channel(channel, 1);
+            return true;
+        };
         sp_->on_mission_fail = [this](drone::Drone&, int reason, std::uint32_t label) {
             if (state_ != State::Playing) return;
             // DoorGuardHandler reports a blown cover failure through switch 99.
@@ -57,13 +67,45 @@ MissionSystem::MissionSystem(Level& level, std::uint32_t level_id, const Mission
                 set_channel(99, 1);
                 label = 0x04000033;
             }
-            if (label != 0) texts_.push_back({label, 300, 3});
             fail_mission(label);
         };
     }
 }
 
 MissionSystem::~MissionSystem() = default;
+
+void MissionSystem::drop_drone_weapon(drone::Drone& d) {
+    const int id = std::exchange(d.weapon, 0);
+    if (id <= 0 || id >= WeaponTable::kWeaponCount) return;
+    const WeaponTable& table = weapons_.table();
+    const WeaponDef& weapon = table.weapon(id);
+    if (weapon.pickup_celglist == 0) return;
+
+    const Vec3 origin = drone::weap::drop_position(d, weapon.drop_bone);
+    auto floor = d.sys->collision().point_on_floor(origin, 1.0f);
+    if (moving_geometry_) {
+        const auto moving_floor = moving_geometry_->point_on_floor(origin, 1.0f);
+        if (moving_floor && (!floor || (*moving_floor)[1] > (*floor)[1])) floor = moving_floor;
+    }
+    const Vec3 pos = floor.value_or(origin);
+    Mat4 transform = identity();
+    std::copy(pos.begin(), pos.end(), transform.begin() + 12);
+    const auto add = [&](int item, int rounds) {
+        const auto hash = table.weapon(item).pickup_celglist;
+        const auto ref = d.sys->bank().find_model(hash);
+        if (!ref || ref->chunk >= level_.chunks().size()) return;
+        const auto& models = level_.chunks()[ref->chunk].chunk.models;
+        if (ref->model >= models.size() || std::uint32_t(models[ref->model].hash) != hash) return;
+        objects_->add_weapon_drop({ref->chunk, ref->model, SIZE_MAX, transform}, item, rounds);
+    };
+    add(weapon.base, drone::weap::drop_rounds(weapon));
+    // AIMS-20 also drops its grenade ammunition as a separate item.
+    if (weapon.base == 26) {
+        const auto& ammo = table.weapon(27);
+        const float scale = game_rng().frand(0.5f) + 0.25f;
+        add(27, int(std::lrintf(float(ammo.clip_size) * scale)));
+    }
+}
 
 void MissionSystem::add_scripts(std::vector<std::pair<std::uint32_t, CutsceneBin>> scripts) {
     // Append: frontends add entries one at a time (`session_sp`) or all at once (`nfgame`).
@@ -169,10 +211,15 @@ void MissionSystem::ram_load(World& world, int slot, const Inventory& inv) {
 
 void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTiming timing,
                              const WeaponEvents* previous_weapon_events) {
-    if (!moving_geometry_ && level_id_ == 0x07000008) {
-        for (const auto* room : {"Room_Stairwell_T_1", "Room_Stairwell_T_2", "Room_Stairwell_T_3", "Room_Guardhouse_F2"})
-            world.enable_portal_geometry(room);
-        world.hide_room_overlap("Room_Guardhouse_F2", "Room_Outside_3");
+    if (!moving_geometry_) {
+        if (level_id_ == 0x07000008) {
+            for (const auto* room : {"Room_Stairwell_T_1", "Room_Stairwell_T_2", "Room_Stairwell_T_3", "Room_Guardhouse_F2"})
+                world.enable_portal_geometry(room);
+            world.hide_room_overlap("Room_Guardhouse_F2", "Room_Outside_3");
+        } else if (level_id_ == 0x07000002) {
+            // The bathhouse interior shell overlaps the south garden behind the exterior facade.
+            world.hide_room_overlap("southgarden0", "MergedEntity", true);
+        }
     }
      // Mines detonate through `WeaponSystem::explode_at` below, which needs the world for its
      // victim gather and shake; the weapon tick (which binds it) runs after this.
@@ -193,6 +240,8 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
         t.slot = i;
         const Vec3 base = p->pos - Vec3{0, p->stand_height - p->capsule_radius, 0};
         t.capsule = CylinderQuery{base, p->pos + Vec3{0, 0.5f, 0}, p->capsule_radius};
+        if (level_id_ == 0x0700000a && p->substate == SubState::Crouch)
+            t.capsule = CylinderQuery{base, base, p->capsule_radius};
         touchers.push_back(t);
     }
     if (sp_) {
@@ -205,6 +254,7 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
             t.is_player = false;
             t.slot = -1;
             t.capsule = CylinderQuery{d->feet() + Vec3{0, t.radius, 0}, d->pos, t.radius};
+            t.skin_hash = d->skin_hash;
             touchers.push_back(t);
         }
     }
@@ -213,6 +263,7 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
                    [&](int slot, float dmg, DamageType type, const std::array<float, 3>&) {
                        weapons_.hurt_player(slot, dmg, type, -1);
                    });
+    objects_->update_weapon_drops(touchers, dt, weapons_, world.collision(), moving_geometry_);
     // Touch and switch triggers can start a cutscene before the same frame's AI update.
     // Apply its time-zero locks before guards react to Bond entering the trigger.
     start_ready_scripts(world);
@@ -235,6 +286,7 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
     update_escape_copter(world, weapon_events, timing);
     update_moving_geometry(world);
     update_script_models(world, weapon_events);
+    update_ceiling_guns(world, dt);
     const auto illuminated = objects_->update_searchlights(touchers, world.collision(), timing.mul(), moving_geometry_);
     if (level_id_ == 0x07000005 && illuminated) {
         if (sp_ && !spotlight_contact_) sp_->alert_near_spotlight(*illuminated);
@@ -250,7 +302,7 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
     // outputs unconditionally), then export the merged state so drone 1-bits stay sticky.
     if (sp_) {
         for (int i = 0; i < 256; ++i)
-            if (sp_->channels.on(i)) channels_.set(i, true);
+            if (!objects_->transient_channel(i) && sp_->channels.on(i)) channels_.set(i, true);
     }
     for (int i = 0; i < 256; ++i) {
         const bool on = channels_.on(i);
@@ -275,12 +327,13 @@ void MissionSystem::update_moving_geometry(World& world) {
     for (const auto& blocker : objects_->dynamic_blockers())
         moving_geometry_->set_model_enabled(blocker.placement, blocker.visible);
     for (const auto& prop : objects_->breakables()) {
-        if (prop.damaged_model == SIZE_MAX) continue;
+        if (!prop.precise_hits && prop.damaged_model == SIZE_MAX) continue;
         const auto& p = level_.placements()[prop.placement];
         const auto model = prop.broken ? prop.damaged_model : p.model;
         auto [where, added] = breakable_models_.try_emplace(prop.placement, model);
         if (added || where->second != model) {
-            moving_geometry_->set_object_model(level_, prop.placement, model);
+            if (model == SIZE_MAX) moving_geometry_->set_model_enabled(prop.placement, false);
+            else moving_geometry_->set_object_model(level_, prop.placement, model);
             where->second = model;
         }
     }
@@ -442,6 +495,7 @@ bool MissionSystem::hit_copter_hull(const ImpactEvent& impact) const {
 
 void MissionSystem::update_script_models(World& world, const WeaponEvents& events) {
     script_models_.clear();
+    objects_->append_weapon_drops(script_models_);
     if (escape_copter_) escape_copter_->hull.reset();
     if (!character_bank_) return;
     for (auto& [hash, collider] : script_colliders_) collider.active = false;
@@ -504,7 +558,9 @@ void MissionSystem::update_script_models(World& world, const WeaponEvents& event
                 chunks[ref->chunk].entry.hash != character_bank_->chunks()[ref->chunk].entry.hash) continue;
             const auto& model = chunks[ref->chunk].chunk.models[ref->model];
             if (!pickup && entity.kind != 0x2f && std::any_of(level_.placements().begin(), level_.placements().end(), [&](const Placement& p) {
-                    return p.chunk == ref->chunk && p.model == ref->model;
+                    const auto flags = level_.map()->chunk.statics[p.instance].flags;
+                    const bool script_template = (flags & 0xa000) == 0x2000;
+                    return !script_template && p.chunk == ref->chunk && p.model == ref->model;
                 })) continue; // SpObjects owns the override for placed models
             if (pickup) {
                 const auto key = std::tuple{i, entity.stream, entity.hash};
@@ -521,7 +577,7 @@ void MissionSystem::update_script_models(World& world, const WeaponEvents& event
                     if (args[0] == 0 && id > 0 && id < WeaponTable::kWeaponCount)
                         taken = weapons_.give_weapon(0, weapons_.table().upgrade(id), amount);
                     if (args[0] == 1) taken = weapons_.give_ammo(0, id, amount);
-                    if (args[0] == 4) taken = true;
+                    if (args[0] == 2 || args[0] == 4) taken = true;  // key/mission item or channel-only pickup
                     if (taken) {
                         collected_script_pickups_.insert(key);
                         if (args[3] != 0) set_channel(std::uint16_t(args[3]), 1);
@@ -578,10 +634,11 @@ void MissionSystem::update_script_models(World& world, const WeaponEvents& event
         if (!collider.active) moving_geometry_->set_model_enabled(collider.handle, false);
 }
 
-CutscenePlayer* MissionSystem::play_script(std::uint32_t hash, bool stage) {
+CutscenePlayer* MissionSystem::play_script(std::uint32_t hash, bool stage, const Mat4& origin) {
     for (const auto& [h, bin] : scripts_) {
         if (h != hash) continue;
         auto player = std::make_unique<CutscenePlayer>(&bin, hash, this, character_bank_);
+        player->set_origin(origin);
         if (stage) player->stage();
         else {
             player->play(false);
@@ -596,19 +653,37 @@ CutscenePlayer* MissionSystem::play_script(std::uint32_t hash, bool stage) {
 }
 
 void MissionSystem::start_ready_scripts(World& world) {
-    // Script-player anchors: auto-play intros, channel edges for the rest.
+    // Script-player anchors can start automatically, on their channel, or on Action.
     const Player* bond = world.player(0);
     const bool can_trigger = state_ == State::Playing && bond && bond->alive();
     for (SpObjects::ScriptPlayerAnchor& a : objects_->script_players()) {
+        if (a.laser_console) {
+            if (!a.staged && can_trigger) a.staged = play_script(a.hash, true, level_.placements()[a.placement].transform);
+            if (!a.staged) continue;
+            const bool active = channels_.on(a.trigger_channel);
+            if (active != a.started) {
+                a.started = active;
+                if (active) a.staged->resume();
+                else a.staged->stage();
+            }
+            if (active && a.staged->time() >= 31) a.staged->pause();
+            continue;
+        }
         if (a.started) continue;
-        if (a.auto_play || (can_trigger && channels_.on(a.trigger_channel))) {
+        const Mat4& origin = level_.placements()[a.placement].transform;
+        const bool triggered = channels_.on(a.trigger_channel);
+        if (a.auto_play || (can_trigger && a.action_requested) || ((can_trigger || a.switch_visual) && triggered)) {
+            if (a.action_requested && a.latch_on_action) set_channel(a.trigger_channel, 1);
             a.started = true;
+            a.action_requested = false;
+            CutscenePlayer* scene = a.staged;
             if (a.staged) {
                 a.staged->resume();
                 std::printf("mission nis: %08x (resumed)\n", a.hash);
-            } else play_script(a.hash);
-        } else if (a.preload && a.trigger_channel != 0 && !a.staged && can_trigger) {
-            a.staged = play_script(a.hash, true);
+            } else scene = play_script(a.hash, false, origin);
+            if (scene) scene->inherit_locks(player_disabled_, drones_disabled_);
+        } else if (a.preload && !a.staged && can_trigger) {
+            a.staged = play_script(a.hash, true, origin);
             if (!a.staged) a.preload = false;
         }
     }
@@ -647,8 +722,19 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
     // Import drone-side writes (spawner completion, deaths, mission states) before evaluating.
     if (sp_) {
         for (int i = 0; i < 256; ++i)
-            if (sp_->channels.on(i)) channels_.set(i, true);
+            if (!objects_->transient_channel(i) && sp_->channels.on(i)) channels_.set(i, true);
     }
+    if (sp_ && (level_id_ == 0x07000009 || level_id_ == 0x0700000a)) {
+        const auto& guards = sp_->sp_drones();
+        const bool pending_alarm = std::any_of(guards.begin(), guards.end(), [](const drone::Drone* guard) {
+            return guard->alive() && !guard->hidden &&
+                   (guard->state() == sp::st::kStRunToAlarm || guard->state() == sp::st::kStPressAlarm);
+        });
+        if (pending_alarm) music(audio::music_event::kAlert, audio::music_event::kPendingGuardAlarm);
+    }
+    // Mission_MonitorObjectives (0x182b58): channel 96 is the protected
+    // civilian death signal, including Mayhew's authored death channel.
+    if (channels_.on(sp::kProtectedCivilianDeathChannel)) fail_mission(0x04000034);
     start_ready_scripts(world);
     if (std::uint32_t movie = objects_->take_movie()) play_script(movie);
     if (std::uint32_t dest = objects_->take_load_level()) {
@@ -664,6 +750,9 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
         if (auto handoff = p->take_handoff(); handoff && player_disabled_)
             player_handoff_ = handoff;
     }
+    // A scene can set the next anchor's channel on its last frame. Start the
+    // follow-up before committing a gameplay handoff or releasing the NPCs.
+    start_ready_scripts(world);
     // Route object + player queues into the hooks/queues.
     for (const SoundRequest& s : objects_->take_sounds()) {
         Vec3 pos{s.pos[0], s.pos[1], s.pos[2]};
@@ -671,7 +760,7 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
         if (hooks_.sound) hooks_.sound(s.id, pos, s.positional);
     }
     for (const SpObjects::Text& t : objects_->take_texts()) {
-        texts_.push_back({t.label, t.frames, t.type});
+        texts_.push_back({t.label, t.frames, t.type, t.arg_label, t.count});
         if (hooks_.message) hooks_.message(t.label, t.frames, t.type);
     }
     for (std::uint32_t ev : objects_->take_music()) {
@@ -744,6 +833,9 @@ void MissionSystem::monitor_objectives() {
                 state_ = State::Failed;
                 state_timer_ = 240;
                 fail_label_ = o.def.fail_label;
+                if (fail_label_ == 0xFFFFFFFF && o.def.channel == 97 &&
+                    (level_id_ == 0x07000009 || level_id_ == 0x0700000a))
+                    fail_label_ = 0x04000032;  // Tower 1: "The alarm was raised"
                 music(7, 1);
             }
             break;
@@ -797,6 +889,7 @@ void MissionSystem::finish_cutscene(World& world, CutscenePlayer& scene, FrameTi
     fast_forwarding_ = false;
     if (auto handoff = scene.take_handoff(); handoff && player_disabled_) player_handoff_ = handoff;
     fade_ = fade_target_;
+    start_ready_scripts(world);
     apply_script_locks(world);
 }
 
@@ -812,9 +905,18 @@ void MissionSystem::skip_cutscene(World& world, FrameTiming timing) {
 }
 
 void MissionSystem::finish_checkpoint_scene(World& world, std::uint32_t hash, FrameTiming timing) {
-    for (auto& anchor : objects_->script_players())
-        if (anchor.hash == hash) anchor.started = true;
-    if (auto* scene = play_script(hash)) {
+    Mat4 origin = identity();
+    for (auto& anchor : objects_->script_players()) {
+        if (anchor.hash != hash) continue;
+        anchor.started = true;
+        origin = level_.placements()[anchor.placement].transform;
+    }
+    const auto active = std::find_if(players_.begin(), players_.end(), [hash](const auto& scene) {
+        return scene->id() == hash && (scene->playing() || scene->staged());
+    });
+    CutscenePlayer* scene = active == players_.end() ? play_script(hash, false, origin) : active->get();
+    if (scene) {
+        if (scene->staged()) scene->resume();
         apply_script_locks(world);
         finish_cutscene(world, *scene, timing);
     }
@@ -912,7 +1014,10 @@ void MissionSystem::enable_drones(bool enable) {
     for (drone::Drone* d : sp_->sp_drones()) {
         if (!d) continue;
         if (enable) {
-            if (std::find(suspended_drones_.begin(), suspended_drones_.end(), d->id) != suspended_drones_.end())
+            // The opening scene can suspend fresh placements before Global ENTER
+            // sends their channel-gated enemies to WaitSwitch. That state owns their visibility.
+            if (d->smi.cur != drone::kStateWaitSwitch &&
+                std::find(suspended_drones_.begin(), suspended_drones_.end(), d->id) != suspended_drones_.end())
                 sp::enable_drone(*d, true);
         } else if (!d->ghost && !d->hidden) {
             suspended_drones_.push_back(d->id);
@@ -939,6 +1044,8 @@ void MissionSystem::fail_mission(std::uint32_t label) {
     state_ = State::Failed;
     state_timer_ = 240;
     fail_label_ = label;
+    pending_level_ = 0;
+    texts_.push_back({0x02000007, 240, 3});   // Mission Fail
     music(6, 1);
 }
 

@@ -13,6 +13,11 @@ float Drone::hurt(const DroneHit& hit) {
     shot_at_time = now();
     last_hit = hit;
     has_last_hit = true;
+    // The two Korsakov K5 variants send a stun message to campaign NPCs.
+    if (!sys->config().multiplayer && !hit.blast && (hit.weapon == 67 || hit.weapon == 68)) {
+        send_self(kMsgStunDart, 0, 0, &last_hit);
+        return 0.0f;
+    }
     float applied;
     if (is_bot() && hooks.bot_pain) applied = hooks.bot_pain(*this, hit);
     else applied = hit_damage(*this, hit.damage, hit.part, hit.weapon);

@@ -224,29 +224,34 @@ void RoomMap::enable_portal_geometry(std::string_view room) {
     if (found != rooms_.end()) found->portal_geometry = true;
 }
 
-void RoomMap::hide_room_overlap(std::string_view room, std::string_view overlap) {
+void RoomMap::hide_room_overlap(std::string_view room, std::string_view overlap, bool block_collision) {
     const auto source = std::find_if(rooms_.begin(), rooms_.end(), [&](const Room& r) { return r.name == room; });
     const auto outside = std::find_if(rooms_.begin(), rooms_.end(), [&](const Room& r) { return r.name == overlap; });
-    if (source != rooms_.end() && outside != rooms_.end())
+    if (source != rooms_.end() && outside != rooms_.end()) {
         source->hidden_overlap = std::size_t(outside - rooms_.begin());
+        source->block_overlap_collision = block_collision;
+    }
 }
 
-int RoomMap::portal_geometry_room(const CollisionWorld& world, const Vec3& p, int tracked_room) const {
+int RoomMap::geometry_room(const CollisionWorld& world, const Vec3& p, int tracked_room, bool collision) const {
+    const auto filters_geometry = [collision](const Room& r) {
+        return r.portal_geometry || (r.hidden_overlap && (!collision || r.block_overlap_collision));
+    };
     // A fresh bounds search near a doorway can choose the overlapping exterior shell.
     if (tracked_room >= 0 && std::size_t(tracked_room) < rooms_.size() &&
-        rooms_[tracked_room].portal_geometry && contains(tracked_room, p))
+        filters_geometry(rooms_[tracked_room]) && contains(tracked_room, p))
         return tracked_room;
 
     bool candidate = false;
     for (std::size_t i = 0; i < rooms_.size(); ++i) {
-        if (rooms_[i].portal_geometry && contains(int(i), p)) {
+        if (filters_geometry(rooms_[i]) && contains(int(i), p)) {
             candidate = true;
             break;
         }
     }
     if (!candidate) return kNone;
     const int room = find(p, world);
-    return room != kNone && rooms_[room].portal_geometry ? room : kNone;
+    return room != kNone && filters_geometry(rooms_[room]) ? room : kNone;
 }
 
 std::vector<std::size_t> RoomMap::omitted_placements(const std::vector<bool>& reached) const {
@@ -263,8 +268,14 @@ std::vector<std::size_t> RoomMap::omitted_placements(const std::vector<bool>& re
 
 std::vector<std::size_t> RoomMap::blocked_geometry(const CollisionWorld& world, const Vec3& from,
                                                   const Vec3& to, float radius, int tracked_room) const {
-    const int start = portal_geometry_room(world, from, tracked_room);
+    const int start = geometry_room(world, from, tracked_room, true);
     if (start == kNone) return {};
+    const Room& room = rooms_[start];
+    if (!room.portal_geometry) {
+        std::vector<bool> reached(rooms_.size(), true);
+        reached[*room.hidden_overlap] = false;
+        return omitted_placements(reached);
+    }
     Vec3 lo{}, hi{};
     for (int i = 0; i < 3; ++i) {
         lo[i] = std::min(from[i], to[i]) - radius;
@@ -283,13 +294,19 @@ std::vector<std::size_t> RoomMap::blocked_geometry(const CollisionWorld& world, 
             pending.push_back(portal.dest);
         }
     }
+    if (room.hidden_overlap && room.block_overlap_collision) reached[*room.hidden_overlap] = false;
     return omitted_placements(reached);
 }
 
 std::vector<std::size_t> RoomMap::hidden_geometry(const CollisionWorld& world, const Vec3& eye,
                                                  const Mat4& vp, int tracked_room) const {
-    const int start = portal_geometry_room(world, eye, tracked_room);
+    const int start = geometry_room(world, eye, tracked_room, false);
     if (start == kNone) return {};
+    if (!rooms_[start].portal_geometry) {
+        std::vector<bool> reached(rooms_.size(), true);
+        reached[*rooms_[start].hidden_overlap] = false;
+        return omitted_placements(reached);
+    }
     struct View {
         int room;
         float left, bottom, right, top;
@@ -378,12 +395,12 @@ void Player::swim_direction() {
 void Player::update_swim(const ActionInput& input, FrameTiming timing) {
     // Player_Update, case 3.
     move(input, timing, 1.0f);
-    if (!rooms || water.room == RoomMap::kNone) return;
     const float level = water_level();
     if ((body_flags & body::kOnGround) != 0 && level <= pos[1] - kSurfaceOffset) {
         look_state_ = 2;   // stepped out of the pool onto the floor
         set_substate(SubState::Walk, timing);
     }
+    if (level == kNoWater) return;
     // The swimmer may not rise above the surface: clamp the world-space step, then bring it back to body space.
     const Basis axes = orientation();
     Vec3 world = axes[0] * velocity[0] + axes[1] * velocity[1] + axes[2] * velocity[2];
@@ -400,7 +417,6 @@ void Player::monitor_air(FrameTiming timing) {
     // Player_MonitorAir.
     ++water.frame;
     water.meter_enabled = substate == SubState::Swim || substate == SubState::Wire;
-    if (!rooms || water.room == RoomMap::kNone) return;
     const float level = water_level();
     const bool zero_g = substate == SubState::ZeroG || substate == SubState::ZeroGWalk;
     const bool head_under = head_position()[1] < level;

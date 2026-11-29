@@ -3,6 +3,8 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -22,9 +24,20 @@ namespace nf {
 // after the GS modulate) and the lights only matter for tinted (< 1) objects. Without lights the original runs
 // `_$ROTATE_FAST` / `_$ROTATE_TWEEK`: the same base colour.
 struct CharacterLighting {
+    struct Directional {
+        Vec3 direction;
+        Vec3 colour;
+    };
     LightSetup lights;
     std::array<float, 3> tint{1, 1, 1};
     float alpha = 1.0f;      // TweakA (obj+0x106) / 128: fades and drone deaths drive it, 0x80 = 1.0
+    std::span<const Directional> directional{};
+    std::optional<Vec3> ground_tint;
+};
+
+struct CharacterAttachment {
+    std::uint32_t hash;
+    Mat4 transform;  // object space
 };
 
 class CharacterRenderer {
@@ -45,14 +58,15 @@ public:
     void draw(const Camera& cam, float aspect, const SkinDef& skin, const Palette& palette, const Mat4& model,
               unsigned sleeve = 0, const std::vector<float>& facial = {}, const CharacterLighting& lighting = {},
               std::uint32_t hidden_part = 0, std::uint32_t attached_hash = 0,
-              const Mat4& attached_matrix = Mat4{}, bool weapon_arm_only = false);
+              const Mat4& attached_matrix = Mat4{}, bool weapon_arm_only = false,
+              std::span<const CharacterAttachment> extra_attachments = {});
 
     void draw_projected(const Mat4& view_projection, const Vec3& view_right, const Vec3& view_up,
                         const SkinDef& skin, const Palette& palette, const Mat4& model,
                         unsigned sleeve = 0, const std::vector<float>& facial = {},
                         const CharacterLighting& lighting = {}, std::uint32_t hidden_part = 0,
                         std::uint32_t attached_hash = 0, const Mat4& attached_matrix = Mat4{},
-                        bool weapon_arm_only = false);
+                        bool weapon_arm_only = false, std::span<const CharacterAttachment> extra_attachments = {});
 
     // Union of the bind-pose bounding boxes of the skin's meshes (skinned meshes and rigid parts).
     void bounds(const SkinDef& skin, unsigned sleeve, Vec3& lo, Vec3& hi);
@@ -95,6 +109,8 @@ private:
           u_alpha_ = -1, u_env_ = -1;
     GLint u_cam_right_ = -1, u_cam_up_ = -1;
     std::array<GLint, 2> u_light_pos_{}, u_light_col_{}, u_light_inv_r2_{};
+    GLint u_directional_count_ = -1, u_ground_tint_ = -1;
+    std::array<GLint, 2> u_directional_dir_{}, u_directional_col_{};
     std::map<std::pair<std::size_t, std::int32_t>, GLuint> textures_;
     std::map<std::pair<std::size_t, std::size_t>, GpuMesh> skinned_;
     std::map<std::tuple<std::size_t, std::size_t, std::uint8_t>, GpuMesh> parts_;

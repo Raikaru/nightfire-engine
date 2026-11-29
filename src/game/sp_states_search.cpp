@@ -338,6 +338,7 @@ int state_go_to_goal_position(Drone& d, const Msg& m) {
         const int status = move_to_ai_goal(d);
         switch (status) {
         case 0: case 1: case 2:
+            set_angle_to_dest(d);
             anim_call(d, 0, kRun);
             return 1;
         case 9: case 0xc:

@@ -27,11 +27,20 @@ struct Article {
     std::string name;
     std::map<int, std::string> part_symbol;   // `as` index -> model symbol
     Bytes animated_parts;                   // optional model-space instance table
+    Bytes smackable_parts;
     Bytes lamp_effects;
     std::map<int, Bytes> piece_keys;
     Vec3 bounds_min{}, bounds_max{};
     bool has_bounds = false, multipart = false;
 };
+
+std::optional<bool> smackable_is_glass(std::string_view article) {
+    // These MIS4 articles declare PHYS::Glass, PHYS::Paris_Patio,
+    // PHYS::Paris_PatioChair or PHYS::StreetTable in their event tables.
+    if (article == "POSV_Resturant_Glass" || article == "POSV_Resturant_REARGlass") return true;
+    if (article == "PLSVstreet_table" || article == "PLSV_rest_table" || article == "PLSV_chair") return false;
+    return std::nullopt;
+}
 
 struct ChainData {
     std::vector<MeshVertex> vertices;
@@ -323,11 +332,12 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
             else if (e.tag == "sr") sr[e.index] = &e;
             else if (e.tag == "in") {
                 a.multipart |= e.count > 1;
+                if (e.index == 0 && authored_draw_lists && extras) a.smackable_parts = carp.payload(e);
                 if (e.index == 1 && (!detached.empty() || extras)) a.animated_parts = carp.payload(e);
             } else if (extras && e.tag == "ef" && e.index == 1) a.lamp_effects = carp.payload(e);
         }
-        if (extras && !detached.empty() && (a.name == "BigBridgeExplosion" ||
-            a.name == "CHAL_LoftRail_Smash" || a.name == "CHAL_Balc_Smash"))
+        if (extras && (a.name == "crane_ramp" || (!detached.empty() &&
+            (a.name == "BigBridgeExplosion" || a.name == "CHAL_LoftRail_Smash" || a.name == "CHAL_Balc_Smash"))))
             for (std::size_t m = entries[h].first_member; m < entries[h].first_member + entries[h].count; ++m)
                 if (entries[m].tag == "aq") a.piece_keys[entries[m].index] = carp.payload(entries[m]);
         for (auto& [k, e] : as) {
@@ -506,6 +516,26 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
         if (auto it = parts.find(key); it != parts.end()) return it->second;
         PartMesh& pm = parts[key];
         const Article& a = articles[art];
+        if (a.has_bounds && a.name.starts_with("Water_big")) {
+            // MIS01's water uses an effect slot. Lay its static surface at the
+            // article height using the placed section bounds and stock water art.
+            const auto& lo = a.bounds_min;
+            const auto& hi = a.bounds_max;
+            constexpr float period = 52.0f;
+            constexpr std::uint32_t tint = 0xFF282A24;
+            ChainData surface;
+            surface.shape = "wat1";
+            surface.vertices = {
+                {{lo[0], lo[1], lo[2]}, {lo[0]/period, lo[2]/period}, tint},
+                {{lo[0], lo[1], hi[2]}, {lo[0]/period, hi[2]/period}, tint},
+                {{hi[0], lo[1], lo[2]}, {hi[0]/period, lo[2]/period}, tint},
+                {{hi[0], lo[1], hi[2]}, {hi[0]/period, hi[2]/period}, tint},
+            };
+            surface.strips.emplace_back(0, 4);
+            pm.chains.push_back(std::move(surface));
+            pm.ok = true;
+            return pm;
+        }
         if (extras && a.has_bounds && (a.name == "Chal_WinGlass" || a.name == "Chal_WinGlassSm")) {
             // The window draw packets are shared by longer joined walls.
             // Instantiate each pane from its own extent and glass material.
@@ -604,7 +634,37 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
         placement[15] = 1;
         std::vector<std::pair<int, Mat4>> wanted;
         const Article& article = articles[art];
-        const bool sky = extras && (article.name == "sky01_G" || article.name == "sky02_G" ||
+        if (const auto glass = smackable_is_glass(article.name); glass && !article.smackable_parts.empty()) {
+            TrackSmackable prop{placement, article.bounds_min, article.bounds_max, *glass, {}, {}};
+            const Bytes bind = article.smackable_parts;
+            for (std::size_t off = 0; off + 64 <= bind.size(); off += 64) {
+                if (load<std::uint16_t>(bind, off + 30) != 0x6173) continue;
+                const PartMesh& pm = part_mesh(art, load<std::uint16_t>(bind, off + 28));
+                if (!pm.ok) continue;
+                Mat4 local;
+                for (std::size_t k = 0; k < local.size(); ++k) local[k] = f32(bind, off + 4 * k);
+                local[3] = local[7] = local[11] = 0;
+                local[15] = 1;
+                TrackSmackable::Piece piece{mul(placement, local), {}};
+                for (const ChainData& chain : pm.chains) {
+                    MeshBatch& batch = piece.mesh.batches.emplace_back();
+                    batch.shape = chain.shape;
+                    batch.translucent = chain.translucent;
+                    batch.alpha_test = chain.alpha_test;
+                    batch.vertices = chain.vertices;
+                    append_triangles(batch, 0, chain);
+                }
+                // The leading flag bit hides the broken fragments at rest.
+                if (bind[off + 12] & 1) prop.debris.push_back(std::move(piece));
+                else prop.intact = std::move(piece);
+            }
+            if (!prop.intact.mesh.batches.empty()) {
+                extras->smackables.push_back(std::move(prop));
+                continue;
+            }
+        }
+        const bool sky = extras && (article.name == "sky01" || article.name == "sky02" ||
+                                    article.name == "sky01_G" || article.name == "sky02_G" ||
                                     article.name == "sky01_snow2" || article.name == "sky04_snow2cloud");
         if (sky) placement[12] = placement[13] = placement[14] = 0;
         const bool lamp_fixture = extras && article.name == "POBG_parkinglotlight";
@@ -623,12 +683,34 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                 const Vec3 socket{f32(effect, 0), f32(effect, 4), f32(effect, 8)};
                 extras->lamps.push_back(transform_point(placement, socket) + Vec3{0, -0.18f, 0});
             }
+        if (extras && (article.name == "P_streetlight" || article.name == "P_walllamp" ||
+                       article.name == "bridge_lamp_4arms" || article.name == "bridge_lamp_2arms" ||
+                       article.name == "Construction_Lights")) {
+            // Paris uses the same ef socket record as the snow fixtures. Word +0x18
+            // indexes Glare/default.tun. Other attached effects are sparks and glass.
+            for (std::size_t off = 0; off + 64 <= article.lamp_effects.size(); off += 64) {
+                const Bytes effect = article.lamp_effects.subspan(off, 64);
+                if (load<std::uint32_t>(effect, 16) != 0x14) continue;
+                const unsigned glare = load<std::uint32_t>(effect, 24);
+                Vec3 socket{f32(effect, 0), f32(effect, 4), f32(effect, 8)};
+                const bool wall = glare == 69;
+                const bool construction = glare == 52;
+                const bool bridge = glare == 70;
+                if (wall) socket[2] += 0.25f;
+                else socket[1] -= 0.13f;
+                const Vec3 colour = wall ? Vec3{0.71f, 0.54f, 0.29f}
+                    : bridge ? Vec3{0.38f, 0.32f, 0.21f} : Vec3{1.04f, 0.82f, 0.49f};
+                extras->street_lamps.push_back({transform_point(placement, socket),
+                    construction ? 28.0f : wall ? 8.0f : bridge ? 11.0f : 14.0f, colour, glare});
+            }
+        }
         const bool garage_door = article.name == "NOBG_garage_rollup01";
         const bool propane_tank = extras && article.name == "PTank";
         const bool lookout = extras && article.name == "LookOutTowerExplosion";
         const bool bomb = extras && !detached.empty() && article.name == "bomb";
         const bool garage_wreck = extras && !detached.empty() && article.name == "NOBG_Garage_Explode";
         const bool bridge = extras && !detached.empty() && article.name == "BigBridgeExplosion";
+        const bool crane_ramp = extras && article.name == "crane_ramp";
         const int chalet_rail = !extras || detached.empty() ? -1
             : article.name == "CHAL_LoftRail_Smash" ? 0 : article.name == "CHAL_Balc_Smash" ? 1 : -1;
         constexpr int bomb_digits[] = {13, 12, 10};
@@ -664,6 +746,18 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                 local[3] = local[7] = local[11] = 0;
                 local[15] = 1;
                 wanted.emplace_back(part_id, local);
+            }
+        } else if (crane_ramp) {
+            // The map links the pulley variant only. Its article's second bind
+            // table supplies the ramp and each of the suspended cable pieces.
+            const Bytes bind = article.animated_parts;
+            for (std::size_t off = 0; off + 64 <= bind.size(); off += 64) {
+                if (load<std::uint16_t>(bind, off + 30) != 0x6173) continue;
+                Mat4 local;
+                for (std::size_t k = 0; k < local.size(); ++k) local[k] = f32(bind, off + 4 * k);
+                local[3] = local[7] = local[11] = 0;
+                local[15] = 1;
+                wanted.emplace_back(load<std::uint16_t>(bind, off + 28), local);
             }
         } else if (chalet_rail >= 0) {
             // The event placement names LOD 1. Each LOD 0 mesh has an aq
@@ -705,7 +799,11 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
             // The placement references the explosion effect. Its intact
             // barrel shell is part 0 in the article's bind table.
             wanted.emplace_back(0, identity());
-        } else if (part >= 0) wanted.emplace_back(part, identity());
+        } else if (part >= 0) {
+            // Paris uses effect slots for the sky and river in its placement table.
+            // The article's drawable base model is stored alongside those slots.
+            wanted.emplace_back(sky && !part_mesh(art, part).ok ? 0 : part, identity());
+        }
         else {
             for (const auto& [k, sym] : articles[art].part_symbol)
                 if (k != 0 || articles[art].part_symbol.size() == 1) wanted.emplace_back(k, identity());
@@ -744,18 +842,25 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
             if (!pm.ok) continue;
             const bool broken_ends = bridge && wanted_part == 36;
             const bool bridge_piece = bridge && wanted_part != 34 && !broken_ends;
-            const bool animated_piece = bridge_piece || chalet_rail >= 0;
+            const bool animated_piece = bridge_piece || chalet_rail >= 0 || crane_ramp;
             const Mat4 m = animated_piece ? identity() : mul(placement, local);
             TrackAnimatedPiece* debris = nullptr;
             if (animated_piece) {
-                const auto keys = article.piece_keys.find(bridge_piece ? wanted_part - 33 : wanted_part + 1);
-                if (keys == article.piece_keys.end()) continue;
-                auto& pieces = bridge_piece ? extras->bridge_debris : extras->chalet_rails[chalet_rail];
-                debris = &pieces.emplace_back(TrackAnimatedPiece{{}, placement, {}});
-                for (std::size_t i = 0; i + 32 <= keys->second.size(); i += 32) {
-                    const Bytes frame = keys->second.subspan(i, 32);
-                    debris->frames.push_back({{f32(frame, 0), f32(frame, 4), f32(frame, 8), f32(frame, 12)},
-                                              {f32(frame, 16), f32(frame, 20), f32(frame, 24)}});
+                const int key_index = bridge_piece ? wanted_part - 33 : crane_ramp ? wanted_part - 15 : wanted_part + 1;
+                const auto keys = article.piece_keys.find(key_index);
+                if (keys == article.piece_keys.end() && !crane_ramp) continue;
+                auto& pieces = bridge_piece ? extras->bridge_debris : crane_ramp ? extras->paris_crane_ramp
+                                                                                : extras->chalet_rails[chalet_rail];
+                const Mat4 base = keys == article.piece_keys.end() ? mul(placement, local) : placement;
+                debris = &pieces.emplace_back(TrackAnimatedPiece{{}, base, {}});
+                if (keys == article.piece_keys.end()) {
+                    debris->frames.push_back({{0, 0, 0, 1}, {}});
+                } else {
+                    for (std::size_t i = 0; i + 32 <= keys->second.size(); i += 32) {
+                        const Bytes frame = keys->second.subspan(i, 32);
+                        debris->frames.push_back({{f32(frame, 0), f32(frame, 4), f32(frame, 8), f32(frame, 12)},
+                                                  {f32(frame, 16), f32(frame, 20), f32(frame, 24)}});
+                    }
                 }
             }
             SceneMesh& part_destination = debris ? debris->mesh : broken_ends ? extras->bridge_ends : fragment

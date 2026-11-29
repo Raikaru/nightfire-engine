@@ -662,7 +662,9 @@ mesh with a face; `parsemap_block_morph_data` stores the payload address in GLIS
 VU0 skinning. The weights come from `AnimFacialBlend`: three facial script layers (tags `0xE0000000..2`; layer 0 is copied,
 layers 1 and 2 overwrite every weight with |w| > 0.01, i.e. base expression / blink / override), then the eye bytes
 (`obj+0x97`, `+0x98`, /255) force targets 14/13 (`h`, `1 - h`) and 11/12 (`v`, `1 - v`) when above 0.01. Facial
-sequences (flag 8) hold those 22 weights as channels.
+sequences (flag 8) hold those 22 weights as channels. A cutscene animation script can embed a facial sequence
+alongside its body sequence. Both use the same script frame and each op-0 command supplies its own start frame.
+`AnimFacialBlend` copies the cutscene facial slot directly while the script camera is active.
 
 ### Layered playback and blending (`AnimScriptInit`, `AnimScriptTick`, `AnimScriptEnd`, `AnimScriptAppendBlend`, `AnimFrameResolve`, `AnimSetUpdate`)
 

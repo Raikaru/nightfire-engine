@@ -14,6 +14,8 @@
 
 #include "game/drone.hpp"
 
+namespace nf { struct CylinderQuery; }
+
 namespace nf::drone {
 
 // Scriptable points of the combat decision path (diff-combat checker): every hook empty = the real
@@ -94,6 +96,8 @@ bool opponent_facing_me(const Drone& d, float degrees);
 void move_step(Drone& d);
 // AnimFrameResolve: add the sampled root displacement after movement/control for this tick.
 void apply_animation_root_motion(Drone& d, const Vec3& root_delta, float yaw);
+// World-space movement capsule at the drone's current pose.
+CylinderQuery movement_capsule(const Drone& d);
 // NDrone2_Collision + Collide_Update: gravity, capsule push-out, ground snap, AI bounds push (r = 0.4).
 void collision_step(Drone& d);
 // Places the drone on the floor below its feet position (used at spawn / teleport).

@@ -138,7 +138,7 @@ bool WeaponSet::fire_secondary(float now, const Vec3& muzzle, const Vec3& forwar
                 p.damage = kMissileDamage;
                 p.blast = kMissileBlast;
                 p.life = 6.0f;
-                sfx.push_back({"SFX_UMissileTrans", muzzle, 1.0f});
+                if (i == 0) sfx.push_back({"SFX_UMissileTrans", muzzle, 1.0f});
                 break;
             case SecondaryKind::Rockets:
                 p.vel = dir * kRocketSpeed;
@@ -174,7 +174,7 @@ bool WeaponSet::fire_gadget(float now, GadgetKind k, const Vec3& at, const Vec3&
                              std::vector<HazardZone>& zones, std::vector<SoundEvent>& sfx) {
     if (k == GadgetKind::None || !alive()) return false;
     if (gadgets_[index_of(k)] <= 0 && k != GadgetKind::Boost) return false;
-    if (now < gadget_cooldown_) return true;
+    if (!gadget_ready(now)) return true;
     gadget_cooldown_ = now + kGadgetCooldown;
     if (k != GadgetKind::Boost) --gadgets_[index_of(k)];
     HazardZone z;

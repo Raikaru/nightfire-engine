@@ -91,8 +91,11 @@ MissionData MissionData::load(const CarpFile& carp) {
             // dormant/empty (verified: all named MIS3/13A entries have kind 1, all empty kind 0).
             if (static_cast<std::int32_t>(u32(b, k + 0x44)) != 1) continue;
             AiSpawn s;
+            s.roster_slot = static_cast<int>(k / 256);
             s.pos = {f32(b, k + 0x30), f32(b, k + 0x34), f32(b, k + 0x38)};
-            s.yaw = yaw_of(b, k);
+            s.yaw = md.mset_name == "vanquishalps" || md.mset_name == "helicopter"
+                ? std::atan2(f32(b, k + 0x20), f32(b, k + 0x28))
+                : yaw_of(b, k);
             s.id = static_cast<std::int32_t>(u32(b, k + 0x40));
             s.kind = 1;
             s.wake = f32(b, k + 0x4C);

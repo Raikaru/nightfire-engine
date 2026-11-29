@@ -40,7 +40,7 @@ enum MsgId : int {
     kMsgBullet = 8,         // Drone_BulletHit (arg/ptr = DroneHit*)
     kMsgExplosive = 9,      // Drone_ExplosiveHit
     kMsgHostageKillerOrder = 0x0a,
-    kMsgHostageReleased = 0x0b,
+    kMsgHostageExecuted = 0x0b,
     kMsgTimer1 = 0x0c,      // Drone+0xcc0 timer (arg = payload)
     kMsgTimer2 = 0x0d,      // Drone+0xccc timer
     kMsgEnable = 0x0e,

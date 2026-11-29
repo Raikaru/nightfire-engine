@@ -199,10 +199,16 @@ int state_stun_grenade_recover(Drone& d, const Msg& m) {
 
 int state_stun_dart_impact(Drone& d, const Msg& m) {
     if (m.id == kMsgNone) return 1;
-    if (m.id == kMsgEnter || m.id == kMsgTick) {
-        anim_call(d, 0, kStunDart1, 0, kStStunDartLoop);
+    if (m.id == kMsgEnter) {
+        stop(d);
+        sx(d).running_to_alarm = false;
+        alert_status_set(d, AlertStatus::Relaxed);
+        const int fall = anim_can_do(d, kStunDart1) ? kStunDart1 : kStunDart2;
+        if (anim_can_do(d, fall)) anim_call(d, 0, fall, 0, kStStunDartLoop);
+        else d.set_state(kStStunDartLoop);
         return 1;
     }
+    if (d.health <= 0.0f) d.set_state(kStateDeathAnim);
     return 1;
 }
 
@@ -210,16 +216,19 @@ int state_stun_dart_loop(Drone& d, const Msg& m) {
     switch (m.id) {
     case kMsgNone:
         return 1;
-    case kMsgEnter:
-        anim_call(d, 0, kStunDart2);
-        set_idle_timeout(d, 4, 2);
+    case kMsgEnter: {
+        // DroneFunc_RecoverTime scales the K5's 60/120 seconds by the NPC's recovery stat.
+        const float base = d.last_hit.weapon == 68 ? 120.0f : 60.0f;
+        d.idle_timeout = d.now() + d.seconds(base * 0.01f * std::max(0, 200 - sx(d).cfg.stat_b9));
         return 1;
+    }
     case kMsgTimeout:
         d.set_state(kStStunDartRecover);
         return 1;
     case kMsgTick:
         return 1;
     default:
+        if (d.health <= 0.0f) d.set_state(kStateDeathAnim);
         return 1;
     }
 }
@@ -227,7 +236,7 @@ int state_stun_dart_loop(Drone& d, const Msg& m) {
 int state_stun_dart_recover(Drone& d, const Msg& m) {
     if (m.id == kMsgNone) return 1;
     if (m.id == kMsgEnter) {
-        anim_call(d, 0, kCStand, 0, kStAttack);
+        anim_call(d, 0, kStand, 0, d.side == kSideNeutral && d.smi.saved != 0 ? d.smi.saved : kStAttack);
         return 1;
     }
     if (m.id == kMsgTick) return 1;
@@ -523,12 +532,13 @@ int state_ninja_stand(Drone& d, const Msg& m) {
         return 1;
     case kMsgEnter:
         d.flags |= flag::kAware;
+        d.ninja_sword_drawn = false;
         anim_call(d, 0, kzNinjaStand);
         return 1;
     case kMsgTick: {
         if (!d.opponent.valid()) return 1;
         if (d.opp_dist > 15.0f) d.set_state(kStNinjaAttackLongRange);
-        else if (d.opp_dist > 4.0f) d.set_state(kStNinjaGetCloseToPlayer);
+        else if (d.opp_dist > 2.0f) d.set_state(kStNinjaGetCloseToPlayer);
         else d.set_state(kStNinjaAttackShortRange);
         return 1;
     }
@@ -551,12 +561,19 @@ int ninja_close(Drone& d, int arrived_state, int move_dasc) {
         d.set_state(kStNinjaStand);
         return 1;
     }
-    set_angle_to_obj(d, d.opponent, 0.0f);
-    const int status = move_to_object(d, d.opponent, 2.0f);
-    if (status == int(RouteStatus::Following) || status == int(RouteStatus::Straight))
-        anim_call(d, 0, move_dasc);
-    else
+    if (d.opp_dist <= 2.0f) {
         d.set_state(arrived_state);
+        return 1;
+    }
+    // Route arrival is measured in the ground plane. Leave room for the
+    // difference in height so the full 3-D strike distance can reach 2 m.
+    const auto status = RouteStatus(move_to_object(d, d.opponent, 1.6f));
+    if (status == RouteStatus::Following || status == RouteStatus::Approximate || status == RouteStatus::Straight) {
+        set_angle_to_dest(d);
+        anim_call(d, 0, move_dasc);
+    } else {
+        d.set_state(kStNinjaNoRoute);
+    }
     return 1;
 }
 
@@ -609,10 +626,15 @@ int state_ninja_sword(Drone& d, const Msg& m) {
     case kMsgNone:
         return 1;
     case kMsgEnter:
+        if (!d.opponent.valid() || d.opp_dist <= 0.0f || d.opp_dist > 2.0f) {
+            d.set_state(kStNinjaStand);
+            return 1;
+        }
         set_angle_to_obj(d, d.opponent, 0.0f, true);
         anim_call(d, 0, kzNinjaSwordAttack, 0, kStNinjaStand);
         return 1;
     case kMsgTick:
+        set_angle_to_obj(d, d.opponent, 0.0f);
         return 1;
     default:
         return skeleton(d, m);

@@ -303,6 +303,8 @@ public:
     // play: replaces every body layer (AnimListDelete + AnimScriptAppend); `speed` is the layer's frames per tick
     // (AnimScriptAddSpeed: Player_Wire plays its shimmy scripts at 1.2).
     bool play(std::uint32_t clip, bool loop = true, float speed = 1.0f);
+    // Cutscene actor: hold the final frame and sample any authored facial sequence on the body script's clock.
+    bool play_cutscene(std::uint32_t clip);
     // blend_to: keeps the running layers, fading them out over `frames` (AnimScriptAppendBlend).
     bool blend_to(std::uint32_t clip, float frames = kBlendFrames, bool loop = true);
     // Bind pose: no layers, skinning matrices are the identity.
@@ -442,6 +444,7 @@ private:
         // exempt). Distance still accumulates, blends still step, no events fire.
         bool fresh = true;
         bool strafe = false;
+        bool cutscene = false;
         const DistanceTable* table = nullptr;
         bool anim_set = false;                 // created by update_locomotion
         float weight() const { return blend_time / blend_duration; }

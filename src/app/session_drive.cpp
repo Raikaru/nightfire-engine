@@ -2,6 +2,7 @@
 #include "app/session_drive.hpp"
 #include "app/campaign_results.hpp"
 #include "app/movie.hpp"
+#include "app/paris_intro_view.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <tuple>
 #include <utility>
@@ -20,6 +22,7 @@
 #include "driving/driving_level.hpp"
 #include "driving/input_script.hpp"
 #include "driving/mission.hpp"
+#include "driving/paris_audio.hpp"
 #include "driving/particles.hpp"
 #include "driving/scene_renderer.hpp"
 #include "driving/snow_tracks.hpp"
@@ -41,8 +44,6 @@ namespace {
 constexpr std::uint32_t kChaletGuestIdle = 0x060001bb;
 constexpr std::uint32_t kChaletGuestRun = 0x06000812;
 constexpr std::uint32_t kChaletGuestCower = 0x060001b2;
-// Leave room in the shared 16-bit mix for the car, score and radio.
-constexpr float kVanquishMixHeadroom = 0.75f;
 
 PadState drive_pad(SDL_Gamepad* gamepad, bool gunner) {
     PadState pad;
@@ -145,7 +146,7 @@ driving_app::SceneMesh pursuit_sled_mesh(driving_app::DrivingLevel& level) {
 
 struct DriveSessionApp::Impl {
     Impl(AppContext& c, Window& w, ui::Renderer& u, ui::TextRenderer& t, std::string l, std::string car,
-         const AppConfig& cfg, bool muted, std::optional<driving_app::AlpineCheckpoint> start,
+         const AppConfig& cfg, bool muted, std::optional<driving_app::DrivingCheckpoint> start,
          audio::AudioSystem* menu_sound)
         : ctx(c), window(w), ui(u), text(t), level_name(std::move(l)), car_name(std::move(car)),
           config(cfg), mute(muted), checkpoint(start), menu_audio(menu_sound) {}
@@ -157,13 +158,14 @@ struct DriveSessionApp::Impl {
     std::string level_name, car_name;
     AppConfig config;
     bool mute;
-    std::optional<driving_app::AlpineCheckpoint> checkpoint;
+    std::optional<driving_app::DrivingCheckpoint> checkpoint;
     audio::AudioSystem* menu_audio;
 
     std::unique_ptr<driving_app::DrivingLevel> level;
     const driving_app::LevelDesc* desc = nullptr;
     std::unique_ptr<driving_app::Mission> mission;
     std::unique_ptr<driving_app::SceneRenderer> renderer;
+    std::unique_ptr<ParisIntroView> paris_view;
     driving_app::SceneRenderer::Handle track_handle{};
     driving_app::SceneRenderer::Handle sky_handle{}, snow_underlay{};
     driving_app::SceneRenderer::Handle body_handle{}, gunner_body_handle{};
@@ -174,6 +176,7 @@ struct DriveSessionApp::Impl {
     };
     std::vector<AiHandles> ai_handles;
     driving_app::SceneRenderer::Handle shot_handle{};
+    driving_app::SceneRenderer::Handle vanquish_missile{}, vanquish_missile_flame{};
     driving_app::SceneRenderer::Handle pickup_handle{};
     std::unique_ptr<driving_app::ParticleSystem> particles;
     std::unique_ptr<driving_app::ParticleRenderer> particle_renderer;
@@ -187,6 +190,7 @@ struct DriveSessionApp::Impl {
     std::array<driving_app::SceneRenderer::Handle, 2> castle_gate{};
     driving_app::SceneRenderer::Handle drain_grate{}, bridge_intact{}, bridge_ends{}, ravine_armor{};
     std::vector<driving_app::SceneRenderer::Handle> bridge_debris;
+    std::vector<driving_app::SceneRenderer::Handle> paris_crane_ramp;
     driving_app::SceneRenderer::Handle chalet_door{}, chalet_door_exterior{};
     std::array<driving_app::SceneRenderer::Handle, 3> chalet_windows{};
     std::array<std::vector<driving_app::SceneRenderer::Handle>, 2> chalet_rails;
@@ -200,6 +204,7 @@ struct DriveSessionApp::Impl {
     driving_app::SceneRenderer::Handle helicopter_body{}, helicopter_rotor{};
     driving_app::SceneRenderer::Handle gun_handle{}, gun_mount{}, muzzle_flash{};
     std::unique_ptr<Hud> health_hud;
+    int shown_bond_tokens = 0;
     std::unique_ptr<CharacterBank> guard_bank;
     std::unique_ptr<CharacterRenderer> guard_renderer;
     std::vector<AnimSet> guard_anim_sets;
@@ -220,11 +225,10 @@ struct DriveSessionApp::Impl {
     std::array<std::shared_ptr<const EaStream>, std::size(driving_app::AlpineEscape::kSpeech)> alpine_speech;
     audio::DrivingAudio::VoiceId sled_idle = 0, sled_cruise = 0, sled_snow = 0, heli_voice = 0;
     audio::DrivingAudio::VoiceId police_siren = 0;
-    struct RadioCue {
-        driving_app::Trigger trigger;
-        std::shared_ptr<const EaStream> stream;
-    };
-    std::vector<RadioCue> vanquish_radio;
+    std::map<std::string, std::shared_ptr<const EaStream>, std::less<>> driving_radio;
+    std::map<std::string_view, std::shared_ptr<const EaStream>> paris_scores;
+    std::string_view paris_score;
+    float paris_music_volume = 0.0f;
     float guard_foot_offset = 0.0f;
 
     bool build() {
@@ -234,8 +238,11 @@ struct DriveSessionApp::Impl {
             return false;
         }
         const bool alpine = desc->viv == "MIS3" && (car_name.empty() || car_name == "supersnow");
-        if (checkpoint && !alpine) {
-            std::fprintf(stderr, "nightfire: driving checkpoints are available in Alpine Escape with its mission snowmobile\n");
+        const auto options = checkpoint_options();
+        const auto point = checkpoint ? std::ranges::find(options, *checkpoint, &driving_app::DrivingCheckpointOption::checkpoint)
+                                      : options.end();
+        if (checkpoint && point == options.end()) {
+            std::fprintf(stderr, "nightfire: this checkpoint requires the original mission vehicle\n");
             return false;
         }
         using Alpine = driving_app::AlpineEscape;
@@ -266,26 +273,31 @@ struct DriveSessionApp::Impl {
             : std::span<driving_app::DetachedTrackMesh>{};
         level = std::make_unique<driving_app::DrivingLevel>(ctx.gamedir, *desc, detached);
         mission = std::make_unique<driving_app::Mission>(*level, car_name, alpine,
-            checkpoint.value_or(driving_app::AlpineCheckpoint::Garage));
+            checkpoint.value_or(driving_app::DrivingCheckpoint::Garage));
         renderer = std::make_unique<driving_app::SceneRenderer>(level->shapes());
         renderer->set_fog(level->fog_colour(), level->fog_start(), level->fog_end());
         renderer->set_ambient(level->ambient());
+        if (mission->paris_intro()) paris_view = std::make_unique<ParisIntroView>(ctx, *level, *renderer);
         track_handle = renderer->upload(level->track());
+        for (const auto& piece : level->render_extras().paris_crane_ramp)
+            paris_crane_ramp.push_back(renderer->upload(piece.mesh));
         const driving_app::DriveSession& s = mission->session();
+        renderer->upload_track_props(s.track_props());
         if (checkpoint) {
-            const auto& options = driving_app::kAlpineCheckpoints;
-            const auto point = std::ranges::find(options, *checkpoint, &driving_app::AlpineCheckpointOption::checkpoint);
             const Vec3 pos = s.player_position();
-            std::printf("Alpine Escape checkpoint: %s at %.2f, %.2f, %.2f\n", point->key.data(), pos[0], pos[1], pos[2]);
+            std::printf("%s checkpoint: %s at %.2f, %.2f, %.2f\n", level_name.c_str(), point->key.data(), pos[0], pos[1], pos[2]);
             std::fflush(stdout);
         }
         if (level->snow_track()) {
             renderer->set_key_light(level->key_light_direction(), level->key_light_colour());
             sky_handle = renderer->upload(level->render_extras().sky);
             snow_underlay = renderer->upload(driving_app::build_snow_underlay(s.collision(), level->track()));
+        } else if (desc->viv == "MIS01") {
+            renderer->set_key_light(level->key_light_direction(), level->key_light_colour());
+            sky_handle = renderer->upload(level->render_extras().sky);
         }
         body_handle = renderer->upload(s.body_mesh(), {&s.car_shapes()});
-        if (mission->alpine() || desc->viv == "MIS4") {
+        if (mission->alpine() || desc->viv == "MIS4" || desc->viv == "MIS01") {
             health_hud = std::make_unique<Hud>(ctx.assets, ctx.hud_data);
             health_hud->disable_all();
             health_hud->enable(HudPane::Health, true);
@@ -390,6 +402,10 @@ struct DriveSessionApp::Impl {
             ai_handles.push_back(h);
         }
         shot_handle = renderer->upload(drive_marker(0.5f, 0xFF33CCFF));
+        if (desc->viv == "MIS4") {
+            vanquish_missile = renderer->upload(drive_marker(1.0f, 0xFF9AADB2));
+            vanquish_missile_flame = renderer->upload(drive_marker(1.0f, 0xFF1988FF));
+        }
         pickup_handle = renderer->upload(drive_marker(1.2f, 0xFF33FF66));
         particles = std::make_unique<driving_app::ParticleSystem>(
             driving_app::ParticleSystem::Config::for_archive(desc->viv));
@@ -399,11 +415,15 @@ struct DriveSessionApp::Impl {
         return true;
     }
 
-    void start_vanquish_audio(DrivingMission& data) {
-        using Channel = audio::DrivingAudio::Channel;
+    float drive_audio_headroom() const {
+        // The Paris carrier rotor, rifle and score play together in the tutorial.
+        return desc->viv == "MIS01" ? 0.68f : 0.75f;
+    }
+
+    float start_car_audio(DrivingMission& data) {
         audio::VehicleConfig vehicle;
         float music_mix = 1.0f;
-        for (const auto& p : data.mix_presets("data\\audio\\snow2a_mis4.ini")) {
+        for (const auto& p : data.mix_presets("data\\audio\\" + std::string(desc->track) + ".ini")) {
             if (p.name == "Player Car") vehicle.mix.player_car = p.volume;
             else if (p.name == "Asphalt") vehicle.mix.asphalt = p.volume;
             else if (p.name == "OffRoad") vehicle.mix.off_road = p.volume;
@@ -415,11 +435,22 @@ struct DriveSessionApp::Impl {
         vehicle.sfx_volume = attrs.get_float("SFX_VOLUME", 1.0f);
         vehicle.skid_multiple = attrs.get_float("SFX_SKIDMULTIPLE", 1.0f);
         drive_audio->start_vehicle(vehicle);
+        return music_mix * config.music_volume / 100.0f * drive_audio_headroom();
+    }
 
+    void load_driving_radio(BigArchive& speech, std::string_view name) {
+        if (driving_radio.contains(name)) return;
+        if (const auto* entry = speech.find(name))
+            driving_radio.emplace(std::string(name),
+                std::make_shared<const EaStream>(DrivingMission::read_stream(speech, *entry)));
+    }
+
+    void start_vanquish_audio(DrivingMission& data) {
+        using Channel = audio::DrivingAudio::Channel;
+        const float volume = start_car_audio(data);
         // The opening event (253) queues the intro once, then repeats the loop.
         // Start the queue at dispatch since the current mission spawns beyond that volume.
         if (auto* music = data.music(); music && config.music_volume > 0) {
-            const float volume = music_mix * config.music_volume / 100.0f * kVanquishMixHeadroom;
             for (const auto name : {"alps_intro.asf", "alps_loop.asf"}) {
                 if (const auto* entry = music->find(name))
                     drive_audio->queue_stream(Channel::Music,
@@ -428,23 +459,51 @@ struct DriveSessionApp::Impl {
             }
         }
         if (auto speech = data.open_speech("EN"); speech && config.sfx_volume > 0) {
-            // These two radio events are attached directly to spherical route triggers in MIS4.
-            const std::pair<int, std::string_view> cues[] = {{231, "alp_r_m_1.asf"}, {239, "alp_q1.asf"}};
-            for (const auto& [element, name] : cues) {
-                const auto& triggers = mission->data().triggers;
-                const auto trigger = std::ranges::find(triggers, element, &driving_app::Trigger::element);
-                const auto* entry = speech->find(name);
-                if (trigger != triggers.end() && entry)
-                    vanquish_radio.push_back({*trigger,
-                        std::make_shared<const EaStream>(DrivingMission::read_stream(*speech, *entry))});
+            for (const auto& cue : driving_app::kVanquishRadioCues) load_driving_radio(*speech, cue.stream);
+            constexpr std::string_view scripted_cues[] = {
+                driving_app::kVanquishBondSting, driving_app::kVanquishBridgeMix, driving_app::kVanquishCargoMix,
+                driving_app::kVanquishDispatchRadio, driving_app::kVanquishApproachRadio, driving_app::kVanquishHurryRadio,
+                driving_app::kVanquishPursuerRadio, driving_app::kVanquishFailureRadio,
+            };
+            for (const auto name : scripted_cues) load_driving_radio(*speech, name);
+        }
+    }
+
+    void set_paris_score(std::string_view cue) {
+        using Channel = audio::DrivingAudio::Channel;
+        using namespace driving_app;
+        if (paris_score == cue) return;
+        paris_score = cue;
+        if (const auto track = paris_scores.find(cue); track != paris_scores.end())
+            drive_audio->play_stream(Channel::Music, track->second,
+                                     {.volume = paris_music_volume, .loop = cue != kParisSniperMusic});
+    }
+
+    void start_paris_audio(DrivingMission& data) {
+        using namespace driving_app;
+        paris_music_volume = start_car_audio(data);
+        if (auto* music = data.music(); music && paris_music_volume > 0.0f) {
+            for (auto name : {kParisSniperMusic, kParisSniperLoop, kParisChaseMusic}) {
+                if (const auto* entry = music->find(name))
+                    paris_scores.emplace(name, std::make_shared<const EaStream>(DrivingMission::read_stream(*music, *entry)));
             }
+        }
+        if (checkpoint && checkpoint != DrivingCheckpoint::ParisHelicopter)
+            set_paris_score(kParisChaseMusic);
+        if (auto speech = data.open_speech("EN"); speech && config.sfx_volume > 0) {
+            for (const auto& entry : speech->entries())
+                if (entry.path.starts_with("par_r_")) load_driving_radio(*speech, entry.path);
+            for (const auto name : {kParisChainPassMix, kParisChainFailMix, kParisConstructionMix, kParisCornerMix,
+                                    kParisNukeMix, kParisSplashMix, kParisBondMoveSting, kParisBondLogoSting})
+                load_driving_radio(*speech, name);
         }
     }
 
     void start_audio() {
-        const bool vanquish = desc->viv == "MIS4" && mission->session().kind() == driving_app::PlayerKind::Car;
-        if ((!mission->alpine() && !vanquish) || mute ||
-            (config.sfx_volume == 0 && (!vanquish || config.music_volume == 0))) return;
+        const bool wheeled = (desc->viv == "MIS4" || desc->viv == "MIS01") &&
+                             mission->session().kind() == driving_app::PlayerKind::Car;
+        if ((!mission->alpine() && !wheeled) || mute ||
+            (config.sfx_volume == 0 && (!wheeled || config.music_volume == 0))) return;
         try {
             if (const auto dir = find_driving_dir(ctx.gamedir)) {
                 DrivingMission data(*dir, std::string(desc->viv));
@@ -454,8 +513,9 @@ struct DriveSessionApp::Impl {
                     drive_audio.reset();
                     return;
                 }
-                if (vanquish) {
-                    start_vanquish_audio(data);
+                if (wheeled) {
+                    if (desc->viv == "MIS01") start_paris_audio(data);
+                    else start_vanquish_audio(data);
                     return;
                 }
                 const float volume = config.sfx_volume / 100.0f;
@@ -473,8 +533,17 @@ struct DriveSessionApp::Impl {
         }
     }
 
-    void tick_vanquish_audio(std::span<const driving_app::SoundEvent> sounds) {
-        const float gain = config.sfx_volume / 100.0f * kVanquishMixHeadroom;
+    void tick_wheeled_audio(std::span<const driving_app::SoundEvent> sounds) {
+        using namespace driving_app;
+        using Channel = audio::DrivingAudio::Channel;
+        const bool paris = desc->viv == "MIS01";
+        if (paris) {
+            for (const auto cue : {kParisSniperMusic, kParisSniperLoop, kParisChaseMusic})
+                if (std::ranges::find(sounds, cue, &driving_app::SoundEvent::name) != sounds.end()) set_paris_score(cue);
+        }
+        const auto* intro = mission->paris_intro();
+        const bool sniper_seat = intro && intro->active();
+        const float gain = config.sfx_volume / 100.0f * drive_audio_headroom();
         const auto& session = mission->session();
         const auto& vehicle = session.vehicle();
         audio::VehicleState state;
@@ -491,13 +560,12 @@ struct DriveSessionApp::Impl {
             if (i < 2) state.front_slip = std::max(state.front_slip, wheel.slip);
             else state.back_slip = std::max(state.back_slip, wheel.slip);
         }
-        drive_audio->update_vehicle(state, {.volume = gain});
-        for (auto& cue : vanquish_radio)
-            if (cue.stream && length(cue.trigger.pos - session.player_position()) <= cue.trigger.radius)
-                drive_audio->queue_stream(audio::DrivingAudio::Channel::Speech, std::move(cue.stream), {.volume = gain});
-
+        drive_audio->update_vehicle(state, {.volume = sniper_seat ? 0.0f : gain});
+        if (std::ranges::find(sounds, driving_app::kVanquishFadeMusic, &driving_app::SoundEvent::name) != sounds.end())
+            drive_audio->stop_stream(Channel::Music, 0.3f);
         if (gain <= 0.0f) return;
-        const auto& camera = session.camera_pose();
+        const auto& camera = sniper_seat ? intro->camera()
+            : mission->paris_chase_camera() ? *mission->paris_chase_camera() : session.camera_pose();
         const Vec3 forward = camera.target - camera.eye;
         const Vec3 right = cross(camera.up, forward);
         auto bearing = [&](const Vec3& offset) {
@@ -518,9 +586,9 @@ struct DriveSessionApp::Impl {
         const driving_app::AiCar* heli = nullptr;
         float police_range = 130.0f, heli_range = 180.0f;
         for (const auto& car : mission->ai()) {
-            if (!car.driver->weapons().alive()) continue;
+            if (!car.live()) continue;
             const float distance = length(car.driver->position() - camera.eye);
-            if (car.car == "alpine_police" && distance < police_range) {
+            if (car.car == "alpine_police" && !car.smoke_evaded && distance < police_range) {
                 police = &car;
                 police_range = distance;
             }
@@ -530,23 +598,53 @@ struct DriveSessionApp::Impl {
             }
         }
         chase_voice(police_siren, police, "SFX_alp_copsiren", 0.7f, 0.035f);
-        chase_voice(heli_voice, heli, "SFX_sno_heli", 0.67f, 0.044f);
+        if (sniper_seat) {
+            // Follow the carrier through the sniper lesson and its exterior camera cuts.
+            const Mat4& rotor = intro->helicopter();
+            const Vec3 offset = Vec3{rotor[12], rotor[13], rotor[14]} - camera.eye;
+            const float distance = length(offset);
+            const float volume = gain * 0.50f / (1.0f + std::max(0.0f, distance - 7.0f) * 0.035f);
+            const float azimuth = distance > 7.0f ? bearing(offset) : 0.0f;
+            if (!heli_voice)
+                heli_voice = drive_audio->play_sample("Generic", "SFX_par_Heli", {.volume = volume, .azimuth = azimuth});
+            else drive_audio->set_voice(heli_voice, {.volume = volume, .azimuth = azimuth});
+        } else {
+            chase_voice(heli_voice, heli, paris ? "SFX_par_Heli" : "SFX_sno_heli", 0.67f, 0.044f);
+        }
 
         for (const auto& sound : sounds) {
+            if (sound.name == kVanquishFadeMusic || sound.name == kParisSniperMusic ||
+                sound.name == kParisSniperLoop || sound.name == kParisChaseMusic ||
+                sound.name == kParisPursuerExplosion) continue;
+            if (sound.speech) {
+                if (const auto clip = driving_radio.find(sound.name); clip != driving_radio.end()) {
+                    const audio::DrivingStreamParams params{.volume = gain * sound.volume};
+                    const std::string_view cue = sound.name;
+                    if (cue == kVanquishBridgeMix || cue == kVanquishCargoMix || cue == kParisChainPassMix ||
+                        cue == kParisChainFailMix || cue == kParisConstructionMix || cue == kParisCornerMix ||
+                        cue == kParisNukeMix)
+                        // NIS mixes are timed against the scene, so start at its first frame.
+                        drive_audio->play_stream(Channel::Speech, clip->second, params);
+                    else
+                        drive_audio->queue_stream(Channel::Speech, clip->second, params);
+                }
+                continue;
+            }
             std::string_view name = sound.name;
-            // The simulation emits shared effect names. MIS4's banks use the original aliases.
+            // The simulation emits shared effect names. The local banks use the original aliases.
             if (name == "SFX_HMachGun1") name = "SFX_par_hmachgun1";
             else if (name == "SFX_HMachGun2") name = "SFX_par_hmachgun2";
             else if (name == "SFX_UMissileTrans") name = "SFX_MissileFire";
             else if (name == "SFX_RocketTrans") name = "SFX_RocketFire";
             else if (name == "SFX_SmokeTrans") name = "SFX_par_smkscrnFire";
-            else if (name == "SFX_ExplosionTrans") name = "SFX_jex2_LrgExp";
+            else if (name == "SFX_ExplosionTrans") name = paris ? "SFX_LrgExp" : "SFX_jex2_LrgExp";
             else if (name == "SFX_PowerUpTrans") name = "SFX_PowerupWeap";
-            const Vec3 offset = sound.pos - camera.eye;
+            const bool rifle = name.starts_with("SFX_par_Sniper") || name.starts_with("SFX_par_sniper");
+            const Vec3 offset = sniper_seat && rifle ? Vec3{} : sound.pos - camera.eye;
             const audio::DrivingPlayParams params{
                 .volume = gain * sound.volume / (1.0f + length(offset) * 0.055f),
                 .azimuth = bearing(offset), .loop = false};
-            for (const auto role : {"Weapons", "Generic", "Collisions", "Smackables", "Actors", "Common"})
+            for (const auto role : {"Weapons", "Generic", "Collisions", "Smackables", "Actors", "Common", "Ambience"})
                 if (drive_audio->play_sample(role, name, params)) break;
         }
     }
@@ -560,13 +658,25 @@ struct DriveSessionApp::Impl {
         if (particles) particles->tick(mission->session(), *mission);
         const auto sounds = mission->drain_sfx();
         if (!alpine) {
+            if (particles)
+                for (const auto& sound : sounds) {
+                    if (sound.name == driving_app::kParisPursuerExplosion)
+                        particles->burst_explosion(sound.pos, 2.1f);
+                    if ((desc->viv == "MIS4" || desc->viv == "MIS01") && sound.name == "SFX_ExplosionTrans") {
+                        const auto* intro = mission->paris_intro();
+                        particles->burst_explosion(sound.pos, intro && intro->active() ? 2.1f : 0.8f);
+                    }
+                }
             if (health_hud) {
                 HudState state;
-                state.health = 100.0f * (1.0f - mission->hud().damage01);
+                const auto& hud = mission->hud();
+                state.health = 100.0f * (1.0f - hud.damage01);
                 state.crosshair_enabled = false;
+                state.bond_moment = hud.bond_tokens > shown_bond_tokens;
+                shown_bond_tokens = hud.bond_tokens;
                 health_hud->update(state);
             }
-            if (drive_audio && running) tick_vanquish_audio(sounds);
+            if (drive_audio && running) tick_wheeled_audio(sounds);
             return;
         }
         if (running) {
@@ -584,9 +694,9 @@ struct DriveSessionApp::Impl {
             for (const auto& blast : alpine->blasts()) particles->burst_explosion(blast.center, blast.scale);
             const auto direction = mission->session().player_forward();
             if (!door_broken && alpine->chalet_door_broken())
-                particles->burst_chalet_debris(driving_app::AlpineEscape::kChaletDoor, direction, false);
+                particles->burst_prop_debris(driving_app::AlpineEscape::kChaletDoor, direction, false);
             if (!window_broken && alpine->chalet_window_broken())
-                particles->burst_chalet_debris(driving_app::AlpineEscape::kChaletWindow, direction, true);
+                particles->burst_prop_debris(driving_app::AlpineEscape::kChaletWindow, direction, true);
         }
         HudState state;
         state.health = 100.0f * (1.0f - mission->hud().damage01);
@@ -762,8 +872,28 @@ struct DriveSessionApp::Impl {
         }
     }
 
-    void draw_vanquish_hud(const driving_app::DrivingHud& hud, ui::TextStyle style) {
+    void draw_vanquish_lock(const Mat4& view_projection) {
+        const auto aim = mission->vanquish_missile_target();
+        if (!aim) return;
+        const auto& p = *aim;
+        const float w = view_projection[3] * p[0] + view_projection[7] * p[1] +
+                        view_projection[11] * p[2] + view_projection[15];
+        if (w <= 0.1f) return;
+        const Vec3 clip = transform_point(view_projection, p) * (1.0f / w);
+        if (std::abs(clip[0]) >= 0.97f || std::abs(clip[1]) >= 0.95f) return;
+        const float x = 320.0f + clip[0] * ui.canvas_width() * 0.5f;
+        const float y = (1.0f - clip[1]) * ui::kScreenH * 0.5f;
+        const ui::Color red{0x80, 0x15, 0x0B, 0x80};
+        for (const float dx : {-13.0f, 11.0f})
+            for (const float dy : {-13.0f, 11.0f}) {
+                ui.fill({x + dx + (dx > 0 ? -6.0f : 0.0f), y + dy, 8, 2}, red);
+                ui.fill({x + dx, y + dy + (dy > 0 ? -6.0f : 0.0f), 2, 8}, red);
+            }
+    }
+
+    void draw_road_hud(const driving_app::DrivingHud& hud, ui::TextStyle style, const Mat4& vp) {
         health_hud->draw(ui, text);
+        draw_vanquish_lock(vp);
         style.font = 2;
         style.color = 0x745E3CFF;
         style.align = ui::Align::Center;
@@ -774,6 +904,17 @@ struct DriveSessionApp::Impl {
         ui::TextStyle timer = style;
         timer.scale_x = timer.scale_y = 1.35f;
         text.draw(320, 52, clock, timer);
+        if (hud.enemies_remaining >= 0)
+            text.draw(320, 77, "Enemies remaining: " + std::to_string(hud.enemies_remaining), style);
+        if (const auto* intro = mission->paris_intro(); hud.time_s - (intro ? intro->seconds() : 0.0f) < 4.0f &&
+            !hud.objective.empty()) {
+            const float width = text.measure(hud.objective, style).width + 24.0f;
+            ui.fill({320.0f - width / 2.0f, 96.0f, width, 54.0f}, {14, 14, 20, 56});
+            ui::TextStyle title = style;
+            title.color = 0x806023FF;
+            text.draw(320, 118, "NEW OBJECTIVE", title);
+            text.draw(320, 140, hud.objective, style);
+        }
         using driving_app::SecondaryKind;
         std::string_view name;
         switch (hud.secondary) {
@@ -790,6 +931,16 @@ struct DriveSessionApp::Impl {
             const std::string readout = hud.machine_gun_selected ? "\nMachine Gun"
                 : std::to_string(hud.secondary_ammo) + "\n" + std::string(name);
             text.draw(right - 30.0f, 367, readout, style);
+        }
+        if (hud.emp_selected || hud.smoke_available || hud.smoke_time > 0.0f) {
+            style.align = ui::Align::Right;
+            const float right = 320.0f + ui.canvas_width() * 0.5f;
+            const char* label = hud.emp_selected ? (hud.gadget_emp > 0 ? "~L EMP" : "EMP recharging")
+                                                : (hud.smoke_time > 0.0f ? "Smoke deployed" : "~L Smoke screen");
+            text.draw(right - 30.0f, 415, label, style);
+        } else if (desc->viv == "MIS01") {
+            style.align = ui::Align::Right;
+            text.draw(290.0f + ui.canvas_width() * 0.5f, 415, hud.speed_text(), style);
         }
         if (hud.message_timer > 0 && !hud.message.empty()) {
             style.align = ui::Align::Center;
@@ -814,7 +965,12 @@ struct DriveSessionApp::Impl {
         glClearColor(level->fog_colour()[0], level->fog_colour()[1], level->fog_colour()[2], 1);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         const auto* alpine = mission->alpine();
-        const driving_app::CameraPose& c = alpine ? alpine->camera() : mission->session().camera_pose();
+        const auto* paris_intro = mission->paris_intro();
+        if (paris_intro && !paris_intro->active()) paris_intro = nullptr;
+        const auto& vanquish_scene = mission->vanquish_scene_camera();
+        const auto& paris_scene = mission->paris_chase_camera();
+        const driving_app::CameraPose& c = paris_intro ? paris_intro->camera() : paris_scene ? *paris_scene : vanquish_scene ? *vanquish_scene
+            : (alpine ? alpine->camera() : mission->session().camera_pose());
         const Mat4 view = driving_app::drive_view_matrix(c.eye, c.target, c.up);
         const Mat4 projection = perspective(c.fovy, gv.aspect, c.znear, c.zfar);
         const Mat4 vp = mul(projection, view);
@@ -823,14 +979,28 @@ struct DriveSessionApp::Impl {
             renderer->set_view_lights(c.eye, level->render_extras().lamps, player.player_position(), player.player_forward());
             renderer->draw_sky(sky_handle, vp, c.eye);
             renderer->draw(snow_underlay, vp, identity(), true, 0.0f, c.znear);
+        } else if (desc->viv == "MIS01") {
+            renderer->draw_sky(sky_handle, vp, c.eye);
+            renderer->set_street_lights(c.eye, c.target, level->render_extras().street_lamps);
         }
         renderer->draw(track_handle, vp);
+        if (!paris_crane_ramp.empty()) {
+            const auto* intro = mission->paris_intro();
+            draw_animated_track(level->render_extras().paris_crane_ramp, paris_crane_ramp,
+                                intro ? intro->crane_ramp_frame() : 0.0f, vp);
+        }
+        renderer->draw_track_props(vp, mission->session().track_impacts());
         if (snow_track_renderer) snow_track_renderer->draw(*snow_tracks, vp);
         const bool riding = alpine && !alpine->exterior();
         // Clip the seat and inner cowling close to Bond's eyes. When the
         // sled pitches into a dip those polygons otherwise cover the trail.
-        renderer->draw(riding ? gunner_body_handle : body_handle, vp, mission->session().body_matrix(),
-                       true, riding ? 0.92f : 0.0f);
+        if (!paris_intro)
+            renderer->draw(riding ? gunner_body_handle : body_handle, vp, mission->session().body_matrix(),
+                           true, riding ? 0.92f : 0.0f);
+        else {
+            paris_view->draw_helicopter(*renderer, *paris_intro, vp);
+            if (const auto aston = paris_intro->player_pose()) renderer->draw(body_handle, vp, *aston);
+        }
         if (alpine) {
             if (alpine->garage_destroyed()) {
                 renderer->draw(garage_wreck, vp);
@@ -949,11 +1119,29 @@ struct DriveSessionApp::Impl {
                     guard.sled && !down ? pursuit_rider : pose.palette(), model, 0, {}, snow_lighting);
             }
         }
-        for (int i = 0; i < 4; ++i) renderer->draw(wheel_handles[i], vp, mission->session().wheel_matrix(i));
+        if (!paris_intro)
+            for (int i = 0; i < 4; ++i) renderer->draw(wheel_handles[i], vp, mission->session().wheel_matrix(i));
         for (std::size_t i = 0; i < mission->ai().size() && i < ai_handles.size(); ++i) {
             const driving_app::AiCar& a = mission->ai()[i];
-            if (a.model < 0) continue;
+            if (paris_intro) {
+                const auto& actors = paris_intro->actors();
+                const auto actor = std::ranges::find(actors, a.roster_slot, &driving_app::ParisIntro::Actor::roster_slot);
+                if (actor != actors.end() && actor->visible && a.model >= 0) {
+                    renderer->draw(ai_handles[i].body, vp, actor->pose);
+                    if (mission->models()[std::size_t(a.model)].has_wheels)
+                        for (int w = 0; w < 4; ++w)
+                            renderer->draw(ai_handles[i].wheels[w], vp, mission->ai_wheel_matrix(i, w));
+                }
+                continue;
+            }
+            if (desc->viv == "MIS4" && a.roster_slot == 17) {
+                if (const auto plane = mission->vanquish_plane_pose(); plane && a.model >= 0)
+                    renderer->draw(ai_handles[i].body, vp, *plane);
+                continue;
+            }
+            if (!a.active || a.model < 0) continue;
             if (a.driver && a.driver->role() == driving_app::AiRole::Heli) {
+                if (desc->viv == "MIS4" && !a.live()) continue;
                 renderer->draw(ai_handles[i].body, vp, mission->heli_matrix(*a.driver));
                 continue;
             }
@@ -962,11 +1150,43 @@ struct DriveSessionApp::Impl {
                 for (int k = 0; k < 4; ++k)
                     renderer->draw(ai_handles[i].wheels[k], vp, mission->ai_wheel_matrix(i, k));
         }
+        if (paris_intro && paris_intro->pursuit_tracer()) {
+            const auto& tracer = *paris_intro->pursuit_tracer();
+            const Vec3 beam = tracer.to - tracer.from;
+            const Vec3 axis = beam * (1.0f / std::max(0.1f, length(beam)));
+            const Vec3 side = cross(Vec3{0, 1, 0}, axis) * 0.05f;
+            const Vec3 up = cross(axis, side);
+            const Vec3 center = tracer.from + beam * 0.4f;
+            const Mat4 model{side[0], side[1], side[2], 0, up[0], up[1], up[2], 0,
+                             beam[0] * 0.75f, beam[1] * 0.75f, beam[2] * 0.75f, 0,
+                             center[0], center[1], center[2], 1};
+            renderer->draw(shot_handle, vp, model, false);
+        }
         for (const driving_app::Projectile& p : mission->projectiles()) {
+            if (p.loft_time >= 0) {
+                const Vec3 axis = p.vel * (1.0f / length(p.vel));
+                Vec3 right = cross(Vec3{0, 1, 0}, axis);
+                if (length(right) < 0.01f) right = {1, 0, 0};
+                right = right * (1.0f / length(right));
+                const Vec3 up = cross(axis, right);
+                Mat4 model{right[0] * 0.13f, right[1] * 0.13f, right[2] * 0.13f, 0,
+                           up[0] * 0.13f, up[1] * 0.13f, up[2] * 0.13f, 0,
+                           axis[0] * 0.83f, axis[1] * 0.83f, axis[2] * 0.83f, 0,
+                           p.pos[0], p.pos[1], p.pos[2], 1};
+                renderer->draw(vanquish_missile, vp, model);
+                for (int i = 0; i < 3; ++i) {
+                    model[i] *= 0.50f;
+                    model[4 + i] *= 0.50f;
+                    model[8 + i] *= 0.45f;
+                    model[12 + i] -= axis[i] * 0.94f;
+                }
+                renderer->draw(vanquish_missile_flame, vp, model, false);
+                continue;
+            }
             const Mat4 m = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, p.pos[0], p.pos[1], p.pos[2], 1};
             renderer->draw(shot_handle, vp, m, false);
         }
-        for (const driving_app::Pickup& p : mission->pickups()) {
+        if (!paris_intro) for (const driving_app::Pickup& p : mission->pickups()) {
             if (p.respawn > 0) continue;
             const Mat4 m = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, p.pos[0], p.pos[1], p.pos[2], 1};
             renderer->draw(pickup_handle, vp, m);
@@ -1018,18 +1238,31 @@ struct DriveSessionApp::Impl {
                 renderer->draw(muzzle_flash, projection, flash, false);
             }
         }
+        if (paris_intro) {
+            paris_view->draw_gunman(*paris_intro, vp);
+            paris_view->draw_rifle(*paris_intro, gv.aspect);
+        }
         const driving_app::DrivingHud& hud = mission->hud();
         ui.begin(w, h, false);
         ui::select_prompts(0, InputContext::Driving);
         ui::TextStyle style;
         style.font = 1;
         style.drop_shadow = true;
-        if (alpine && alpine->exterior()) {
+        if (paris_intro) {
+            paris_view->draw_hud(ui, text, *paris_intro);
+        } else if (paris_scene || vanquish_scene || (alpine && alpine->exterior())) {
             const float width = ui.canvas_width();
-            ui.fill({320 - width * 0.5f, 0, width, 45}, {0, 0, 0, 0x80});
-            ui.fill({320 - width * 0.5f, 403, width, 45}, {0, 0, 0, 0x80});
+            const float bar = vanquish_scene || paris_scene ? 63.0f : 45.0f;
+            ui.fill({320 - width * 0.5f, 0, width, bar}, {0, 0, 0, 0x80});
+            ui.fill({320 - width * 0.5f, ui::kScreenH - bar, width, bar}, {0, 0, 0, 0x80});
+            if ((vanquish_scene || paris_scene) && hud.message_timer > 0 && !hud.message.empty()) {
+                style.align = ui::Align::Center;
+                style.font = 2;
+                style.color = 0x745E3CFF;
+                text.draw(320, 411, hud.message, style);
+            }
         } else if (alpine) draw_gunner_hud(*alpine, style);
-        else if (desc->viv == "MIS4") draw_vanquish_hud(hud, style);
+        else if (desc->viv == "MIS4" || desc->viv == "MIS01") draw_road_hud(hud, style, vp);
         else {
             std::string top = hud.speed_text() + "   " + hud.time_text();
             if (!hud.objective.empty()) top += "   " + hud.objective;
@@ -1047,34 +1280,56 @@ struct DriveSessionApp::Impl {
         glEnable(GL_DEPTH_TEST);
     }
 
-    void play_driving_movie(std::string_view entry_name, const std::string& shot = {}) {
+    bool play_driving_movie(std::string_view entry_name, const std::string& shot = {}) {
         try {
             if (const auto dir = find_driving_dir(ctx.gamedir)) {
                 BigArchive archive(*dir / "MISC.VIV");
                 if (const auto* entry = archive.find(entry_name)) {
                     MovieScreen screen(window, ui, text, menu_audio, gamepad, ctx.gamedir);
-                    screen.play_mpc(archive.read(*entry), !mute, shot, shot.empty() ? -1 : 360);
-                    return;
+                    return screen.play_mpc(archive.read(*entry), !mute, shot, shot.empty() ? -1 : 360);
                 }
             }
             std::fprintf(stderr, "nightfire: driving movie %.*s unavailable\n", int(entry_name.size()), entry_name.data());
         } catch (const std::exception& e) {
             std::fprintf(stderr, "nightfire: driving movie %.*s: %s\n", int(entry_name.size()), entry_name.data(), e.what());
         }
+        return false;
     }
 
     void play_alpine_outro(const std::string& shot = {}) { play_driving_movie("ntsc/eng/snow_outro.mpc", shot); }
 
+    std::span<const driving_app::DrivingCheckpointOption> checkpoint_options() const {
+        if (!car_name.empty() && car_name != desc->player_car) return {};
+        return driving_app::driving_checkpoints(desc->name);
+    }
+
+    bool campaign_results_available() const {
+        return mission->alpine() || ((desc->viv == "MIS4" || desc->viv == "MIS01") &&
+                                    mission->session().car() == desc->player_car);
+    }
+
     void setup_results(Frontend& menu, bool persist) {
-        const auto& alpine = *mission->alpine();
         const auto* id = driving_app::driving_mission_for_viv(desc->viv);
         PlrStats stats;
-        for (unsigned i = 0; i < alpine.shots_fired(); ++i) stats.log_shot_fired();
-        for (unsigned i = 0; i < alpine.weapon_hits(); ++i) stats.log_shot_hit_enemy();
-        for (const auto& guard : alpine.guards())
-            if (guard.health <= 0) stats.log_kill();
-        if (alpine.token_collected()) stats.log_bond();
         const auto& hud = mission->hud();
+        if (const auto* alpine = mission->alpine()) {
+            for (unsigned i = 0; i < alpine->shots_fired(); ++i) stats.log_shot_fired();
+            for (unsigned i = 0; i < alpine->weapon_hits(); ++i) stats.log_shot_hit_enemy();
+            for (const auto& guard : alpine->guards())
+                if (guard.health <= 0) stats.log_kill();
+            if (alpine->token_collected()) stats.log_bond();
+        } else {
+            if (const auto* intro = mission->paris_intro()) {
+                for (int i = 0; i < intro->shots_fired(); ++i) stats.log_shot_fired();
+                for (int i = 0; i < intro->targets_hit(); ++i) stats.log_shot_hit_enemy();
+            } else {
+                for (int i = 0; i < mission->vanquish_shots(); ++i) stats.log_shot_fired();
+                for (int i = 0; i < mission->vanquish_hits(); ++i) stats.log_shot_hit_enemy();
+            }
+            for (const auto& actor : mission->ai())
+                if (actor.driver && actor.roster_slot >= 0 && !actor.driver->weapons().alive()) stats.log_kill();
+            for (int i = 0; i < hud.bond_tokens; ++i) stats.log_bond();
+        }
         stats.log_health(1.0f - hud.damage01);
         stats.set_elapsed_100ths(std::uint32_t(hud.time_s * 100.0f));
         // Driving scores are computed by the original DRIVING runtime.
@@ -1083,13 +1338,13 @@ struct DriveSessionApp::Impl {
     }
 
     std::optional<DriveResult> run_pause(SDL_Gamepad* gamepad, bool open_checkpoints) {
-        const bool checkpoints_available = mission->alpine() != nullptr;
-        const auto& options = driving_app::kAlpineCheckpoints;
-        constexpr int count = int(std::size(options));
+        const auto options = checkpoint_options();
+        const bool checkpoints_available = !options.empty();
+        const int count = int(options.size());
         bool checkpoints_open = checkpoints_available && open_checkpoints;
         int checkpoint_row = 0;
         if (checkpoint) {
-            const auto current = std::ranges::find(options, *checkpoint, &driving_app::AlpineCheckpointOption::checkpoint);
+            const auto current = std::ranges::find(options, *checkpoint, &driving_app::DrivingCheckpointOption::checkpoint);
             if (current != std::end(options)) checkpoint_row = int(current - std::begin(options));
         }
         // Driving VIVs don't carry an ACTION menu script. Use the shared
@@ -1177,7 +1432,7 @@ struct DriveSessionApp::Impl {
 
 DriveSessionApp::DriveSessionApp(AppContext& ctx, Window& window, ui::Renderer& ui, ui::TextRenderer& text,
                                  const std::string& level, const std::string& car, const AppConfig& cfg, bool mute,
-                                 std::optional<driving::AlpineCheckpoint> checkpoint, audio::AudioSystem* menu_audio)
+                                 std::optional<driving::DrivingCheckpoint> checkpoint, audio::AudioSystem* menu_audio)
     : impl_(std::make_unique<Impl>(ctx, window, ui, text, level, car, cfg, mute, checkpoint, menu_audio)) {
     ready_ = impl_->build();
 }
@@ -1186,9 +1441,12 @@ DriveSessionApp::~DriveSessionApp() = default;
 
 DriveResult DriveSessionApp::run_interactive() {
     Impl& s = *impl_;
-    const bool gunner = s.mission->alpine() != nullptr;
+    const auto using_mouse_look = [&] {
+        const auto* intro = s.mission->paris_intro();
+        return s.mission->alpine() || (intro && intro->active());
+    };
     const auto capture_mouse = [&](bool on) {
-        if (gunner) SDL_SetWindowRelativeMouseMode(s.window.sdl(), on);
+        SDL_SetWindowRelativeMouseMode(s.window.sdl(), on && using_mouse_look());
     };
     capture_mouse(true);
     int count = 0;
@@ -1196,17 +1454,19 @@ DriveResult DriveSessionApp::run_interactive() {
         if (count > 0) s.gamepad = SDL_OpenGamepad(ids[0]);
         SDL_free(ids);
     }
-    if (s.desc->viv == "MIS4") s.play_driving_movie("ntsc/eng/alps_intro.mpc");
+    if (s.desc->viv == "MIS4" && (!s.checkpoint || *s.checkpoint == driving_app::DrivingCheckpoint::VanquishStart))
+        s.play_driving_movie("ntsc/eng/alps_intro.mpc");
     s.start_audio();
     bool running = true;
     DriveResult done{DriveExit::QuitToMenu};
     bool finished = false;
+    bool shown_paris_movie = false;
     int end_frames = 0;  // banner show time once the mission is decided
     double accumulator = 0;
     Uint64 last = SDL_GetTicksNS();
     constexpr double kStep = 1.0 / driving_app::kTickHz;
     float mouse_x = 0, mouse_y = 0;
-    bool start_was_down = drive_pad(s.gamepad, gunner).held(kPadStart);
+    bool start_was_down = drive_pad(s.gamepad, using_mouse_look()).held(kPadStart);
     auto pause = [&](bool checkpoints = false) {
         capture_mouse(false);
         if (s.drive_audio) s.drive_audio->set_paused(true);
@@ -1228,9 +1488,9 @@ DriveResult DriveSessionApp::run_interactive() {
             if (e.type == SDL_EVENT_QUIT) running = false;
             else if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_ESCAPE && !e.key.repeat) {
                 pause();
-            } else if (gunner && e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_F6 && !e.key.repeat) {
+            } else if (!s.checkpoint_options().empty() && e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_F6 && !e.key.repeat) {
                 pause(true);
-            } else if (gunner && e.type == SDL_EVENT_MOUSE_MOTION && SDL_GetWindowRelativeMouseMode(s.window.sdl())) {
+            } else if (using_mouse_look() && e.type == SDL_EVENT_MOUSE_MOTION && SDL_GetWindowRelativeMouseMode(s.window.sdl())) {
                 mouse_x += e.motion.xrel;
                 mouse_y += e.motion.yrel;
             }
@@ -1240,6 +1500,7 @@ DriveResult DriveSessionApp::run_interactive() {
         accumulator = std::min(accumulator + double(now - last) * 1e-9, 0.25);
         last = now;
         while (accumulator >= kStep) {
+            const bool gunner = using_mouse_look();
             PadState pad = drive_pad(s.gamepad, gunner);
             const bool start = pad.held(kPadStart);
             if (start && !start_was_down) {
@@ -1253,10 +1514,27 @@ DriveResult DriveSessionApp::run_interactive() {
                 mouse_x = mouse_y = 0;
             }
             s.tick(pad);
+            const auto* paris = s.mission->paris_intro();
+            if (!shown_paris_movie && paris && paris->at_handoff()) {
+                shown_paris_movie = true;
+                capture_mouse(false);
+                if (s.drive_audio) s.drive_audio->set_paused(true);
+                const bool played = s.play_driving_movie("ntsc/eng/paris2.mpc");
+                if (s.drive_audio) s.drive_audio->set_paused(false);
+                if (played) {
+                    while (paris->at_handoff()) s.tick({});
+                }
+                capture_mouse(true);
+                accumulator = 0;
+                last = SDL_GetTicksNS();
+                start_was_down = drive_pad(s.gamepad, using_mouse_look()).held(kPadStart);
+                break;
+            }
+            if (gunner && !using_mouse_look()) capture_mouse(false);
             accumulator -= kStep;
             if (s.mission->state() != driving_app::MissionState::Running) {
-                const bool alpine_won = s.mission->alpine() && s.mission->state() == driving_app::MissionState::Won;
-                if (++end_frames > (alpine_won ? 18 : 180)) {
+                const bool campaign_won = s.campaign_results_available() && s.mission->state() == driving_app::MissionState::Won;
+                if (++end_frames > (campaign_won ? 18 : 180)) {
                     done = DriveResult{DriveExit::QuitToMenu, s.mission->state() == driving_app::MissionState::Won};
                     finished = true;
                     break;
@@ -1269,10 +1547,10 @@ DriveResult DriveSessionApp::run_interactive() {
     }
     capture_mouse(false);
     s.drive_audio.reset();
-    if (done.won && s.mission->alpine()) {
+    if (done.won && s.campaign_results_available()) {
         Frontend menu(s.ctx.assets, s.ctx.menu, &s.ctx.mp_data, &s.ctx.sp_data);
         s.setup_results(menu, true);
-        s.play_alpine_outro();
+        if (s.mission->alpine()) s.play_alpine_outro();
         if (run_campaign_results(menu, s.window, s.ui, s.text, s.ctx, s.config, s.menu_audio, s.gamepad))
             done.exit = DriveExit::MissionSelect;
     }
@@ -1316,11 +1594,11 @@ DriveResult DriveSessionApp::run_headless(const DriveHeadless& headless) {
         const bool ok = s.window.save_bmp(headless.shot);
         std::printf("shot -> %s\n", ok ? headless.shot.c_str() : SDL_GetError());
         if (!ok) throw std::runtime_error("cannot write shot");
-        if (s.mission->state() == driving_app::MissionState::Won && s.mission->alpine()) {
+        if (s.mission->state() == driving_app::MissionState::Won && s.campaign_results_available()) {
             const auto prefix = std::filesystem::path(headless.shot).replace_extension().string();
             Frontend menu(s.ctx.assets, s.ctx.menu, &s.ctx.mp_data, &s.ctx.sp_data);
             s.setup_results(menu, false);
-            s.play_alpine_outro(prefix + "_outro.bmp");
+            if (s.mission->alpine()) s.play_alpine_outro(prefix + "_outro.bmp");
             draw_campaign_results(menu, s.window, s.ui, s.text, prefix + "_results.bmp");
         }
     }

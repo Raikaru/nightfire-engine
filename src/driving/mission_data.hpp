@@ -54,6 +54,7 @@ struct AiSpawn {
     float wake = 0;            // +0x4C
     std::int32_t health = 0;   // +0x90
     std::string link;    // resolved sr target, e.g. "CARP::<<Map>>::{AICo}::8960"
+    int roster_slot = -1;  // original AIEl slot, including empty entries omitted from ai
 };
 
 struct AiSpawnPoint {

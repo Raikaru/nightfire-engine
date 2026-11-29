@@ -539,6 +539,27 @@ void apply_animation_root_motion(Drone& d, const Vec3& root_delta, float yaw) {
     d.pos += to_world(root_delta, yaw);
 }
 
+static float movement_collision_height(const Drone& d) {
+    return d.is_bot() && d.character
+               ? d.character->root_height() + d.anim.source_root_height_offset - 0.02f
+               : d.stand_height;
+}
+
+CylinderQuery movement_capsule(const Drone& d) {
+    if (d.is_bot() && d.character) {
+        const Vec3 top = d.pos + Vec3{0, d.radius, 0};
+        return {top, {d.pos[0], d.pos[1] + d.radius - movement_collision_height(d), d.pos[2]}, d.radius};
+    }
+    if (d.mv.seeded_capsule_valid) {
+        return {d.pos + to_world(d.mv.seeded_capsule_a_offset, d.yaw),
+                d.pos + to_world(d.mv.seeded_capsule_b_offset, d.yaw), d.mv.seeded_capsule_radius};
+    }
+    // Campaign rigs with a root-height correction use the same root-to-feet endpoints as bots.
+    const float top = d.anim.height_offset ? d.radius : 1.4f - d.stand_height;
+    return {{d.pos[0], d.pos[1] + top, d.pos[2]},
+            {d.pos[0], d.pos[1] - d.stand_height + d.radius, d.pos[2]}, d.radius};
+}
+
 void collision_step(Drone& d) {
     const bool source_collision_valid = d.anim.source_collision_valid;
     const bool source_collision_due = d.anim.source_collision_due;
@@ -561,7 +582,7 @@ void collision_step(Drone& d) {
     if (!source_collision_valid || source_collision_due) {
         if (NavNetwork* nav = d.sys->nav()) {
             Vec3 push{};
-            if (nav->bounds_push_vector(0.4f, nav->locate(d.pos), push)) {
+            if (nav->bounds_push_vector(0.4f, nav->locate(d.pos), push, d.mv.boundary_push_mask)) {
                 d.pos[0] += push[0];
                 d.pos[2] += push[2];
             }
@@ -570,31 +591,9 @@ void collision_step(Drone& d) {
 
     float source_feet_delta = 0.0f;
     bool source_feet_delta_valid = false;
-    const float h = d.stand_height;
-    const float collision_height = d.is_bot() && d.character
-                                       ? d.character->root_height() + d.anim.source_root_height_offset - 0.02f
-                                       : h;
+    const float collision_height = movement_collision_height(d);
     if (!source_collision_valid || source_collision_due) {
-        CylinderQuery q;
-        if (d.is_bot() && d.character) {
-            // Source Drone+0xa0 is root_height - 0.02; NDrone2_Collision rebuilds
-            // its vertical capsule from the current object position each update.
-            const float capsule_height = collision_height;
-            q.a = {d.pos[0], d.pos[1] + d.radius, d.pos[2]};
-            q.b = {d.pos[0], d.pos[1] + d.radius - capsule_height, d.pos[2]};
-            q.radius = d.radius;
-        } else if (d.mv.seeded_capsule_valid) {
-            q.a = d.pos + to_world(d.mv.seeded_capsule_a_offset, d.yaw);
-            q.b = d.pos + to_world(d.mv.seeded_capsule_b_offset, d.yaw);
-            q.radius = d.mv.seeded_capsule_radius;
-        } else {
-            // Animated campaign rigs use the same root-to-feet endpoints as NDrone2_Collision.
-            const float top = d.anim.height_offset ? d.radius : 1.4f - h;
-            q.a = {d.pos[0], d.pos[1] + top, d.pos[2]};
-            q.b = {d.pos[0], d.pos[1] - h + d.radius, d.pos[2]};
-            q.radius = d.radius;
-        }
-        const CylinderResult r = world.cylinder(q);
+        const CylinderResult r = world.cylinder(movement_capsule(d));
         // Drone_CollisionHandler probes feet before applying its accumulated push.
         const Vec3 feet_top = d.is_bot() && d.mv.seeded_capsule_valid
                                   ? d.pos + to_world(d.mv.seeded_capsule_b_offset, d.yaw)

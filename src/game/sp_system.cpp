@@ -57,7 +57,11 @@ SpSystem::SpSystem(DroneSystem& drones, SpLevel level, SpTables tables, SpConfig
     cb.visibility_at = [this](const Vec3& p) { return level_.visibility_at(p); };
     cb.seen_and_attacking = [this](Drone& d) { note_attacker(d); };
     cb.on_death = [this](Drone& d, int) {
-        if (!sx_or_null(d)) return;
+        const auto* npc = sx_or_null(d);
+        if (!npc) return;
+        // An escort death must end the mission even if its death clip never
+        // completes. Other death channels keep their animation timing.
+        if (npc->death_channel == kProtectedCivilianDeathChannel) notify_death(d);
         ++stats.deaths;
         if (!d.head_shot) speak(d, Speech::Death);
     };
@@ -208,6 +212,7 @@ void SpSystem::apply_config(Drone& d, const NpcResolved& r) {
     d.range_f4 = r.range_f4;
     d.min_cover_dist = r.min_cover_dist;
     d.max_combat_dist = r.max_combat_dist;
+    d.mv.boundary_push_mask = r.ba4;
     d.d0 = r.d0;
     d.bullet_damage_mod = r.bullet_damage_mod;
     d.captain = r.captain;

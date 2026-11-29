@@ -674,7 +674,7 @@ bool NavAgent::distance_to_emitter(const Vec3& feet, const NavEmitter& e, float*
 
 // ---- patrol / mission routes --------------------------------------------------------------------
 
-bool NavAgent::assign_ai_path(const Vec3& feet, int cel, std::uint32_t path_mask) {
+bool NavAgent::assign_ai_path(const Vec3& feet, int cel, std::uint32_t path_mask, int preferred_path) {
     // NDrone2_AssignAIPath @0x154190 + NDrone2_InitAIPath @0x153720.
     if (cel == kNoCel) cel = net_->find_cel(feet);
     if (cel == kNoCel) return false;
@@ -682,7 +682,7 @@ bool NavAgent::assign_ai_path(const Vec3& feet, int cel, std::uint32_t path_mask
     float best_d = 0.3f;
     for (NodeRef ref : net_->cels()[std::size_t(cel)].nodes) {
         const NavPath& p = net_->paths()[ref.path];
-        if (!(p.flags & path_mask)) continue;
+        if (!(p.flags & path_mask) || (preferred_path >= 0 && p.index != preferred_path)) continue;
         float d = dist2d(feet, p.nodes[ref.node].pos);
         if (d < best_d) {
             best_d = d;

@@ -104,7 +104,7 @@ private:
     }
 
     GLuint program_ = 0;
-    GLint u_mvp_ = -1, u_atest_ = -1, u_aref_ = -1;
+    GLint u_mvp_ = -1, u_atest_ = -1, u_aref_ = -1, u_tint_ = -1;
     // Rain streak meshes (Raindrop, plus smoke_1_dust on levels 09-0B).
     GLuint rain_vao_ = 0;
     std::vector<MeshBatch> rain_batches_;

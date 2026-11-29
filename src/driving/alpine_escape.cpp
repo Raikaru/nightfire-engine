@@ -89,56 +89,10 @@ std::vector<Vec3> path_positions(const CarpFile& carp, std::string_view name) {
     return {};
 }
 
-// Key times in the path records are authored 30 Hz frames. Preserve the
-// independent position and rotation channels, which have different key spacing.
-template<class Key, class Blend>
-auto sample_keys(const std::vector<Key>& keys, float frame, Blend blend) {
-    const auto next = std::ranges::upper_bound(keys, frame, {}, &Key::frame);
-    if (next == keys.begin()) return next->value;
-    const auto& previous = *(next - 1);
-    if (next == keys.end()) return previous.value;
-    return blend(previous.value, next->value, (frame - previous.frame) / (next->frame - previous.frame));
-}
-
 }  // namespace
 
-AlpineEscape::ScenePath AlpineEscape::ScenePath::load(const CarpFile& carp, std::string_view name) {
-    for (const CarpEntry* entry : carp.find("pt")) {
-        const Bytes bytes = carp.payload(*entry);
-        if (bytes.size() < 0x70 || load_cstr(bytes, 0x18) != name) continue;
-        ScenePath path;
-        auto read = [&](auto& keys, std::size_t time_field, std::size_t value_field, auto decode) {
-            const auto time = nf::load<std::uint32_t>(bytes, time_field);
-            const auto value = nf::load<std::uint32_t>(bytes, value_field);
-            const auto count = nf::load<std::uint32_t>(bytes, value_field + 4);
-            if (!count || time > bytes.size() || value > bytes.size() ||
-                count > (bytes.size() - time) / 4 || count > (bytes.size() - value) / 16) return false;
-            keys.reserve(count);
-            for (std::uint32_t i = 0; i < count; ++i)
-                keys.push_back({nf::load<float>(bytes, time + 4 * i), decode(value + 16 * i)});
-            return std::ranges::all_of(keys, [](const auto& key) { return std::isfinite(key.frame); }) &&
-                   std::ranges::is_sorted(keys, {}, [](const auto& key) { return key.frame; });
-        };
-        const bool positions = read(path.positions, 0x58, 0x5c, [&](std::size_t i) {
-            return Vec3{nf::load<float>(bytes, i), nf::load<float>(bytes, i + 4), nf::load<float>(bytes, i + 8)};
-        });
-        const bool rotations = read(path.rotations, 0x44, 0x48, [&](std::size_t i) {
-            return nf::Quat{nf::load<float>(bytes, i), nf::load<float>(bytes, i + 4),
-                        nf::load<float>(bytes, i + 8), nf::load<float>(bytes, i + 12)};
-        });
-        if (positions && rotations) return path;
-        break;
-    }
-    throw FormatError("MIS3 scene path is missing or invalid: " + std::string(name));
-}
-
-Mat4 AlpineEscape::ScenePath::pose(float frame) const {
-    const Vec3 position = sample_keys(positions, frame, [](Vec3 a, Vec3 b, float t) { return a + (b - a) * t; });
-    return quat_trans_to_mat(sample_keys(rotations, frame, slerp), position);
-}
-
 AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const MissionData& data,
-                           const TrackRenderExtras& extras, AlpineCheckpoint checkpoint)
+                           const TrackRenderExtras& extras, DrivingCheckpoint checkpoint)
     : course_y_(kGarageStart[1] - Snowmobile::kRideHeight) {
     if (data.route.size() < 256) throw FormatError("MIS3 snowmobile route is incomplete");
     session.sled().set_scripted_pose(kGarageStart, heading_, 0);
@@ -261,11 +215,11 @@ AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const Mi
     // The stock gunner camera starts looking out the rear shutter while
     // the sled points the other way, toward the escape route.
     yaw_ = std::numbers::pi_v<float>;
-    if (checkpoint != AlpineCheckpoint::Garage) start_at(session, checkpoint);
+    if (checkpoint != DrivingCheckpoint::Garage) start_at(session, checkpoint);
     update_camera(session);
 }
 
-void AlpineEscape::start_at(DriveSession& session, AlpineCheckpoint checkpoint) {
+void AlpineEscape::start_at(DriveSession& session, DrivingCheckpoint checkpoint) {
     // Seed the completed scenery and pickups on a fresh mission, without
     // running the skipped encounters or queuing their audio and effects.
     clock_ = 30.0f;
@@ -278,9 +232,9 @@ void AlpineEscape::start_at(DriveSession& session, AlpineCheckpoint checkpoint) 
     grate_broken_ = passed_opening_ = armor_ = true;
     armor_points_ = 50.0f;
 
-    collected_grenades_ = checkpoint != AlpineCheckpoint::Forest;
+    collected_grenades_ = checkpoint != DrivingCheckpoint::Forest;
     grenade_ammo_ = collected_grenades_ ? 21 : 0;
-    gate_destroyed_ = collected_grenades_ && checkpoint != AlpineCheckpoint::Gate;
+    gate_destroyed_ = collected_grenades_ && checkpoint != DrivingCheckpoint::Gate;
     gate_closure_ = collected_grenades_ ? 1.0f : 0.0f;
     if (gate_destroyed_) grenade_ammo_ = 20;
 
@@ -289,30 +243,30 @@ void AlpineEscape::start_at(DriveSession& session, AlpineCheckpoint checkpoint) 
     stage_time_ = 0;
     yaw_ = pitch_ = 0;
     speed_ = 19.0f;
-    if (checkpoint == AlpineCheckpoint::Gate) {
+    if (checkpoint == DrivingCheckpoint::Gate) {
         point = gate_stop_;
         stage_ = Stage::GateHold;
         speed_ = 0.0f;
         grenade_selected_ = true;
-    } else if (checkpoint == AlpineCheckpoint::Bridge) {
+    } else if (checkpoint == DrivingCheckpoint::Bridge) {
         point = gate_stop_ + 1;
         stage_ = Stage::GateClear;
         speed_ = 8.0f;
-    } else if (checkpoint == AlpineCheckpoint::Chalet) {
+    } else if (checkpoint == DrivingCheckpoint::Chalet) {
         point = chalet_entry_ - 2;
         stage_ = Stage::Ravine;
         speed_ = 4.0f;
         stage_time_ = (chase_distances_[point] - chase_distances_[bridge_entry_]) / 23.0f;
         helicopter_attack_at_ = clock_ + 1.2f;
-    } else if (checkpoint == AlpineCheckpoint::Pursuit || checkpoint == AlpineCheckpoint::LowerForest) {
-        point = checkpoint == AlpineCheckpoint::Pursuit ? chalet_rejoin_ : lower_forest_;
+    } else if (checkpoint == DrivingCheckpoint::Pursuit || checkpoint == DrivingCheckpoint::LowerForest) {
+        point = checkpoint == DrivingCheckpoint::Pursuit ? chalet_rejoin_ : lower_forest_;
         begin_chalet_chase(point);
         stage_time_ = (chase_distances_[point] - chase_distances_[chalet_rejoin_]) / 23.0f;
         chalet_door_at_ = chalet_window_at_ = clock_ - 10.0f;
     }
     if (chalet_chase())
         std::ranges::fill(chalet_rail_at_, clock_ - 10.0f);
-    if (checkpoint == AlpineCheckpoint::Chalet || chalet_chase()) {
+    if (checkpoint == DrivingCheckpoint::Chalet || chalet_chase()) {
         bridge_destroyed_at_ = clock_ - 10.0f;
         ravine_armor_collected_ = true;
     }

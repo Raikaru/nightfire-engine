@@ -137,11 +137,9 @@ struct AlertRecord {
     TargetRef target;
 };
 
-// Character data referenced by a drone: skin + weapon-in-hand model (the renderer resolves the datum).
+// Character data referenced by a drone.
 struct DroneLook {
     std::uint32_t skin_hash = 0;         // 0x5000004.. (DIVars+0x34)
-    std::uint32_t weapon_model_hash = 0; // model attached at the right-hand datum, 0 = none
-    int hand_datum = -1;                 // datum index for CharacterInstance::datum_world (-1 = none)
     const AnimSet* anim_set = nullptr;   // locomotion set (AnimSet_*), see drone_anim.hpp
 };
 
@@ -221,6 +219,7 @@ public:
     std::uint32_t carried_item = 0;     // +0xbd4 (key card etc.)
     bool death_pending_channel = false; // +0xcd8
     bool weapon_dropped = false;
+    bool ninja_sword_drawn = false;
     float fade = 1.0f;                  // obj+0x106 / +0xcfc alpha while fading
     bool pending_delete = false;        // obj+0xfe & 1
     bool damageable = true;             // +0x14 (false: hits are recorded but do no damage)
@@ -419,6 +418,7 @@ public:
         std::uint32_t obstructed_time = 0;
         int move_quad = 0;              // +0x3c6 DroneAnim_GetMoveQuad hysteresis
         std::uint32_t boundary_flags = 0;   // +0x31c DroneMove_SetBoundryFlags: 2 ahead / 4 behind / 8 left / 0x10 right blocked (0.5 m)
+        std::uint32_t boundary_push_mask = 0; // +0xba4: bounds excluded from the collision push
         bool bunched = false;           // +0x17 DroneMove_NoBunching: a moving drone is in the way
         bool goal_is_object = false;    // route goal is a moving target (move_to_object)
         TargetRef goal_target;

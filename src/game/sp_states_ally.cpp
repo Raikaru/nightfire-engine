@@ -13,6 +13,12 @@ namespace {
 
 int skeleton(Drone& d, const Msg& m) { return skel_common(d, m, kStAttack) ? 1 : 0; }
 
+int lead_reaction(Drone& d, const Msg& m) {
+    // The escort states handle hits and explosions with the current state as
+    // their return point. Enemy alert broadcasts must not replace the route.
+    return skel_impact(d, m, d.state()) || skel_explosive(d, m, d.state());
+}
+
 bool walk_goal(Drone& d, int arrived, int move_anim = kWalk) {
     const int status = move_to_ai_goal(d);
     set_angle_to_dest(d);
@@ -32,15 +38,43 @@ float player_dist(const Drone& d) {
     return std::sqrt(dx * dx + dz * dz);
 }
 
+bool player_in_way(const Drone& d) {
+    const Vec3 to = target_pos(*d.sys, player_target()) - d.pos;
+    const float dist = std::hypot(to[0], to[2]);
+    return dist < 3.0f && dot(d.forward(), to) > dist * 0.8660254f; // BondWithinAngle: 30 degrees
+}
+
+bool escort_threat_visible(Drone& d, float radius) {
+    if (d.sys->config().blind_drones || !d.has_beh(0x50)) return false;
+    for (const auto& candidate : d.sys->drones()) {
+        const Drone& enemy = *candidate;
+        const int weapon = enemy.weapon;
+        if (enemy.side != kSideEnemy || !enemy.alive() || enemy.hidden || (enemy.flags & flag::kActive) == 0)
+            continue;
+        if (weapon <= 1 || weapon == 71 || (weapon >= 72 && weapon < 106)) continue;
+        const Vec3 to = enemy.pos - d.pos;
+        if (dot(to, to) <= radius * radius && can_see_object(d, TargetRef::drone(enemy.id), 5)) return true;
+    }
+    return false;
+}
+
 // ---- AllyLeadInit 0x1c --------------------------------------------------------------------------------
 int state_ally_lead_init(Drone& d, const Msg& m) {
-    if (m.id == kMsgNone) return 1;
-    if (m.id == kMsgEnter || m.id == kMsgTick) {
-        refind_mission_path(d);
-        d.set_state(kStAllyLead);
+    switch (m.id) {
+    case kMsgNone:
         return 1;
+    case kMsgEnter:
+        d.flags |= flag::kAware;
+        if (d.has_beh(0x1d)) assign_ai_path(d, pathflag::kMission);
+        stand_idle_anim(d, false);
+        return 1;
+    case kMsgTick:
+        if (player_dist(d) <= 3.0f)
+            d.set_state(d.nav && d.nav->has_ai_path() ? kStAllyLeadWait : kStAllyLeadDone);
+        return 1;
+    default:
+        return lead_reaction(d, m);
     }
-    return skeleton(d, m);
 }
 
 // ---- AllyLead 0x1d: walk the route, wait when the player lags -------------------------------------------------
@@ -52,25 +86,40 @@ int state_ally_lead(Drone& d, const Msg& m) {
         d.flags |= flag::kAware;
         return 1;
     case kMsgTick: {
-        // Bond fights alongside while leading: engage a seen opponent...
-        const int next = enemy_look_for_opponent(d);
-        if (next != 0 && (d.sight_flags & sight::kSeen)) {
-            d.set_state(kStAllyLeadBondCombat);
+        // AllyLead uses its own nearby armed-drone check. Combat sight persists
+        // after a guard goes behind cover and includes threats far off the route.
+        if (escort_threat_visible(d, 10.0f)) {
+            stop(d);
+            d.set_state(kStAllyLeadHide);
             return 1;
         }
         if (player_dist(d) > 12.0f) {   // player lagging behind: hold
             d.set_state(kStAllyLeadWait);
             return 1;
         }
-        if (player_dist(d) < 1.5f) {   // player in the way
+        if (player_in_way(d)) {
             d.set_state(kStAllyLeadPlayerInWay);
             return 1;
         }
-        walk_goal(d, kStAllyLeadDone, kWalk);
+        NodeRef reached;
+        const auto status = RouteStatus(follow_ai_path(d, &reached));
+        if (status == RouteStatus::Following || status == RouteStatus::Straight) {
+            set_angle_to_dest(d);
+            anim_call(d, 0, kRun);
+            if (reached.valid()) {
+                const auto& node = d.sys->nav()->paths()[reached.path].nodes[reached.node];
+                for (int bit = 0; bit < 4; ++bit)
+                    if (node.flags & (0x10000u << bit)) sp_of(d).speak_line(d, 0x44 + bit);
+            }
+        } else if (status == RouteStatus::Arrived) {
+            d.set_state(kStAllyLeadDone);
+        } else {
+            anim_call(d, 0, kStandAlert);
+        }
         return 1;
     }
     default:
-        return skeleton(d, m);
+        return lead_reaction(d, m);
     }
 }
 
@@ -88,10 +137,10 @@ int state_ally_lead_in_way(Drone& d, const Msg& m) {
         d.set_state(kStAllyLead);
         return 1;
     case kMsgTick:
-        if (player_dist(d) >= 1.5f) d.set_state(kStAllyLead);
+        if (!player_in_way(d)) d.set_state(kStAllyLead);
         return 1;
     default:
-        return skeleton(d, m);
+        return lead_reaction(d, m);
     }
 }
 
@@ -103,15 +152,17 @@ int state_ally_lead_hide(Drone& d, const Msg& m) {
     case kMsgEnter:
         d.flags |= flag::kAware;
         anim_call(d, 0, kCrouch);
-        set_idle_timeout(d, 8, 5);
-        return 1;
-    case kMsgTimeout:
-        d.set_state(kStAllyLead);
+        d.timer1 = {};
         return 1;
     case kMsgTick:
+        if (escort_threat_visible(d, 14.0f)) d.timer1 = {};
+        else if (!d.timer1.at) d.timer1 = {d.now() + d.seconds(2.0f), 0};
+        return 1;
+    case kMsgTimer1:
+        if (!escort_threat_visible(d, 14.0f)) d.set_state(kStAllyLeadWait);
         return 1;
     default:
-        return skeleton(d, m);
+        return lead_reaction(d, m);
     }
 }
 
@@ -125,10 +176,15 @@ int state_ally_lead_wait(Drone& d, const Msg& m) {
         stand_idle_anim(d, false);
         return 1;
     case kMsgTick:
-        if (player_dist(d) <= 12.0f) d.set_state(kStAllyLead);
+        if (escort_threat_visible(d, 10.0f)) {
+            stop(d);
+            d.set_state(kStAllyLeadHide);
+        } else if (player_dist(d) <= 12.0f) {
+            d.set_state(kStAllyLead);
+        }
         return 1;
     default:
-        return skeleton(d, m);
+        return lead_reaction(d, m);
     }
 }
 
@@ -148,7 +204,7 @@ int state_ally_lead_mission_wait(Drone& d, const Msg& m) {
         if (player_dist(d) <= 6.0f) d.set_state(kStAllyLead);
         return 1;
     default:
-        return skeleton(d, m);
+        return lead_reaction(d, m);
     }
 }
 
@@ -164,7 +220,7 @@ int state_ally_lead_combat(Drone& d, const Msg& m) {
     case kMsgTick:
         sp_of(d).note_attacker(d);
         if (!d.opponent.valid() || d.lost_frames > 30) {
-            d.set_state(kStAllyLead);
+            d.set_state(d.smi.prev == kStAllyFollow ? kStAllyFollow : kStAllyLead);
             return 1;
         }
         set_angle_to_obj(d, d.opponent, 0.0f);
@@ -172,7 +228,7 @@ int state_ally_lead_combat(Drone& d, const Msg& m) {
         d.fire_requested = !d.fire_lock;
         return 1;
     default:
-        return skeleton(d, m);
+        return lead_reaction(d, m);
     }
 }
 
@@ -187,7 +243,7 @@ int state_ally_lead_done(Drone& d, const Msg& m) {
     case kMsgTick:
         return 1;
     default:
-        return skeleton(d, m);
+        return lead_reaction(d, m);
     }
 }
 

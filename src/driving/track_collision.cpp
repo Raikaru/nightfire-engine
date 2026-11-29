@@ -136,7 +136,9 @@ std::array<std::uint32_t, 10> canonical_key(const LocalTri& t) {
     return key;
 }
 
-std::vector<LocalTri> parse_article(Bytes ca, std::size_t& strip_triangles) {
+Vec3 vec3_at(Bytes b, std::size_t off) { return {load<float>(b, off), load<float>(b, off + 4), load<float>(b, off + 8)}; }
+
+std::vector<LocalTri> parse_article(Bytes ca, std::size_t& strip_triangles, bool include_wall_panels) {
     const std::size_t groups = load<std::uint16_t>(ca, 0);
     std::vector<LocalTri> out;
     std::set<std::array<std::uint32_t, 10>> seen;  // colliders (spatial chunks) repeat straddling triangles
@@ -164,6 +166,22 @@ std::vector<LocalTri> parse_article(Bytes ca, std::size_t& strip_triangles) {
             t.flags = flags;
             t.two_sided = two_sided;
             if (seen.insert(canonical_key(t)).second) out.push_back(t);
+        }
+    }
+    if (include_wall_panels && load<std::uint16_t>(ca, 4) != 0) {
+        // The second ca section contains vertical panels. Each pair gives
+        // opposite corners: two XZ endpoints and the lower and upper Y.
+        // Preserve the gaps between panels for doors and drive-through glass.
+        const std::size_t start = 0x20 + load<std::uint16_t>(ca, 2);
+        const std::size_t count = load<std::uint16_t>(ca, 4);
+        const Bytes panels = slice(ca, start, 32 * count);
+        for (std::size_t off = 0; off < panels.size(); off += 32) {
+            const Vec3 a = vec3_at(panels, off), b = vec3_at(panels, off + 16);
+            const auto flags = panels[off + 13];
+            const Vec3 top_a{a[0], b[1], a[2]}, bottom_b{b[0], a[1], b[2]};
+            constexpr auto material = static_cast<std::uint8_t>(Surface::Terrain);
+            out.push_back({{a, bottom_b, b}, material, flags, true});
+            out.push_back({{a, b, top_a}, material, flags, true});
         }
     }
     return out;
@@ -260,13 +278,13 @@ std::size_t validate_cells(const Directory& dir, std::span<const Record> cdat, c
     return cells;
 }
 
-Vec3 vec3_at(Bytes b, std::size_t off) { return {load<float>(b, off), load<float>(b, off + 4), load<float>(b, off + 8)}; }
 
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------------
 
-TrackCollision TrackCollision::load(const CarpFile& carp, std::span<const std::size_t> inactive_instances) {
+TrackCollision TrackCollision::load(const CarpFile& carp, std::span<const std::size_t> inactive_instances,
+                                    bool include_wall_panels) {
     const Directory dir(carp.file());
     const Record* cdat_head = dir.head("CDat");
     if (!cdat_head) throw FormatError("track has no CDat group");
@@ -322,7 +340,7 @@ TrackCollision TrackCollision::load(const CarpFile& carp, std::span<const std::s
         auto it = parsed.find(art->second);
         if (it == parsed.end()) {
             Article a;
-            a.tris = parse_article(dir.payload(*art->second), a.strip_triangles);
+            a.tris = parse_article(dir.payload(*art->second), a.strip_triangles, include_wall_panels);
             it = parsed.emplace(art->second, std::move(a)).first;
         }
         stats.strip_triangles += it->second.strip_triangles;

@@ -872,6 +872,7 @@ void WeaponSystem::weapon_firing(int slot, PlayerWeapons& p, World& world, Frame
     // handler): 3 frames of flicker per shot (7 for id 51), each drawing 3 shared-stream flicker values.
     if (p.muzzle_frames > 0) --p.muzzle_frames;
     if (p.current == kNoWeapon) return;
+    if (!world.player(slot)->water.surfaced && !d.has(wf1::kFireUnderwater)) held = pressed = false;
 
     const int need = d.rounds_per_shot;
     // The command detonates the projectile already in flight, including the last round.

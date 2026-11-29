@@ -28,6 +28,9 @@ uniform vec3 u_light_pos[2];        // world space (TLight)
 uniform vec3 u_light_col[2];        // TColor0/1 rgb, 0..255 (colour * intensity)
 uniform float u_light_inv_r2[2];    // TColor0/1 w = 1 / radius^2
 uniform vec3 u_tint;                // TAmbient rgb, 0..1
+uniform int u_directional_count;
+uniform vec3 u_directional_dir[2], u_directional_col[2];
+uniform vec4 u_ground_tint;
 uniform vec3 u_cam_right;           // camera right in world space (PS2Viewer view row 0)
 uniform vec3 u_cam_up;              // camera up in world space (view row 1)
 uniform float u_env;                // model box flag: ST from the camera axes, not the vertex UVs
@@ -57,12 +60,14 @@ void main() {
     vec3 n = mat3(u_world) * (w0 * (mat3(m0) * a_normal) + w1 * (mat3(m1) * a_normal)) * (127.0 / 128.0);
     // Environment-mapped rigid parts build ST from the camera axes that FillMatrixChainRot uploads.
     v_uv = mix(a_uv, vec2(dot(n, u_cam_right), dot(n, u_cam_up)) + 0.5, u_env);
-    vec3 colour = u_tint * 255.0;
+    vec3 colour = mix(u_tint, u_ground_tint.rgb, u_ground_tint.a * clamp(0.5 - 0.5 * n.y, 0.0, 1.0)) * 255.0;
     for (int i = 0; i < u_lights; ++i) {
         vec3 d = u_light_pos[i] - world;
         float a = max(1.0 / dot(d, d) - u_light_inv_r2[i], 0.0);
         colour += u_light_col[i] * max(a * dot(n, d), 0.0);
     }
+    for (int i = 0; i < u_directional_count; ++i)
+        colour += u_directional_col[i] * max(dot(n, u_directional_dir[i]), 0.0);
     v_color = min(colour, vec3(255.0)) / 128.0;
 }
 )";
@@ -132,6 +137,8 @@ CharacterRenderer::CharacterRenderer(CharacterBank& bank) : bank_(bank) {
     u_lights_ = glGetUniformLocation(program_, "u_lights");
     u_world_ = glGetUniformLocation(program_, "u_world");
     u_tint_ = glGetUniformLocation(program_, "u_tint");
+    u_directional_count_ = glGetUniformLocation(program_, "u_directional_count");
+    u_ground_tint_ = glGetUniformLocation(program_, "u_ground_tint");
     u_alpha_ = glGetUniformLocation(program_, "u_alpha");
     u_env_ = glGetUniformLocation(program_, "u_env");
     u_cam_right_ = glGetUniformLocation(program_, "u_cam_right");
@@ -141,6 +148,8 @@ CharacterRenderer::CharacterRenderer(CharacterBank& bank) : bank_(bank) {
         u_light_pos_[i] = glGetUniformLocation(program_, ("u_light_pos" + n).c_str());
         u_light_col_[i] = glGetUniformLocation(program_, ("u_light_col" + n).c_str());
         u_light_inv_r2_[i] = glGetUniformLocation(program_, ("u_light_inv_r2" + n).c_str());
+        u_directional_dir_[i] = glGetUniformLocation(program_, ("u_directional_dir" + n).c_str());
+        u_directional_col_[i] = glGetUniformLocation(program_, ("u_directional_col" + n).c_str());
     }
     glUseProgram(program_);
     const std::array<GLfloat, kMaxBones> all_bones_visible = [] {
@@ -271,12 +280,13 @@ void CharacterRenderer::draw_mesh(const GpuMesh& mesh, bool fade) {
 void CharacterRenderer::draw(const Camera& cam, float aspect, const SkinDef& skin, const Palette& palette,
                              const Mat4& model, unsigned sleeve, const std::vector<float>& facial,
                              const CharacterLighting& lighting, std::uint32_t hidden_part, std::uint32_t attached_hash,
-                             const Mat4& attached_matrix, bool weapon_arm_only) {
+                             const Mat4& attached_matrix, bool weapon_arm_only,
+                             std::span<const CharacterAttachment> extra_attachments) {
     const Mat4 view_projection = mul(perspective(cam.fovy, aspect, 0.05f, 200.0f), cam.view());
     const Vec3 right = cam.right();
     const Vec3 up = cross(right, cam.forward());
     draw_projected(view_projection, right, up, skin, palette, model, sleeve, facial, lighting,
-                   hidden_part, attached_hash, attached_matrix, weapon_arm_only);
+                   hidden_part, attached_hash, attached_matrix, weapon_arm_only, extra_attachments);
 }
 
 void CharacterRenderer::draw_projected(const Mat4& view_projection, const Vec3& right, const Vec3& raw_up,
@@ -284,7 +294,7 @@ void CharacterRenderer::draw_projected(const Mat4& view_projection, const Vec3& 
                                        unsigned sleeve, const std::vector<float>& facial,
                                        const CharacterLighting& lighting, std::uint32_t hidden_part,
                                        std::uint32_t attached_hash, const Mat4& attached_matrix,
-                                       bool weapon_arm_only) {
+                                       bool weapon_arm_only, std::span<const CharacterAttachment> extra_attachments) {
     if (palette.skin.size() > std::size_t(kMaxBones)) throw std::runtime_error("skeleton exceeds the shader palette");
     const Mat4 mvp = mul(view_projection, model);
     glUseProgram(program_);
@@ -292,7 +302,16 @@ void CharacterRenderer::draw_projected(const Mat4& view_projection, const Vec3& 
     glUniformMatrix4fv(u_mvp_, 1, GL_FALSE, mvp.data());
     glUniformMatrix4fv(u_world_, 1, GL_FALSE, model.data());
     glUniform1i(u_lights_, GLint(lighting.lights.count));
+    const auto directional_count = std::min(lighting.directional.size(), u_directional_dir_.size());
+    glUniform1i(u_directional_count_, GLint(directional_count));
+    for (std::size_t i = 0; i < directional_count; ++i) {
+        const auto& l = lighting.directional[i];
+        glUniform3f(u_directional_dir_[i], l.direction[0], l.direction[1], l.direction[2]);
+        glUniform3f(u_directional_col_[i], l.colour[0] * 255.0f, l.colour[1] * 255.0f, l.colour[2] * 255.0f);
+    }
     glUniform3f(u_tint_, lighting.tint[0], lighting.tint[1], lighting.tint[2]);
+    const Vec3 ground = lighting.ground_tint.value_or(lighting.tint);
+    glUniform4f(u_ground_tint_, ground[0], ground[1], ground[2], lighting.ground_tint ? 1.0f : 0.0f);
     glUniform1f(u_alpha_, lighting.alpha);
     const bool fade = lighting.alpha < 1.0f;
     // Environment mapping (box 0 flags bit 0): the VU program builds ST from these uploads. FillMatrixChainRot
@@ -366,12 +385,15 @@ void CharacterRenderer::draw_projected(const Mat4& view_projection, const Vec3& 
         if (weapon_arm_only && hand_branch >= 0 && root_branch(ref.bone) != hand_branch) continue;
         if (auto m = bank_.find_model(ref.hash)) draw_mesh(part_mesh(*m, ref.bone), fade);
     }
-    // Attached datum model (silenced muzzle suppressor): single bone matrix, same object/world setup.
-    if (attached_hash != 0)
-        if (auto m = bank_.find_model(attached_hash)) {
-            glUniformMatrix4fv(u_bones_, 1, GL_FALSE, attached_matrix.data());
+    // Attached datum models use one bone matrix and share the host's lighting.
+    const auto draw_attachment = [&](std::uint32_t hash, const Mat4& transform) {
+        if (auto m = bank_.find_model(hash)) {
+            glUniformMatrix4fv(u_bones_, 1, GL_FALSE, transform.data());
             draw_mesh(part_mesh(*m, 0), fade);
         }
+    };
+    if (attached_hash != 0) draw_attachment(attached_hash, attached_matrix);
+    for (const auto& part : extra_attachments) draw_attachment(part.hash, part.transform);
 }
 
 void CharacterRenderer::bounds(const SkinDef& skin, unsigned sleeve, Vec3& lo, Vec3& hi) {

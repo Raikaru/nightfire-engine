@@ -53,7 +53,8 @@ struct CollisionStats {
 class TrackCollision final : public CollisionWorld {
 public:
     // Parses a track .crp (paris_mis01.crp, ...). Throws nf::FormatError on malformed data.
-    static TrackCollision load(const CarpFile& carp, std::span<const std::size_t> inactive_instances = {});
+    static TrackCollision load(const CarpFile& carp, std::span<const std::size_t> inactive_instances = {},
+                               bool include_wall_panels = false);
 
     // Highest floor triangle whose XZ footprint contains p with plane height <= p.y (skipping
     // down-facing one-sided triangles, near-vertical walls and non-solid flags). Normal is oriented up.

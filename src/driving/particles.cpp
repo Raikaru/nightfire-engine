@@ -78,14 +78,14 @@ void ParticleSystem::burst_explosion(const Vec3& centre, float scale) {
     }
 }
 
-void ParticleSystem::burst_chalet_debris(const Vec3& center, const Vec3& direction, bool glass) {
+void ParticleSystem::burst_prop_debris(const Vec3& center, const Vec3& direction, bool glass, float width, float height) {
     const Vec3 lateral = cross(Vec3{0, 1, 0}, direction);
     const Vec3 colour = glass ? Vec3{0.60f, 0.83f, 1.0f} : Vec3{0.58f, 0.31f, 0.14f};
     for (std::uint64_t i = 0; i < (glass ? 65u : 26u); ++i) {
         const float across = wobble(ticks_, 100 + i);
         const float up = wobble(ticks_, 170 + i);
         const float scatter = wobble(ticks_, 237 + i);
-        const Vec3 origin = center + lateral * (across * 1.30f) + Vec3{0, up * 0.92f, 0};
+        const Vec3 origin = center + lateral * (across * width) + Vec3{0, up * height, 0};
         const Vec3 velocity = direction * (5.0f + scatter * 4.0f) +
             lateral * (across * 4.8f) + Vec3{0, 2.7f + up * 2.0f, 0};
         spawn(origin, velocity, 0.45f + std::abs(scatter) * 0.85f,
@@ -95,6 +95,14 @@ void ParticleSystem::burst_chalet_debris(const Vec3& center, const Vec3& directi
 
 void ParticleSystem::tick(const DriveSession& session, const Mission& mission) {
     ++ticks_;
+    const auto impacts = session.track_impacts();
+    for (std::size_t i = 0; i < impacts.size(); ++i) {
+        if (impacts[i].age != 0) continue;
+        const auto& prop = session.track_props()[i];
+        const Vec3 center = transform_point(prop.placement, (prop.bounds_min + prop.bounds_max) * 0.5f);
+        const Vec3 half = (prop.bounds_max - prop.bounds_min) * 0.5f;
+        burst_prop_debris(center, impacts[i].direction, prop.glass, std::max(half[0], half[2]), half[1]);
+    }
     tick_vehicle(session, mission, kDt);
     tick_projectiles(mission);
     tick_ambient(session.camera_pose().eye);
@@ -119,6 +127,21 @@ void ParticleSystem::tick_vehicle(const DriveSession& session, const Mission& mi
 
     if (session.kind() == PlayerKind::Car) {
         const Vehicle& vehicle = session.vehicle();
+        if (mission.hud().smoke_time > 0.0f && ticks_ % 2 == 0) {
+            // Q-Smoke fills the road behind the exhaust while the screen is on.
+            const Vec3 right{fwd[2], 0, -fwd[0]};
+            const Vec3 tail = pos - fwd * 2.9f + Vec3{0, 0.28f, 0};
+            for (float side : {-1.0f, 1.0f}) {
+                const Vec3 at = tail + right * (0.48f * side);
+                const Vec3 drift = right * (0.65f * side) + Vec3{0, 0.6f + wobble(ticks_, 2) * 0.3f, 0};
+                spawn(at, drift, 5.8f, 0.60f, 1.45f, {0.78f, 0.79f, 0.81f}, 0.42f, -0.08f);
+            }
+        }
+        if (const auto& scrape = vehicle.wall_scrape(); scrape && ticks_ % 3 == 0) {
+            const Vec3 drift = fwd * (speed * 0.18f) + scrape->normal * 1.5f + Vec3{0, 2.0f, 0};
+            spawn(scrape->point + scrape->normal * 0.06f, drift, 0.22f, 0.055f, -0.13f,
+                  {1.0f, 0.72f, 0.28f}, 0.90f, 9.0f);
+        }
         // Exhaust puffs behind the tail (tailpipe layout unknown: rear centre, clear
         // of the body box so depth testing cannot swallow them [INFERENCE]).
         exhaust_budget_ += (5.0f + 20.0f * vehicle.throttle()) * dt;
@@ -180,6 +203,12 @@ void ParticleSystem::tick_projectiles(const Mission& mission) {
     // trails underwater, rocket smoke in air).
     for (const Projectile& p : mission.projectiles()) {
         if (p.life <= 0) continue;
+        if (p.loft_time >= 0) {
+            const Vec3 direction = p.vel * (1.0f / length(p.vel));
+            spawn(p.pos - direction * 1.1f, {0, 0.32f, 0}, 0.90f, 0.19f, 0.58f,
+                  {0.78f, 0.76f, 0.72f}, 0.49f, -0.2f);
+            continue;
+        }
         spawn(p.pos, {0, 0.4f, 0}, 1.2f, 0.20f, 0.70f,
               config_.underwater ? Vec3{0.75f, 0.87f, 0.92f} : Vec3{0.70f, 0.70f, 0.71f}, 0.45f, -0.3f);
     }

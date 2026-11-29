@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -49,6 +50,10 @@ public:
     const Vec3& ambient() const { return ambient_; }
     const Vec3& key_light_direction() const { return key_light_direction_; }
     const Vec3& key_light_colour() const { return key_light_colour_; }
+    const Vec3& character_ambient() const { return character_ambient_; }
+    const Vec3& character_ground() const { return character_ground_; }
+    const std::array<Vec3, 2>& character_light_directions() const { return character_light_directions_; }
+    const std::array<Vec3, 2>& character_light_colours() const { return character_light_colours_; }
 
     BigArchive& archive() { return archive_; }
     bool has_file(std::string_view path) const { return archive_.find(path) != nullptr; }
@@ -74,6 +79,10 @@ private:
     Vec3 ambient_{1.0f, 1.0f, 1.0f};
     Vec3 key_light_direction_{0, 1, 0};
     Vec3 key_light_colour_{};
+    Vec3 character_ambient_{1.0f, 1.0f, 1.0f};
+    Vec3 character_ground_{1.0f, 1.0f, 1.0f};
+    std::array<Vec3, 2> character_light_directions_{};
+    std::array<Vec3, 2> character_light_colours_{};
 };
 
 }  // namespace nf::driving

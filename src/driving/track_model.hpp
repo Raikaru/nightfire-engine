@@ -64,15 +64,43 @@ struct TrackAnimatedPiece {
     Mat4 placement;
     std::vector<Frame> frames;
 };
+struct TrackSmackable {
+    struct Piece {
+        Mat4 pose;
+        SceneMesh mesh;
+    };
+    Mat4 placement;
+    Vec3 bounds_min, bounds_max;
+    bool glass;
+    Piece intact;
+    std::vector<Piece> debris;
+};
+struct TrackPropImpact {
+    float age = -1;  // unhit, or elapsed seconds since contact
+    Vec3 direction{};
+    float speed = 0;
+};
+struct TrackLamp {
+    Vec3 position{};
+    float radius = 0;
+    Vec3 colour{};
+    unsigned glare = 0;
+    float halo_size = 1, spike_size = 1;
+    Vec3 halo_colour{0.6f, 0.45f, 0.25f};
+    Vec3 spike_colour{0.65f, 0.52f, 0.35f};
+};
 struct TrackRenderExtras {
     SceneMesh bridge_ends;
     std::vector<TrackAnimatedPiece> bridge_debris;
     std::array<std::vector<TrackAnimatedPiece>, 2> chalet_rails;
+    std::vector<TrackAnimatedPiece> paris_crane_ramp;
     std::vector<PlacedTrackMesh> barrels;
     std::vector<PlacedTrackMesh> garage_fragments;
     std::array<SceneMesh, 4> bomb_digits;
     SceneMesh sky;
     std::vector<Vec3> lamps;
+    std::vector<TrackLamp> street_lamps;
+    std::vector<TrackSmackable> smackables;
 };
 SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span<DetachedTrackMesh> detached = {},
                             TrackRenderExtras* extras = nullptr, bool authored_draw_lists = false,

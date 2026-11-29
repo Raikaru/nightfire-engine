@@ -3,6 +3,7 @@
 
 #include "app/campaign_results.hpp"
 #include "app/movie.hpp"
+#include "app/sp_debug.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <fstream>
 #include <map>
+#include <span>
 #include <sstream>
 #include <utility>
 
@@ -69,19 +71,46 @@ struct Checkpoint {
     float yaw;
     int give;
     std::vector<std::pair<int, int>> channels;
+    std::vector<std::uint32_t> scenes{};
+    float pitch = 0;
 };
 
 const Checkpoint kExchangeCheckpoints[] = {
     {"truck", "Truck approach", "07000005.bin", Vec3{54, 29.3f, 93.7f}, -1.57f, -1, {}},
     {"library", "Library after Drake's speech", "07000007.bin", std::nullopt, 0, -1,
-        {{71, 1}, {72, 1}, {73, 1}, {21, 1}, {39, 1}, {169, 1}}},
+        {{71, 1}, {72, 1}, {73, 1}, {21, 1}, {39, 1}, {169, 1}}, {0x06000073, 0x06000072}},
     {"safe", "Safe-room approach", "07000008.bin", Vec3{153.6f, 43.033f, -120.72f}, 1.57f, 78, {{137, 1}}},
     {"gondola", "Gondola departure", "07000008.bin", Vec3{112, 27.8f, -125.8f}, 3.14f, 44, {{74, 1}}},
 };
 
+const Checkpoint kDoubleCrossCheckpoints[] = {
+    {"mayhew-escort", "Escort Mayhew", "07000001.bin", std::nullopt, 0, -1, {}, {0x06000087}},
+    {"mayhew-computer", "Mayhew's computer", "07000002.bin",
+        Vec3{-48.86f, 6.44f, -21.64f}, kTau * .5f, -1, {}, {0x06000084}, -.25f},
+    {"geishas", "Geisha rescue", "07000002.bin",
+        Vec3{-29.30f, 6.39f, -20.28f}, kTau * .25f, 18, {}, {0x06000084}},
+    {"pond", "South garden pond", "07000002.bin",
+        Vec3{-56.90f, 5.45f, 20.10f}, -.74f, -1, {}, {0x06000084}},
+    {"dragon-safe", "Dragon Safe", "07000003.bin",
+        Vec3{5.35f, 5.89f, -42.55f}, kTau * .25f, -1, {{77, 1}}},
+    {"servants", "Servants' quarters", "07000003.bin", std::nullopt, 0, 18, {{77, 1}}},
+    {"assassin", "Assassin fight", "07000004.bin",
+        Vec3{-6.0f, 5.36f, 36.6f}, 2.67f, 18, {}, {0x06000083, 0x06000082}},
+};
+
+std::span<const Checkpoint> mission_checkpoints(std::uint32_t mission_base) {
+    switch (mission_base) {
+    case 0x07000001: return kDoubleCrossCheckpoints;
+    case 0x07000005: return kExchangeCheckpoints;
+    default: return {};
+    }
+}
+
 const Checkpoint* find_checkpoint(std::string_view key) {
-    for (const auto& checkpoint : kExchangeCheckpoints)
-        if (checkpoint.key == key) return &checkpoint;
+    for (const auto base : {0x07000001u, 0x07000005u}) {
+        for (const auto& checkpoint : mission_checkpoints(base))
+            if (checkpoint.key == key) return &checkpoint;
+    }
     return nullptr;
 }
 
@@ -149,6 +178,7 @@ struct SpSession::Impl {
     std::unique_ptr<WeaponView> weapon_view;
     std::map<std::pair<std::uint32_t, std::uint32_t>, std::unique_ptr<CharacterInstance>> script_characters;
     std::unique_ptr<drone::DroneRenderer> drone_renderer;
+    SpDebugOverlay debug_overlay;
     ViewModel previous_viewmodel{};
     MenuFile level_menu;
     bool has_level_menu = false;
@@ -171,13 +201,12 @@ struct SpSession::Impl {
     bool end_shown = false;
     bool mission_won = false;  // the state machine reported Succeeded before Done
     PlrStats plr_;              // mission counters feeding the results score
-    bool bond_pickup_popup = false;
+    bool bond_popup = false;
     PlrScoreTables score_tables_;
     bool score_tables_ok_ = false;
     bool give_given = false, give_done = false;  // --give ID debug equip progress
     std::uint64_t prev_deaths_ = 0;    // SpSystem::stats.deaths edge = kills
     std::uint64_t prev_mframes_ = 0;   // mission frames edge = elapsed time
-    bool prev_use_ = false;            // Cross edge for pre_tick (held would flap switches)
 
     bool build() {
         std::string bin = launch.bin;
@@ -263,6 +292,9 @@ struct SpSession::Impl {
             mission_base = entry.base;
             mission_sys = mission.get();
             mission_sys->set_character_bank(bank.get());
+            world->player(0)->set_use_handler([mission = mission_sys](const Player::ActivationProbe& probe) {
+                return mission->objects().activate_at(probe.center, probe.radius);
+            });
             world->add_system(std::move(mission));
             weapons->attach(*world);
             SpawnLoadout loadout;
@@ -281,12 +313,10 @@ struct SpSession::Impl {
                 std::printf("mission: debug preset channel %d = %d\n", ch, val);
             }
             if (const auto* checkpoint = find_checkpoint(launch.checkpoint)) {
+                for (const auto scene : checkpoint->scenes)
+                    mission_sys->finish_checkpoint_scene(*world, scene, timing);
                 if (checkpoint->position)
-                    world->player(0)->place_at_rest(*checkpoint->position, checkpoint->yaw, 0, 1);
-                if (checkpoint->key == "library") {
-                    mission_sys->finish_checkpoint_scene(*world, 0x06000073, timing);
-                    mission_sys->finish_checkpoint_scene(*world, 0x06000072, timing);
-                }
+                    world->player(0)->place_at_rest(*checkpoint->position, checkpoint->yaw, checkpoint->pitch, 1);
                 std::printf("mission checkpoint: %s at %.2f,%.2f,%.2f\n", launch.checkpoint.c_str(),
                             world->player(0)->pos[0], world->player(0)->pos[1], world->player(0)->pos[2]);
             }
@@ -389,6 +419,8 @@ struct SpSession::Impl {
             listener.norm = {std::cos(p.yaw), 0.0f, -std::sin(p.yaw)};
         }
         audio->set_listener(listener);
+        const bool under_water = listener.position[1] < p.water_level();
+        audio->set_environment(under_water ? audio::AudioSystem::kUnderwaterRoom : 0, false);
     }
 
     void play_footstep(const Vec3& pos) {
@@ -499,13 +531,10 @@ struct SpSession::Impl {
         if (skip_prompt_scene) skip_prompt_time -= timing.mul();
         PadInputs pads{};
         pads[0] = pad;
-        // Movers publish before the players collide (MissionSystem::pre_tick). Cross is an
-        // edge here: the switch use-headers toggle on press, and held-Cross would flap them.
-        const bool use = pad.held(kPadCross) && !prev_use_;
-        prev_use_ = pad.held(kPadCross);
+        // Publish movers before player collision. Player_Activate handles Action during the world tick.
         update_listener();
         const auto previous_weapon_events = std::exchange(weapons->events(), {});
-        if (mission_sys) mission_sys->pre_tick(*world, {use, false, false, false}, timing, &previous_weapon_events);
+        if (mission_sys) mission_sys->pre_tick(*world, {}, timing, &previous_weapon_events);
         if (drone_renderer && drones) drone_renderer->capture_previous(*drones);
         if (weapons) previous_viewmodel = weapons->viewmodel(0);
         const Vec3 previous_pos = world->player(0)->pos;
@@ -513,7 +542,12 @@ struct SpSession::Impl {
         if (mission_sys) {
             const auto collected = mission_sys->objects().take_bond_pickups();
             for (unsigned i = 0; i < collected; ++i) plr_.log_bond();
-            bond_pickup_popup |= collected != 0;
+            bond_popup |= collected != 0;
+            if (mission_sys->state() == MissionSystem::State::Playing) {
+                // Trigger_Calc awards Bond Moves from the authored switch channels.
+                for (unsigned ch = PlrStats::kFirstBondMoveChannel; ch <= PlrStats::kLastBondMoveChannel; ++ch)
+                    if (mission_sys->channel(std::uint16_t(ch))) bond_popup |= plr_.log_bond_move(ch);
+            }
         }
         if (weather)
             weather->update(world->player(0)->eye(), timing.FRAME_RATE_MUL, timing.REC_FRAME_RATE,
@@ -543,9 +577,13 @@ struct SpSession::Impl {
         HudState hs;
         weapons->fill_hud(0, hs);
         const auto& player = *world->player(0);
+        hud->enable(HudPane::Air, player.substate == SubState::Swim);
+        hs.air_visible = (player.water.meter_flags & 0x10) != 0;
+        hs.air = player.water.air;
         hs.context_icon = player.icon_context();
         hs.controller_style = world->settings(0).controller_style;
-        hs.bond_moment = std::exchange(bond_pickup_popup, false);
+        hs.bond_moment = std::exchange(bond_popup, false);
+        if (mission_sys) hs.mission_fail_label = mission_sys->fail_label();
         if (const auto* missile = player.alive() && player.enabled() ? weapons->guided_projectile(0) : nullptr) {
             hs.redeemer_flying = true;
             hs.redeemer_charge = missile->travelled / weapons->table().weapon(missile->weapon).range;
@@ -560,7 +598,7 @@ struct SpSession::Impl {
 
     // PlrStat counter feed (Log* mirrors): trigger pulls from the muzzle edge, hits and
     // scenery from the local player's impacts, kills from drone deaths, elapsed from frames.
-    // Detections, disabled/surrender detail, health and bond ids have no observable source
+    // Detections, disabled/surrender detail and health have no observable source
     // yet and stay 0 (documented in plr_stats.hpp).
     void feed_stats() {
         for (int slot : weapons->events().player_shots)
@@ -585,7 +623,7 @@ struct SpSession::Impl {
             const SkinDef* skin = bank->skin(pose.skin);
             if (!skin) return nullptr;
             auto model = std::make_unique<CharacterInstance>(*bank, *skin);
-            if (!model->play(pose.script, false)) return nullptr;
+            if (!model->play_cutscene(pose.script)) return nullptr;
             actor = std::move(model);
         }
         actor->extract_root_motion(pose.transform != identity());
@@ -653,6 +691,16 @@ struct SpSession::Impl {
             if (t.type == 2) type = HudMsgType::Objective;
             else if (t.type == 3) type = HudMsgType::Mission;
             else if (t.type == 4) type = HudMsgType::Subtitle;
+            else if (t.type == SpObjects::kPickupTextType) {
+                const auto& strings = ctx.assets.strings;
+                std::string message(strings.label(t.label));
+                if (const auto name = message.find("%s"); name != std::string::npos)
+                    message.replace(name, 2, strings.label(t.arg_label));
+                if (const auto count = message.find("%d"); count != std::string::npos)
+                    message.replace(count, 2, std::to_string(t.count));
+                hud->add_message(HudMessage{HudMsgType::Pickup, 0xFFFFFFFF, std::move(message), t.frames});
+                continue;
+            }
             hud->add_message(HudMessage{type, t.label, {}, t.frames});
         }
         for (const MissionSystem::Music& m : mission_sys->take_music()) music->event(std::uint32_t(m.event), m.value);
@@ -767,6 +815,8 @@ struct SpSession::Impl {
                                                   &world->collision());
             if (vm.muzzle_flash > 0.0f && muzzle != Vec3{}) effects->muzzle_flash(muzzle, def, 0);
         }
+        if (user_config.sp_debug_collision && drones)
+            debug_overlay.draw_collision(*drones, renderer->view_projection(wc, aspect));
         glEnable(GL_DEPTH_TEST);
         glDisable(GL_BLEND);
         // HUD overlay (the ui canvas letterboxes over the 3D frame; no clear).
@@ -806,6 +856,9 @@ struct SpSession::Impl {
                       "Press " + action + " again to skip",
                       ui::TextStyle{.font = 2, .drop_shadow = true, .align = ui::Align::Right});
         }
+        if (user_config.sp_debug_collision) SpDebugOverlay::draw_collision_legend(ui, text);
+        if (user_config.sp_debug_mission)
+            SpDebugOverlay::draw_mission(ui, text, ctx.assets.strings, level_id, mission_sys);
         ui.end();
         glDisable(GL_BLEND);
         glEnable(GL_DEPTH_TEST);
@@ -857,7 +910,8 @@ struct SpSession::Impl {
         bool wait_release = true;
         bool checkpoints_open = false;
         int checkpoint_row = 0;
-        const bool checkpoints_available = !page && level_id >= 0x07000005 && level_id <= 0x07000008;
+        const auto checkpoints = mission_checkpoints(mission_base);
+        const bool checkpoints_available = !page && !checkpoints.empty();
         while (!menu.wants_close()) {
             SDL_Event e;
             while (SDL_PollEvent(&e)) {
@@ -882,13 +936,13 @@ struct SpSession::Impl {
             }
             if (checkpoints_available && hist.pressed(kPadSelect)) checkpoints_open = !checkpoints_open;
             else if (checkpoints_open) {
-                const int count = int(std::size(kExchangeCheckpoints));
+                const int count = int(checkpoints.size());
                 if (hist.pressed(kPadUp)) checkpoint_row = (checkpoint_row + count - 1) % count;
                 if (hist.pressed(kPadDown)) checkpoint_row = (checkpoint_row + 1) % count;
                 if (hist.pressed(kPadCircle)) checkpoints_open = false;
                 if (hist.pressed(kPadCross)) {
                     SpResult result{SpExit::Restart};
-                    result.checkpoint = kExchangeCheckpoints[checkpoint_row].key;
+                    result.checkpoint = checkpoints[checkpoint_row].key;
                     return result;
                 }
             } else menu.update(hist);
@@ -907,14 +961,15 @@ struct SpSession::Impl {
             menu.draw(ui, text);
             if (checkpoints_open) {
                 const float x = (ui::kScreenW - 364) * .5f;
-                ui.fill({x, 88, 364, 257}, {14, 24, 31, 255});
+                const float panel_height = 129.0f + 32.0f * float(checkpoints.size());
+                ui.fill({x, 88, 364, panel_height}, {14, 24, 31, 255});
                 text.draw(x + 24, 126, "Debug Checkpoints", ui::TextStyle{.font = 3});
-                for (int i = 0; i < int(std::size(kExchangeCheckpoints)); ++i) {
+                for (int i = 0; i < int(checkpoints.size()); ++i) {
                     const float y = 169.0f + i * 32.0f;
                     if (i == checkpoint_row) ui.fill({x + 15, y - 19, 334, 28}, {42, 72, 86, 255});
-                    text.draw(x + 24, y, kExchangeCheckpoints[i].name, ui::TextStyle{.font = 2});
+                    text.draw(x + 24, y, checkpoints[i].name, ui::TextStyle{.font = 2});
                 }
-                text.draw(x + 24, 320, "~A Launch     ~X Back", ui::TextStyle{.font = 2});
+                text.draw(x + 24, 88 + panel_height - 25, "~A Launch     ~X Back", ui::TextStyle{.font = 2});
             } else if (checkpoints_available) {
                 const ui::TextStyle style{.font = 2, .align = ui::Align::Center};
                 constexpr std::string_view label = "F6 / ~T Debug Checkpoints";
@@ -1015,6 +1070,10 @@ SpResult SpSession::run_interactive() {
         while (SDL_PollEvent(&e)) {
             s.pad.handle_event(e);
             if (e.type == SDL_EVENT_QUIT) running = false;
+            else if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_F7)
+                s.user_config.sp_debug_mission = !s.user_config.sp_debug_mission;
+            else if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_F8)
+                s.user_config.sp_debug_collision = !s.user_config.sp_debug_collision;
             else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && !captured) {
                 captured = SDL_SetWindowRelativeMouseMode(s.window.sdl(), true);
                 s.pad.set_captured(captured);

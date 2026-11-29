@@ -42,6 +42,8 @@ enum class Speech : int { Patrol, Attack, Pain, Death, Surrender, CivilianScared
 // ---- switch channels (`switch_channels` @0x26fc90, 256 bytes; scripts/levels set them) --------------------------
 // Mission scripts and placed objects drive the same channel numbers as drone states, spawners, and cover nodes.
 // Channels start off until initialized by the mission or a placed object. Channel 0 means "no channel".
+inline constexpr int kProtectedCivilianDeathChannel = 96;
+
 class SwitchChannels {
 public:
     bool on(int ch) const { return ch > 0 && ch < 256 && v_[std::size_t(ch)] != 0; }
@@ -82,8 +84,10 @@ struct SpExt : drone::DroneExt {
     std::uint8_t death_channel = 0;        // Drone+0x13c (DIVars key12): switch channel set on death (DroneFunc_SetDeathChannel)
     // Civilian / hostage / alarm layer (sp_civilian_util.hpp, sp_states_civilian.cpp); other areas read them.
     bool running_to_alarm = false;         // Drone+0x16: RunToAlarm sets, PressAlarm clears (GoToGoalPosition / alerts read it)
+    float alarm_yaw = 0.0f;               // facing stored by FindAlarmPoint
     bool scared_hiding = false;            // Drone+0x2b: Run-away / HideFromScaryObject; ConsiderExplosive ignores while set
     int partner = -1;                      // Drone+0x2b0: paired drone id (hostage killer <-> hostage), -1 none
+    bool hostage_saved = false;            // prevents repeated rescue credit for a hostage with no switch channel
     int door_partner = -1;                 // Drone+0x2bc: door-guard partner drone id, -1 none
     int near_drone = -1;                   // Drone+0x2b8: armed enemy drone found by NDrone2_NearArmedDrone
     int speech_handle = 0;                // Drone+0x4d0: active voice
@@ -195,6 +199,7 @@ public:
     //   sfx_finished     Sound_IsFinnished(handle)
     //   on_music_event   Music_Event(event, arg)     on_text  Text_AddMsg(label)
     std::function<void(Drone&, int reason, std::uint32_t label)> on_mission_fail;
+    std::function<bool(const Vec3&)> on_alarm_pressed;    // resolve the switch beside the AI alarm point
     std::function<int(Drone&, int sfx_id)> on_sfx;
     std::function<bool(int handle)> sfx_finished;
     std::function<void(int event, int arg)> on_music_event;

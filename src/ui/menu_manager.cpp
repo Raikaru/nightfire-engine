@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "assets/ui_assets.hpp"
 #include "ui/accessibility.hpp"
 #include "ui/layout.hpp"
 
@@ -704,13 +705,14 @@ void MenuManager::draw(Renderer& renderer, TextRenderer& text) const {
         const DrawCmd* cmd;
         int layer;
         std::size_t order;
+        bool start_page;
     };
     std::vector<Item> items;
     std::size_t order = 0;
     for (const auto& p : pages_) {
         if (p->state == 1) continue;
         for (const auto& c : p->controls)
-            for (const DrawCmd& d : c->cmds) items.push_back({&d, d.layer, order++});
+            for (const DrawCmd& d : c->cmds) items.push_back({&d, d.layer, order++, p->self->id == 0x40000009});
     }
     // Lower layers are in front (the fade label of layer 20 covers the layer 25 controls).
     std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.layer > b.layer; });
@@ -744,7 +746,10 @@ void MenuManager::draw(Renderer& renderer, TextRenderer& text) const {
                                  left_anchor ? HorizontalAnchor::Left : HorizontalAnchor::Right) -
                         (left_anchor ? 0.0f : dst.w);
             if (d.blend != Blend::Alpha) renderer.set_blend(d.blend);
-            renderer.draw(d.hash, dst, d.src, d.color, frame_);
+            constexpr float wide_width = kScreenW * kStartArtworkWidth / kStartArtworkSafeWidth;
+            const Rect wide{(kScreenW - wide_width) * 0.5f, 0.0f, wide_width, kScreenH};
+            if (!it.start_page || d.hash != kStockStartArtwork || !renderer.draw(kWideStartArtwork, wide, d.color))
+                renderer.draw(d.hash, dst, d.src, d.color, frame_);
             if (d.blend != Blend::Alpha) renderer.set_blend(Blend::Alpha);
         }
     }

@@ -587,6 +587,8 @@ int run(int argc, char** argv) {
                 for (int k = 0; k < 16; ++k) o.transform[k] = d.transform[std::size_t(k)];
                 objs.push_back(o);
             }
+            for (const auto& model : mission_ptr->script_models())
+                objs.push_back({model.chunk, model.model, model.transform});
         }
         const auto rockets = effects.projectile_draws(weapons.projectiles(), interpolation);
         objs.insert(objs.end(), rockets.begin(), rockets.end());

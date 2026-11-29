@@ -1,6 +1,8 @@
 #include "assets/ui_assets.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -8,6 +10,83 @@
 
 namespace nf {
 namespace {
+
+using Rgb = std::array<float, 3>;
+
+Rgb unpack_rgb(std::uint32_t pixel) {
+    return {float(pixel & 0xFF), float((pixel >> 8) & 0xFF), float((pixel >> 16) & 0xFF)};
+}
+
+std::uint32_t pack_rgb(const Rgb& rgb) {
+    return 0xFF000000u | std::uint32_t(std::lround(rgb[0])) |
+           (std::uint32_t(std::lround(rgb[1])) << 8) | (std::uint32_t(std::lround(rgb[2])) << 16);
+}
+
+Rgb sample_cubic(float coord, int size, auto pixel) {
+    const int i = int(std::floor(coord));
+    const float t = coord - float(i);
+    const auto at = [&](int p) { return pixel(std::clamp(p, 0, size - 1)); };
+    const Rgb a = at(i - 1), b = at(i), c = at(i + 1), d = at(i + 2);
+    Rgb out{};
+    for (std::size_t channel = 0; channel < out.size(); ++channel) {
+        const float p = a[channel], q = b[channel], r = c[channel], s = d[channel];
+        const float value = q + 0.5f * t * ((r - p) + t * ((2 * p - 5 * q + 4 * r - s) +
+                                                          t * (3 * q - 3 * r + s - p)));
+        out[channel] = std::clamp(value, std::min(q, r), std::max(q, r));
+    }
+    return out;
+}
+
+void add_wide_start_artwork(SpriteLibrary& sprites) {
+    const Texture* stock = sprites.find(kStockStartArtwork);
+    if (!stock || stock->width != 512 || stock->height != 512 || stock->frames != 1) return;
+
+    // The disc bitmap was sampled into a 4:3 display rectangle. Restore that
+    // pixel aspect in the center and use only the outer texture edge for the wings.
+    constexpr int wing = (kStartArtworkWidth - kStartArtworkSafeWidth) / 2;
+    const int src_w = int(stock->width), src_h = int(stock->height);
+    std::vector<Rgb> rows(std::size_t(kStartArtworkWidth) * src_h);
+    for (unsigned x = 0; x < kStartArtworkWidth; ++x) {
+        const float center = float(x) + 0.5f - wing;
+        const float excess = std::max({0.0f, -center, center - kStartArtworkSafeWidth});
+        const float taper = excess / wing;
+        const float shade = 1.0f - 0.9f * taper * taper * (3.0f - 2.0f * taper);
+        // Sample only the edge colors in the wings so the extra background
+        // has the same palette without reflecting silhouettes or typography.
+        float sample = center;
+        if (center < 0) sample = excess * 0.16f;
+        if (center > kStartArtworkSafeWidth) sample = kStartArtworkSafeWidth - excess * 0.16f;
+        const float source_x = sample * src_w / kStartArtworkSafeWidth - 0.5f;
+        for (int y = 0; y < src_h; ++y) {
+            Rgb rgb = sample_cubic(source_x, src_w, [&](int sx) {
+                return unpack_rgb(stock->rgba[std::size_t(y) * src_w + sx]);
+            });
+            for (float& channel : rgb) channel *= shade;
+            rows[std::size_t(y) * kStartArtworkWidth + x] = rgb;
+        }
+    }
+    Texture wide{0, kStartArtworkWidth, kStartArtworkHeight, 1, 1, {}};
+    wide.rgba.resize(std::size_t(wide.width) * wide.height);
+    for (unsigned y = 0; y < wide.height; ++y) {
+        const float source_y = (float(y) + 0.5f) * src_h / wide.height - 0.5f;
+        for (unsigned x = 0; x < wide.width; ++x) {
+            const auto sample = [&](int sy) {
+                return rows[std::size_t(sy) * wide.width + x];
+            };
+            Rgb rgb = sample_cubic(source_y, src_h, sample);
+            const float distance = std::max({0.0f, wing - float(x), float(x + wing) - wide.width});
+            if (distance > 0) {
+                const float blur = distance * 0.06f;
+                const Rgb above = sample_cubic(source_y - blur, src_h, sample);
+                const Rgb below = sample_cubic(source_y + blur, src_h, sample);
+                for (std::size_t channel = 0; channel < rgb.size(); ++channel)
+                    rgb[channel] = (above[channel] + 2.0f * rgb[channel] + below[channel]) * 0.25f;
+            }
+            wide.rgba[std::size_t(y) * wide.width + x] = pack_rgb(rgb);
+        }
+    }
+    sprites.add(kWideStartArtwork, std::move(wide));
+}
 
 void load_local_font_bakes(UiAssets& ui, const std::filesystem::path& gamedir) {
     const char* override_dir = std::getenv("NF_FONT_ATLAS_DIR");
@@ -100,6 +179,7 @@ UiAssets load_ui_assets(const std::filesystem::path& gamedir, GameFiles& files, 
     if (!front) throw FormatError("FILES.BIN has no front end bin " + std::string(kFrontEndBin));
     auto bin = files.read(*front);
     add_level_sprites(ui.sprites, Bytes(bin));
+    add_wide_start_artwork(ui.sprites);
     load_local_font_bakes(ui, gamedir);
     return ui;
 }

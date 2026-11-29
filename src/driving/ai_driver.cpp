@@ -28,7 +28,7 @@ AiDriver::AiDriver(const VehicleParams& params, const PhysicsGlobals& globals, c
     if (dyn == AiDynamics::Sub) sub_ = std::make_unique<Submarine>(params, top);
 }
 
-void AiDriver::reset(const Vec3& pos, float yaw, const TrackCollision& collision) {
+void AiDriver::reset(const Vec3& pos, float yaw, const TrackCollision& collision, bool body_clearance) {
     if (dyn_ == AiDynamics::Heli) {
         heli_pos_ = pos;
         heli_yaw_ = yaw;
@@ -42,9 +42,15 @@ void AiDriver::reset(const Vec3& pos, float yaw, const TrackCollision& collision
     Vec3 p = pos;
     GroundHit g;
     if (collision.ground_below({p[0], p[1] + 3.0f, p[2]}, g)) p[1] = g.point[1];
-    p[1] += dyn_ == AiDynamics::Sled ? 0.5f : 0.6f;
-    if (dyn_ == AiDynamics::Sled) sled_->reset(p, yaw);
-    else vehicle_->reset(p, yaw);
+    if (dyn_ == AiDynamics::Sled) {
+        p[1] += 0.5f;
+        sled_->reset(p, yaw);
+    } else {
+        p[1] += body_clearance
+            ? vehicle_->body().half_extents()[1] + std::max(0.3f, vehicle_->params().spring_rest_length) + 0.2f
+            : 0.6f;
+        vehicle_->reset(p, yaw);
+    }
     stuck_timer_ = 0;
     unstuck_phase_ = 0;
     // fire_timer_ keeps its spawn value (8 s grace: no spawn-camping).
@@ -110,10 +116,48 @@ DriveInput AiDriver::lane_drive(const Vec3& from, float yaw_now, const Vec3& tar
     return in;
 }
 
+DriveInput AiDriver::drive_road_target(const TrafficTarget& lane, const Vec3& pos, float yaw, float speed) {
+    DriveInput control = lane_drive(pos, yaw, lane.aim, speed);
+    if (!lane.grade_checked) return control;
+    const float current = vehicle_->forward_speed();
+    const float error = speed - current;
+    if (speed < 0.45f && std::abs(current) < 1.1f)
+        return {.handbrake = true};
+    // Keep headroom before short street corners and elevated lane ends.
+    control.gas = std::clamp(error * 0.27f, 0.0f, 1.0f);
+    control.brake = std::max(control.brake, std::clamp(-error * 0.48f, 0.0f, 1.0f));
+    if (control.brake > 0.0f) control.gas = 0.0f;
+    return control;
+}
+
+DriveInput AiDriver::follow_traffic(const TrafficTarget& lane, const Vec3& pos, float yaw, const Vec3& player,
+                                  const std::vector<Vec3>& blockers, std::vector<SoundEvent>& sfx) {
+    auto following_distance = [&](const Vec3& ahead) {
+        const Vec3 offset = ahead - pos;
+        const float along = dot(offset, lane.heading);
+        const float sideways = std::abs(offset[0] * lane.heading[2] - offset[2] * lane.heading[0]);
+        return along > 0.25f && sideways < 2.25f && std::abs(offset[1]) < 2.0f ? along : 100.0f;
+    };
+    float gap = 100.0f;
+    for (const Vec3& blocker : blockers) gap = std::min(gap, following_distance(blocker));
+    const float speed = std::min(lane.speed, std::max(0.0f, (gap - 5.0f) * 0.74f));
+    horn_delay_ -= kTickDt;
+    if (horn_delay_ <= 0.0f && following_distance(player) < 12.0f) {
+        horn_delay_ = 2.6f;
+        sfx.push_back({"SFX_Horn1", pos, 0.85f});
+    }
+    DriveInput control = drive_road_target(lane, pos, yaw, speed);
+    if (speed < 0.8f && vehicle_->speed() < 1.5f) {
+        control.gas = control.brake = 0.0f;
+        control.handbrake = true;
+    }
+    return control;
+}
+
 AiEvents AiDriver::step(const Vec3& player_pos, const Vec3& player_vel, const RoadNetwork& road, int node,
                         const TrackCollision& collision, const std::vector<Vec3>& blockers,
                         std::vector<Projectile>& projectiles, std::vector<HazardZone>& zones,
-                        std::vector<SoundEvent>& sfx, float now) {
+                        std::vector<SoundEvent>& sfx, float now, const TrafficTarget* traffic) {
     AiEvents ev;
     weapons_.update(kTickDt);
     if (!weapons_.alive()) return ev;  // wreck: no drive, no fire
@@ -123,7 +167,12 @@ AiEvents AiDriver::step(const Vec3& player_pos, const Vec3& player_vel, const Ro
         const Vec3 to = heli_anchor_ - heli_pos_;
         const float dist = length(to);
         if (dist > 2.0f) heli_pos_ += to * (std::min(18.0f, dist * 0.8f) * kTickDt / dist);
-        heli_yaw_ = yaw_of_forward(player_pos - heli_pos_);
+        if (helicopter_gunner_) {
+            const float turn = std::remainder(yaw_of_forward(to) - heli_yaw_, 6.2831853f);
+            heli_yaw_ += std::clamp(turn, -1.2f * kTickDt, 1.2f * kTickDt);
+        } else {
+            heli_yaw_ = yaw_of_forward(player_pos - heli_pos_);
+        }
         fire_timer_ -= kTickDt;
         if (fire_timer_ <= 0) {
             const float pd = length(player_pos - heli_pos_);
@@ -137,8 +186,13 @@ AiEvents AiDriver::step(const Vec3& player_pos, const Vec3& player_vel, const Ro
                 }
                 const Vec3 dir = (player_pos - heli_pos_) * (1.0f / pd);
                 const Vec3 muzzle = heli_pos_ + dir * 4.0f;
-                if (weapons_.spec().machine_guns)
+                if (helicopter_gunner_) {
+                    sfx.push_back({"SFX_HeliMachGun", muzzle, 0.68f});
+                    ++ev.shots_fired;
+                    ev.mg_hit = pd < 95.0f && std::fmod(now * 1.7f + heli_pos_[0] * 0.13f, 1.0f) < 0.4f;
+                } else if (weapons_.spec().machine_guns) {
                     if (weapons_.fire_primary(now, muzzle, dir, 0.4f, sfx)) ++ev.shots_fired;
+                }
                 if (!weapons_.secondaries().empty())
                     if (weapons_.fire_secondary(now, muzzle, dir, false, projectiles, sfx)) ++ev.shots_fired;
                 fire_timer_ = 4.0f;
@@ -159,7 +213,7 @@ AiEvents AiDriver::step(const Vec3& player_pos, const Vec3& player_vel, const Ro
     // CancelStuck: almost no wheel speed while demanding drive -> reverse out briefly.
     const float spd = dyn_ == AiDynamics::Sled ? std::abs(sled_->speed())
                                                : std::abs(vehicle_->forward_speed());
-    if (role_ != AiRole::Parked && dyn_ == AiDynamics::Car) {
+    if (role_ != AiRole::Parked && dyn_ == AiDynamics::Car && !traffic) {
         if (spd < 1.0f) stuck_timer_ += kTickDt;
         else stuck_timer_ = 0;
     }
@@ -179,6 +233,10 @@ AiEvents AiDriver::step(const Vec3& player_pos, const Vec3& player_vel, const Ro
         switch (role_) {
             case AiRole::Parked: in.handbrake = true; break;
             case AiRole::Traffic: {
+                if (traffic) {
+                    in = follow_traffic(*traffic, pos, yaw, player_pos, blockers, sfx);
+                    break;
+                }
                 // Cruise the lane; brake for blockers (CheckTrafficCollision). At dead ends
                 // (intersection gaps) keep pushing straight onto the next span.
                 Vec3 target = pos + fwd * 30.0f;
@@ -202,6 +260,10 @@ AiEvents AiDriver::step(const Vec3& player_pos, const Vec3& player_vel, const Ro
                 break;
             }
             case AiRole::Fleeing: {
+                if (traffic) {
+                    in = drive_road_target(*traffic, pos, yaw, traffic->speed);
+                    break;
+                }
                 // Run away from the player along the lanes.
                 Vec3 target = pos + (pos - player_pos);
                 if (node >= 0 && !road.empty()) {
@@ -220,7 +282,8 @@ AiEvents AiDriver::step(const Vec3& player_pos, const Vec3& player_vel, const Ro
             case AiRole::Pursuer: {
                 // Chase + ram (DoAttackMode); fire when roughly behind/in front in range.
                 const Vec3 lead = player_pos + player_vel * 0.5f;
-                in = lane_drive(pos, yaw, lead, cruise_speed_ + 14.0f);
+                in = traffic ? drive_road_target(*traffic, pos, yaw, traffic->speed)
+                             : lane_drive(pos, yaw, lead, cruise_speed_ + 14.0f);
                 aim = player_pos;
                 fire_range = 55.0f;
                 const float dist = length(player_pos - pos);

@@ -297,6 +297,8 @@ void cyl_geom(const Collision& c, Local& h, Found& d, Vec3& delta, std::size_t& 
             ++tested;
             const CollisionTri& tri = c.tris[t];
             const Vec3 &v0 = tri.v[0], &v1 = tri.v[1], &v2 = tri.v[2];
+            // Water surfaces can report ray hits without pushing back the swimmer's capsule.
+            if ((h.pick & pick::kIgnoreMaterials0D0E) && ((tri.material & 0x3F) - 0x0Du) < 2u) continue;
             // Triangle bounds vs the capsule bounds (which move with every push).
             if (qmax[0] - v0[0] < 0.0f) continue;
             const Vec3 tmin = {std::min({v0[0], v1[0], v2[0]}), std::min({v0[1], v1[1], v2[1]}),
@@ -746,10 +748,10 @@ CylinderResult CollisionWorld::cylinder(const CylinderQuery& q) const {
 }
 
 FeetResult CollisionWorld::feet_on_point(const Vec3& pos, const Vec3& top, const Vec3& up, float stand_height,
-                                         unsigned contact) const {
+                                         unsigned contact, unsigned extra_pick) const {
     FeetResult r;
     const Vec3 to = top + up * -(stand_height + std::bit_cast<float>(0x3F19999Au));
-    const auto hits = ray_hits(pos, to, 0xC, 8);
+    const auto hits = ray_hits(pos, to, 0xC | extra_pick, 8);
     if (!hits.empty()) {
         const CollisionHit& nearest = hits.front();
         r.nearest = nearest;
@@ -835,9 +837,10 @@ PlaceResult CollisionWorld::place_object(const Vec3& pos_in, const PlaceFrame& f
     return r;
 }
 
-std::optional<Vec3> CollisionWorld::point_on_floor(const Vec3& pos, float range, const Vec3& dir) const {
+std::optional<Vec3> CollisionWorld::point_on_floor(const Vec3& pos, float range, const Vec3& dir,
+                                                  unsigned extra_pick) const {
     const Vec3 to = pos + dir * range;
-    auto hit = ray(pos, to, 0x70C, 0);
+    auto hit = ray(pos, to, 0x70C | extra_pick, 0);
     if (!hit) return std::nullopt;
     return hit->point;
 }

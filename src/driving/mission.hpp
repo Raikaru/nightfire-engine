@@ -3,6 +3,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -12,7 +13,9 @@
 #include "driving/drive_session.hpp"
 #include "driving/driving_hud.hpp"
 #include "driving/mission_data.hpp"
+#include "driving/paris_intro.hpp"
 #include "driving/road_network.hpp"
+#include "driving/scene_path.hpp"
 #include "game/input.hpp"
 
 namespace nf::driving {
@@ -54,7 +57,39 @@ struct AiCar {
     int walk = -1;      // position inside spine_ (monotonic route progress)
     int lap = 0;
     float lap_progress = 0;
+    int roster_slot = -1;
+    bool active = true;  // authored actor waiting offstage until a mission trigger
+    bool smoke_evaded = false;
+    int lane_direction = 0;  // +1 / -1 for traffic following the alpine road in either direction
+    float lane_distance = 0;
+    int paris_lane = -1;
+    float paris_lost_road_time = 0.0f;
+    std::vector<Vec3> flight_waypoints;
+    std::size_t flight_waypoint = 0;
+    std::size_t flight_loop = 0;
+    bool live() const { return active && driver && driver->weapons().alive(); }
 };
+
+// Original MIS4 speech stream links attached to route volumes.
+struct VanquishRadioCue { int element; std::string_view stream; };
+inline constexpr VanquishRadioCue kVanquishRadioCues[] = {
+    {231, "alp_r_m_1.asf"},
+    {317, "par_r_comp_19.asf"},
+    {321, "par_r_comp_19.asf"},
+    {258, "par_r_comp_19.asf"},
+    {248, "par_r_comp_98.asf"},
+    {239, "alp_q1.asf"},
+    {292, "alp_r_q_5.asf"},
+};
+inline constexpr std::string_view kVanquishBondSting = "007logo.asf";
+inline constexpr std::string_view kVanquishBridgeMix = "bridgejump.asf";
+inline constexpr std::string_view kVanquishCargoMix = "cargoflyby.asf";
+inline constexpr std::string_view kVanquishDispatchRadio = "alp_r_q_11.asf";
+inline constexpr std::string_view kVanquishApproachRadio = "alp_r_q_7.asf";
+inline constexpr std::string_view kVanquishHurryRadio = "alp_r_q_13.asf";
+inline constexpr std::string_view kVanquishPursuerRadio = "alp_r_q_16.asf";
+inline constexpr std::string_view kVanquishFailureRadio = "alp_r_m_18.asf";
+inline constexpr std::string_view kVanquishFadeMusic = "FadeExtractionMusic";
 
 struct Pickup {
     Vec3 pos{};
@@ -66,7 +101,7 @@ class Mission {
 public:
     // `car` empty = the mission default (player_car_for()).
     Mission(DrivingLevel& level, const std::string& car, bool alpine_gunner = false,
-            AlpineCheckpoint checkpoint = AlpineCheckpoint::Garage);
+            DrivingCheckpoint checkpoint = DrivingCheckpoint::Garage);
     ~Mission();
 
     void tick(const PadState& pad);
@@ -77,6 +112,7 @@ public:
     const DriveSession& session() const { return session_; }
     const DrivingHud& hud() const { return hud_; }
     const AlpineEscape* alpine() const { return alpine_.get(); }
+    const ParisIntro* paris_intro() const { return paris_intro_.get(); }
     const MissionData& data() const { return data_; }
     const RoadNetwork& road() const { return road_; }
     // Spine node ids in route order (for progress display/probing).
@@ -87,6 +123,12 @@ public:
     const std::vector<Projectile>& projectiles() const { return projectiles_; }
     const std::vector<HazardZone>& zones() const { return zones_; }
     const std::vector<Pickup>& pickups() const { return pickups_; }
+    std::optional<Vec3> vanquish_missile_target() const;
+    const std::optional<CameraPose>& vanquish_scene_camera() const { return vanquish_scene_camera_; }
+    const std::optional<CameraPose>& paris_chase_camera() const { return paris_chase_camera_; }
+    std::optional<Mat4> vanquish_plane_pose() const;
+    int vanquish_shots() const { return vanquish_shots_; }
+    int vanquish_hits() const { return vanquish_hits_; }
     std::vector<SoundEvent> drain_sfx();
     // Checkpoints remaining (for progress display/probing).
     std::size_t checkpoints_left() const { return gates_.size(); }
@@ -116,13 +158,48 @@ private:
     void update_walk();  // monotonic route progress for autopilot/checkpoints/AI
     void build_gates();  // checkpoint trigger volumes along the spine, in route order
     void tick_recoveries();  // lost/progress/gate respawns (all drivers)
+    void tick_vanquish_recovery();
     void tick_districts();  // district-seam loading cuts (driver-agnostic respawn)
     void spawn_ai(bool alpine_compound = false);
     void spawn_traffic();
+    void build_vanquish_traffic_road();
+    TrafficTarget vanquish_traffic_target(AiCar& car, const Vec3& player);
+    void retire_vanquish_traffic(const Vec3& player);
+    void resolve_vanquish_car_contacts();
     void spawn_pickups();
     void tick_player(const PadState& pad);
+    void tick_track_prop_sounds();
     void tick_ai(float now);
+    void build_paris_lanes();
+    bool place_paris_traffic(AiCar& actor, int index) const;
+    void update_paris_pursuit_routes(const Vec3& player);
+    TrafficTarget paris_lane_target(AiCar& actor, const Vec3& player);
+    void start_paris_chase(DrivingCheckpoint checkpoint = DrivingCheckpoint::ParisChase);
+    void tick_paris_chase(const Vec3& previous);
+    bool tick_paris_bridge();
+    bool tick_paris_finale();
+    void launch_paris_van(std::size_t route_node = 0);
+    void tick_paris_van(AiCar& van);
+    std::optional<Mat4> paris_van_scene_pose(const AiCar& actor) const;
+    void set_paris_actor(int slot, AiRole role, bool active = true);
+    void tick_vanquish_script(const Vec3& previous);
+    void start_vanquish_checkpoint(DrivingCheckpoint checkpoint);
+    void load_vanquish_finale();
+    void begin_vanquish_extraction();
+    bool tick_vanquish_finale();
+    bool vanquish_finale_target(const AiCar& actor) const;
+    void set_vanquish_actor(int slot, AiRole role, bool active = true);
+    void finish_vanquish_bridge_encounter();
+    void load_vanquish_helicopter_route(AiCar& actor) const;
+    void load_vanquish_bridge();
+    bool begin_vanquish_bridge(const Vec3& previous);
+    bool tick_vanquish_bridge();
+    void sample_vanquish_bridge(float frame, bool rejoin = false);
+    void tick_q_smoke();
+    void vanquish_smoke_hit(AiCar& actor);
     void tick_weapons(float now);
+    void update_vanquish_lock();
+    void guide_vanquish_missile(Projectile& projectile) const;
     void tick_pickups_zones(float dt);
     void tick_objectives(float now);
     void damage_player(float amount, int zone, const std::string& what);
@@ -138,10 +215,38 @@ private:
     RoadNetwork road_;
     DriveSession session_;
     WeaponSet player_weapons_;
+    bool paris_chase_ = false;
+    int paris_chase_start_ = 0;
+    int paris_bridge_ticks_ = -1;
+    bool paris_bridge_crossed_ = false;
+    Vec3 paris_bridge_start_{};
+    int paris_finale_start_ = -1;
+    bool paris_emp_available_ = false;
+    int paris_van_disabled_at_ = -1;
+    std::size_t paris_van_route_ = 0;
+    float paris_van_distance_ = 0.0f;
+    std::vector<Trigger> paris_chase_triggers_;
+    ScenePath paris_finale_camera_path_;
+    ScenePath paris_finale_van_path_;
+    std::optional<CameraPose> paris_chase_camera_;
+    Vec3 paris_supported_position_{};
+    float paris_supported_yaw_ = 0.0f;
+    int vanquish_lock_ = -1;
     bool machine_gun_selected_ = false;
     WeaponSpec player_spec_;
     int max_traffic_ = 0;
     std::vector<std::string> traffic_cars_;
+    struct TrafficRoadNode { Vec3 pos; float distance; };
+    std::vector<TrafficRoadNode> vanquish_traffic_road_;
+    float vanquish_traffic_initial_distance_ = 0.0f;
+    TrafficTarget sample_vanquish_lane(float distance, int direction) const;
+    struct ParisLane {
+        Vec3 start, end, heading;
+        float length;
+        std::vector<int> next, previous;
+    };
+    std::vector<ParisLane> paris_lanes_;
+    std::vector<float> paris_pursuit_distance_;
 
     std::vector<AiCar> ai_;
     std::vector<CarModel> models_;
@@ -152,6 +257,22 @@ private:
     std::vector<SoundEvent> sfx_;
     DrivingHud hud_;
     std::unique_ptr<AlpineEscape> alpine_;
+    std::unique_ptr<ParisIntro> paris_intro_;
+    std::vector<Trigger> vanquish_triggers_;
+    ScenePath vanquish_bridge_camera_, vanquish_bridge_car_;
+    std::optional<Trigger> vanquish_bridge_trigger_;
+    std::optional<CameraPose> vanquish_scene_camera_;
+    Vec3 vanquish_bridge_entry_offset_{};
+    int vanquish_bridge_ticks_ = -1;
+    bool vanquish_bridge_armed_ = false;
+    std::vector<std::string_view> played_vanquish_radio_;
+    float smoke_emit_at_ = 0;
+    enum class VanquishStage { Chase, Approach, Airstrip, Extraction };
+    VanquishStage vanquish_stage_ = VanquishStage::Chase;
+    int vanquish_stage_tick_ = 0;
+    int vanquish_shots_ = 0, vanquish_hits_ = 0;
+    ScenePath vanquish_plane_, vanquish_plane_camera_;
+    std::optional<CameraPose> vanquish_airstrip_camera_;
 
     // Checkpoint race state.
     struct Gate { Vec3 pos{}; float radius = 0; int walk = -1; };  // mission trigger in route order
@@ -172,6 +293,10 @@ private:
     int ticks_ = 0;
     float ram_cooldown_ = 0;  // shared ram-damage cooldown (seconds)
     float recover_cool_ = 0;  // out-of-world reset throttle
+    Vec3 vanquish_last_ground_{};
+    float vanquish_last_yaw_ = 0;
+    float vanquish_fall_time_ = 0;
+    float vanquish_scrape_cool_ = 0;
     float lost_clock_ = 0;    // autopilot wrong-way timer (resets onto the walk)
     float gun_clock_ = 0;     // demo-gunner cycle timer
     int prog_walk_ = -1;          // walk index at the last progress (backstop tripwire)

@@ -828,13 +828,11 @@ const AnimSeq* layer_sequence(const CharacterBank& bank, const AnimScript* scrip
     if (!script) return seq;
     const AnimSeq* found = nullptr;
     for (const auto& c : script->cmds) {
-        if (c.op != 0) continue;
+        if (c.op != kScriptSequence || !(frame >= float(c.words[0]) && frame <= float(c.words[1]))) continue;
         const AnimSeq* s = bank.sequence(0x04000000u | c.words[2]);
         if (!s || s->facial() != facial || (!facial && !seq_fits_rig(bank, s->skeleton, skeleton))) continue;
-        if (frame >= float(c.words[0]) && frame <= float(c.words[1])) {
-            found = s;
-            seq_frame = frame - float(c.words[0]) + 1;
-        }
+        found = s;
+        seq_frame = frame - float(c.words[0]) + 1;
     }
     return found ? found : seq;
 }
@@ -877,6 +875,12 @@ bool CharacterInstance::play(std::uint32_t clip, bool loop, float speed) {
     l.id = next_id_++;
     layers_.push_back(l);
     dirty_ = true;
+    return true;
+}
+
+bool CharacterInstance::play_cutscene(std::uint32_t clip) {
+    if (!play(clip, false)) return false;
+    layers_.back().cutscene = true;
     return true;
 }
 
@@ -1452,6 +1456,17 @@ const Palette& CharacterInstance::palette() const {
         if (1.0f - h > 0.01f) facial_[13] = 1.0f - h;
         if (v > 0.01f) facial_[11] = v;
         if (1.0f - v > 0.01f) facial_[12] = 1.0f - v;
+    }
+    // Cutscene scripts start facial and skeletal sequences on the same clock.
+    // AnimFacialBlend takes the complete authored expression while the scene camera is active.
+    if (!active.empty() && active.back()->cutscene && !facial_.empty()) {
+        const Layer& l = *active.back();
+        float seq_frame;
+        if (const AnimSeq* seq = layer_sequence(bank_, l.script, nullptr, l.frame, true, skin_.skeleton, seq_frame)) {
+            const Pose p = sample_seq(*seq, skeleton_, &skin_, int(seq_frame));
+            std::fill(facial_.begin(), facial_.end(), 0.0f);
+            std::copy_n(p.facial.begin(), std::min(p.facial.size(), facial_.size()), facial_.begin());
+        }
     }
     dirty_ = false;
     return palette_;

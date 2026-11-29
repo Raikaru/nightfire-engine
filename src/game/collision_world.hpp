@@ -133,10 +133,11 @@ public:
     // Player_FeetOnPoint. `pos` = obj+0x30, `top` = HITTEST+0x30 after the cylinder pass,
     // `up` = Mat_GetUp(obj+0x90), `stand_height` = collbody+0xCC, `contact` = CylinderResult::contact.
     FeetResult feet_on_point(const Vec3& pos, const Vec3& top, const Vec3& up, float stand_height,
-                             unsigned contact) const;
+                             unsigned contact, unsigned extra_pick = 0) const;
 
     // build_PointOnFloor: casts `pos` along `dir` (default straight down) for `range` and returns the hit point.
-    std::optional<Vec3> point_on_floor(const Vec3& pos, float range, const Vec3& dir = {0, -1, 0}) const;
+    std::optional<Vec3> point_on_floor(const Vec3& pos, float range, const Vec3& dir = {0, -1, 0},
+                                      unsigned extra_pick = 0) const;
 
     // Collide_PlaceObject (GT_DeployMiniGun): drops `pos` onto the surface under `frame.up`, offsets
     // it by `height` along the surface normal and checks the surrounding triangles are flat enough

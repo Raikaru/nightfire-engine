@@ -31,20 +31,25 @@ void mission_fail(Drone& d, int reason, std::uint32_t label) {
 bool find_alarm_point(Drone& d) {
     // NDrone2_FindAlarmPoint 0x153008: nearest alarm point of the level's AI points.
     const SpLevel& level = sp_of(d).level();
-    if (level.ai_points.empty()) return false;
     const Vec3 f = d.feet();
     const AiPointDef* best = nullptr;
     float best_d2 = 1e18f;
+    const auto group = sx(d).spec.key4;
     for (const AiPointDef& p : level.ai_points) {
-        const float dx = f[0] - p.pos[0], dz = f[2] - p.pos[2];
-        const float d2 = dx * dx + dz * dz;
-        if (d2 < best_d2) {
+        if (p.id != 8) continue;
+        const bool same_group = group != 0 && p.param34 == group;
+        const bool best_same_group = best && group != 0 && best->param34 == group;
+        if (best_same_group && !same_group) continue;
+        const Vec3 delta = f - p.pos;
+        const float d2 = dot(delta, delta);
+        if (d2 < best_d2 || (same_group && !best_same_group)) {
             best_d2 = d2;
             best = &p;
         }
     }
     if (!best) return false;
     set_ai_goal(d, best->pos, best->radius);
+    sx(d).alarm_yaw = best->rot[1];
     return true;
 }
 
@@ -80,8 +85,9 @@ void civilian_scare(Drone& d) {
     d.set_state(kStCivilianScared);
 }
 
-Drone* hostage_killer_of(Drone& d) {
-    return sp_drone_by_id(d, sx(d).partner);
+Drone* hostage_partner(Drone& d) {
+    Drone* partner = d.sys->find(sx(d).partner);
+    return partner && partner->alive() ? partner : nullptr;
 }
 
 void release_waiting(Drone& d) {

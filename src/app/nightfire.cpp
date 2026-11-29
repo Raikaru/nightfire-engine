@@ -545,7 +545,10 @@ void usage(const char* prog) {
                  "  --mp options: nfgame set (--mode/--players/--bots/--frag-limit/--time-limit/--weapons/...).\n"
                  "  --give ID: debug equip (scoped-capture hook): give + select the weapon at session start.\n"
                  "  --checkpoint truck|library|safe|gondola: start an Exchange debug checkpoint.\n"
-                 "  --drive alps --checkpoint garage|forest|gate|bridge|chalet|pursuit|lower-forest: start Alpine Escape there.\n",
+                 "  --checkpoint mayhew-escort|mayhew-computer|geishas|pond|dragon-safe|servants|assassin: start a Double Cross debug checkpoint.\n"
+                 "  --drive alps --checkpoint garage|forest|gate|bridge|chalet|pursuit|lower-forest: start Alpine Escape there.\n"
+                 "  --drive alps2 --checkpoint start|village|market|bridge-jump|ice-lake|airstrip: start Enemies Vanquished there.\n"
+                 "  --drive paris --checkpoint helicopter|chase|roadblock|quays|final-pursuit: start Paris Prelude there.\n",
                  prog);
 }
 
@@ -798,12 +801,13 @@ int run(int argc, char** argv) {
         return 0;
     }
     if (!args.drive.empty()) {
-        std::optional<driving::AlpineCheckpoint> checkpoint;
+        std::optional<driving::DrivingCheckpoint> checkpoint;
         if (!args.checkpoint.empty()) {
-            const auto& options = driving::kAlpineCheckpoints;
-            const auto option = std::ranges::find(options, args.checkpoint, &driving::AlpineCheckpointOption::key);
+            const auto* level = driving::find_level(args.drive);
+            const auto options = driving::driving_checkpoints(level ? level->name : std::string_view{});
+            const auto option = std::ranges::find(options, args.checkpoint, &driving::DrivingCheckpointOption::key);
             if (option == std::end(options)) {
-                std::fprintf(stderr, "nightfire: unknown Alpine Escape checkpoint '%s'\n", args.checkpoint.c_str());
+                std::fprintf(stderr, "nightfire: unknown checkpoint '%s' for %s\n", args.checkpoint.c_str(), args.drive.c_str());
                 return 2;
             }
             checkpoint = option->checkpoint;

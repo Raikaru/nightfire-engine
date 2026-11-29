@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 
+#include "driving/scene_path.hpp"
 #include "driving/track_model.hpp"
 
 namespace nf::driving {
@@ -12,6 +13,62 @@ namespace {
 constexpr float kDt = 1.0f / 60.0f;
 constexpr float kVanquishTimeLimit = 300.0f;
 constexpr int kVanquishMissileLoad = 30;
+constexpr int kVanquishSmokeObjective = 293;
+constexpr int kVanquishExtractionTrigger = 261;
+constexpr int kVanquishMarketTraffic = 278;
+constexpr int kVanquishEndTraffic = 319;
+constexpr float kQSmokeDuration = 4.0f;
+// Rules 11–20 and 62 test the SMOKED property on these AIEl slots.
+constexpr int kVanquishSmokeTargets[] = {0, 30, 5, 6, 23, 27, 28, 29, 31, 8};
+
+struct VanquishActorCue {
+    int element;
+    int slot;
+    AiRole role;
+    bool visible = true;
+};
+// The MIS4 elements reference the numbered AIEl slots directly. Reuse the
+// shipped placement, then bring each actor onstage at its route event.
+constexpr VanquishActorCue kVanquishActorCues[] = {
+    {237, 1, AiRole::Pursuer},
+    {237, 12, AiRole::Pursuer},
+    {264, 0, AiRole::Parked},
+    {236, 1, AiRole::Pursuer, false},
+    {236, 12, AiRole::Pursuer, false},
+    {245, 12, AiRole::Pursuer, false},
+    {238, 0, AiRole::Pursuer},
+    {260, 10, AiRole::Pursuer},
+    {232, 5, AiRole::Pursuer},
+    {286, 5, AiRole::Parked},
+    {286, 6, AiRole::Parked},
+    {306, 0, AiRole::Pursuer, false},
+    {297, 23, AiRole::Pursuer},
+    {297, 27, AiRole::Pursuer},
+    {233, 28, AiRole::Pursuer},
+    {233, 29, AiRole::Pursuer},
+    {234, 30, AiRole::Parked},
+    {235, 30, AiRole::Pursuer},
+    {255, 31, AiRole::Parked},
+    {256, 31, AiRole::Pursuer},
+    {254, 2, AiRole::Parked},
+    {254, 32, AiRole::Parked},
+    {309, 30, AiRole::Pursuer, false},
+    {287, 8, AiRole::Parked},
+    {305, 8, AiRole::Pursuer},
+    {249, 7, AiRole::Parked},
+    {251, 7, AiRole::Pursuer},
+    {301, 22, AiRole::Parked},
+    {302, 22, AiRole::Pursuer},
+    {303, 24, AiRole::Parked},
+    {304, 24, AiRole::Pursuer},
+    {261, 7, AiRole::Pursuer, false},
+    {261, 8, AiRole::Pursuer, false},
+    {261, 22, AiRole::Pursuer, false},
+    {261, 24, AiRole::Pursuer, false},
+};
+
+// The bridge handoff and extraction sequence activate these authored actors.
+constexpr int kVanquishDeferredActors[] = {9, 11, 13, 14, 15, 16, 17, 18, 19, 20};
 
 WeaponSpec player_weapon_spec(DrivingLevel& level, std::string_view car) {
     WeaponSpec spec = WeaponSpec::load(level.vehicle_attributes(car));
@@ -19,6 +76,7 @@ WeaponSpec player_weapon_spec(DrivingLevel& level, std::string_view car) {
     if (level.desc().viv == "MIS4" && car == level.desc().player_car) {
         spec.missiles = true;
         spec.machine_guns = true;
+        spec.simultaneous = 2;  // paired launches in the stock sequence
     }
     return spec;
 }
@@ -40,12 +98,43 @@ std::string world_atr_for(std::string_view viv) {
 }
 
 // Wheel-looking part test, same rule as DriveSession (small round mesh about the origin).
-bool is_wheel_part(const SceneMesh& m) {
+bool is_wheel_part(const SceneMesh& m, bool allow_offset = false) {
     Vec3 size{}, centre{};
     for (int a = 0; a < 3; ++a) size[a] = m.max[a] - m.min[a], centre[a] = (m.max[a] + m.min[a]) / 2;
-    return std::abs(centre[0]) < 0.1f && std::abs(centre[1]) < 0.1f && std::abs(centre[2]) < 0.1f &&
+    return (allow_offset || std::abs(centre[0]) < 0.1f) &&
+           std::abs(centre[1]) < 0.1f && std::abs(centre[2]) < 0.1f &&
            size[1] > 0.4f && size[1] < 1.6f && std::abs(size[1] - size[2]) < 0.15f * size[1] &&
            size[0] > 0.1f && size[0] < 0.7f;
+}
+
+std::array<SceneMesh, 4> bind_car_wheels(const CarpFile& carp, std::span<const VehiclePart> parts) {
+    std::array<SceneMesh, 4> wheels;
+    const CarpEntry* table = carp.find("in", 0);
+    if (!table) return wheels;
+    const Bytes instances = carp.payload(*table);
+    for (std::size_t i = 0; i < table->count && (i + 1) * 64 <= instances.size(); ++i) {
+        const Bytes record = instances.subspan(i * 64, 64);
+        if (load<std::uint16_t>(record, 30) != 0x6173) continue;
+        const auto part = std::ranges::find(parts, load<std::uint16_t>(record, 28), &VehiclePart::id);
+        if (part == parts.end() || !is_wheel_part(part->mesh, true)) continue;
+        const float scale_x = load<float>(record, 0);
+        const float centre_x = (part->mesh.min[0] + part->mesh.max[0]) * 0.5f;
+        const float bind_x = load<float>(record, 48) + centre_x * scale_x;
+        const float bind_z = load<float>(record, 56);
+        if (std::abs(scale_x) < 0.5f || std::abs(bind_x) < 0.3f || std::abs(bind_z) < 0.5f) continue;
+        SceneMesh& wheel = wheels[std::size_t((bind_z > 0 ? 0 : 2) + (bind_x > 0 ? 1 : 0))];
+        if (!wheel.batches.empty()) continue;
+        // Rear wheels on several cars already include their lateral offset.
+        // Recenter at the animated hub and keep the stock right-side reflection.
+        wheel = part->mesh;
+        for (MeshBatch& batch : wheel.batches) {
+            for (MeshVertex& vertex : batch.vertices) vertex.pos[0] = (vertex.pos[0] - centre_x) * scale_x;
+            if (scale_x < 0)
+                for (std::size_t j = 0; j + 2 < batch.indices.size(); j += 3)
+                    std::swap(batch.indices[j + 1], batch.indices[j + 2]);
+        }
+    }
+    return wheels;
 }
 
 float yaw_between(const Vec3& from, const Vec3& to) {
@@ -58,9 +147,37 @@ Mat4 rot_y(float a) {
     return {c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1};
 }
 
+struct CarContact {
+    Vec3 outward;
+    float depth;
+};
+
+std::optional<CarContact> car_contact(const Vehicle& first, const Vehicle& second) {
+    const RigidBody& a = first.body();
+    const RigidBody& b = second.body();
+    const Vec3 delta = a.position() - b.position();
+    if (std::abs(delta[1]) > a.half_extents()[1] + b.half_extents()[1] + 0.25f ||
+        dot(delta, delta) > 36.0f) return std::nullopt;
+    auto road_plane = [](const Vec3& f) { return vnormalized({f[0], 0, f[2]}); };
+    const Vec3 a_front = road_plane(a.axes().forward), b_front = road_plane(b.axes().forward);
+    const Vec3 a_right{a_front[2], 0, -a_front[0]}, b_right{b_front[2], 0, -b_front[0]};
+    CarContact best{{}, 1e30f};
+    for (const Vec3& axis : {a_right, a_front, b_right, b_front}) {
+        const float separation = dot(delta, axis);
+        const float radius = std::abs(dot(a_right, axis)) * a.half_extents()[0] +
+                             std::abs(dot(a_front, axis)) * a.half_extents()[2] +
+                             std::abs(dot(b_right, axis)) * b.half_extents()[0] +
+                             std::abs(dot(b_front, axis)) * b.half_extents()[2];
+        const float depth = radius - std::abs(separation);
+        if (depth <= 0.0f) return std::nullopt;
+        if (depth < best.depth) best = {axis * (separation < 0 ? -1.0f : 1.0f), depth};
+    }
+    return best;
+}
+
 }  // namespace
 
-Mission::Mission(DrivingLevel& level, const std::string& car, bool alpine_gunner, AlpineCheckpoint checkpoint)
+Mission::Mission(DrivingLevel& level, const std::string& car, bool alpine_gunner, DrivingCheckpoint checkpoint)
     : level_(level),
       data_(MissionData::load(level.carp())),
       road_(data_.route.empty() ? RoadNetwork::build(data_.road) : RoadNetwork::build_route(data_.route)),
@@ -81,10 +198,14 @@ Mission::Mission(DrivingLevel& level, const std::string& car, bool alpine_gunner
             const Vec3& to = data_.route[downhill];
             session_.place_at_start(from + (to - from) * 0.45f, yaw_between(from, to));
         }
+        vanquish_last_ground_ = session_.player_position();
+        vanquish_last_yaw_ = yaw_between({}, session_.player_forward());
         const int missiles = player_weapons_.ammo(SecondaryKind::Missiles);
         if (player_weapons_.spec().missiles)
             player_weapons_.add_ammo(SecondaryKind::Missiles, kVanquishMissileLoad - missiles);
         hud_.time_remaining = kVanquishTimeLimit;
+        load_vanquish_finale();
+        if (session_.car() == level_.desc().player_car) load_vanquish_bridge();
     }
     // Ambient traffic budget (world/*.atr MAX_TRAFFIC: 20 in Paris, 0 elsewhere).
     try {
@@ -106,6 +227,7 @@ Mission::Mission(DrivingLevel& level, const std::string& car, bool alpine_gunner
         stem = stem.substr(0, stem.size() - 4);
         if (stem == "default" || lower_of(stem) == lower_of(session_.car())) continue;
         if (std::find(roster.begin(), roster.end(), lower_of(stem)) != roster.end()) continue;
+        if (level_.desc().viv == "MIS01" && contains(lower_of(stem), "heli")) continue;
         try {
             const Attributes a = level_.vehicle_attributes(stem);
             const WeaponSpec w = WeaponSpec::load(a);
@@ -226,9 +348,24 @@ Mission::Mission(DrivingLevel& level, const std::string& car, bool alpine_gunner
 
     spawn_pickups();
     const std::string v(level.desc().viv);
-    if (v == "MIS01") objective_ = "Escape Paris! Follow the route to the safe house.";
+    if (v == "MIS01") {
+        if (checkpoint == DrivingCheckpoint::ParisChase || checkpoint == DrivingCheckpoint::ParisRoadblock ||
+            checkpoint == DrivingCheckpoint::ParisQuays || checkpoint == DrivingCheckpoint::ParisFinalPursuit)
+            start_paris_chase(checkpoint);
+        else if (session_.car() == "vanquish") {
+            const auto fleeing = std::ranges::find(ai_, ParisIntro::kFleeingCarSlot, &AiCar::roster_slot);
+            const Vec3 front_wheel = fleeing == ai_.end() ? Vec3{0.91f, -0.51f, 1.47f}
+                : fleeing->driver->vehicle().wheel_hub(1);
+            paris_intro_ = std::make_unique<ParisIntro>(level_.carp(), data_, session_.collision(), front_wheel);
+            objective_ = paris_intro_->objective();
+        }
+        else start_paris_chase();
+    }
     else if (v == "MIS3") objective_ = "Outrun the pursuit! Reach the end of the ridge.";
-    else if (v == "MIS4") objective_ = "Race to meet Q at the extraction point.";
+    else if (v == "MIS4") {
+        objective_ = "Rendezvous with Q at the extraction point";
+        start_vanquish_checkpoint(checkpoint);
+    }
     else if (v == "MIS11") objective_ = "Run the trench! Torpedo mines and subs in your way.";
     else if (v == "MIS13A") objective_ = "Push through the jungle to the extraction point.";
     else if (v == "MIS13B") objective_ = "Fly the river! Reach the island base.";
@@ -238,7 +375,7 @@ Mission::Mission(DrivingLevel& level, const std::string& car, bool alpine_gunner
     hud_.objective = objective_;
     hud_.secondary = player_weapons_.selected();
     hud_.secondary_ammo = player_weapons_.ammo(hud_.secondary);
-    if (!vanquish_chase) message("GO!", 3.0f);
+    if (!vanquish_chase && v != "MIS01") message("GO!", 3.0f);
 }
 
 Mission::~Mission() = default;
@@ -291,7 +428,21 @@ int Mission::car_model(const std::string& car) {
         m.shapes = std::move(shapes);
         const bool yard_sedan = alpine_ && car == "paris_hench";
         const bool vanquished = level_.desc().viv == "MIS4";
-        auto parts = build_vehicle_parts(carp, elf, yard_sedan || vanquished, vanquished);
+        const bool bound_wheels = vanquished || level_.desc().viv == "MIS01";
+        auto parts = build_vehicle_parts(carp, elf, yard_sedan || bound_wheels, bound_wheels);
+        const bool subcopter = vanquished && car == "subcopter";
+        if (subcopter) {
+            // The helicopter starts at part 2, and the bind table assembles the
+            // tail, nacelles and rotor. Part 4 is the spinning rotor's blur mesh.
+            constexpr int stationary_rotor[] = {3};
+            m.body = build_bound_vehicle_body(carp, parts, 10, stationary_rotor);
+        } else if (vanquished && car == "plane") {
+            // The cargo aircraft's cockpit, tail and nacelles are separate bound parts.
+            constexpr int detached_part[] = {9};
+            m.body = build_bound_vehicle_body(carp, parts, 12, detached_part);
+        } else if (bound_wheels) {
+            m.wheels = bind_car_wheels(carp, parts);
+        }
         int wheels = 0;
         for (VehiclePart& p : parts) {
             if (p.id == 0 && m.body.batches.empty()) {
@@ -303,11 +454,11 @@ int Mission::car_model(const std::string& car) {
                 // The bind table instantiates the same wheel on both sides.
                 for (auto& wheel : m.wheels) wheel = p.mesh;
                 wheels = 4;
-            } else if (wheels < 4 && is_wheel_part(p.mesh)) {
+            } else if (!bound_wheels && wheels < 4 && is_wheel_part(p.mesh)) {
                 m.wheels[std::size_t(wheels++)] = std::move(p.mesh);
             }
         }
-        m.has_wheels = wheels > 0;
+        m.has_wheels = std::ranges::any_of(m.wheels, [](const SceneMesh& wheel) { return !wheel.batches.empty(); });
         if (m.body.batches.empty()) return -1;
         const int idx = static_cast<int>(models_.size());
         models_.push_back(std::move(m));
@@ -319,12 +470,25 @@ int Mission::car_model(const std::string& car) {
 }
 
 void Mission::spawn_ai(bool alpine_compound) {
+    const bool vanquish = level_.desc().viv == "MIS4";
+    const bool paris = level_.desc().viv == "MIS01";
+    if (vanquish) {
+        for (const Trigger& trigger : data_.triggers)
+            if (trigger.radius > 0 &&
+                (trigger.element == kVanquishSmokeObjective || trigger.element == kVanquishExtractionTrigger ||
+                 trigger.element == kVanquishMarketTraffic || trigger.element == kVanquishEndTraffic ||
+                 std::ranges::find(kVanquishActorCues, trigger.element, &VanquishActorCue::element) !=
+                     std::end(kVanquishActorCues) ||
+                 std::ranges::find(kVanquishRadioCues, trigger.element, &VanquishRadioCue::element) !=
+                     std::end(kVanquishRadioCues)))
+                vanquish_triggers_.push_back(trigger);
+    }
     const PhysicsGlobals globals = PhysicsGlobals::load(
         Attributes::parse_flat(level_.read_text("data\\tuning\\physics\\rigid\\default.tun")),
         Attributes::parse_flat(level_.read_text("data\\tuning\\physics\\physical\\default.tun")));
     int n = 0;
     for (const AiSpawn& s : data_.ai) {
-        if (n >= 24) break;  // budget: AI roster beyond this stays dormant [INFERENCE]
+        if (!vanquish && !paris && n >= 24) break;
         const std::string name = lower_of(s.car);
         if (name.empty() || name == lower_of(session_.car())) continue;
         if (alpine_compound && (name != "paris_hench" || length(s.pos - session_.player_position()) > 60.0f))
@@ -360,24 +524,76 @@ void Mission::spawn_ai(bool alpine_compound) {
         Vec3 half{1.0f, 0.7f, 2.2f};
         const int model = car_model(s.car);
         if (model >= 0) half = models_[std::size_t(model)].half;
-        auto driver = std::make_unique<AiDriver>(params, globals, half, WeaponSpec::load(attrs), role,
+        WeaponSpec weapons = WeaponSpec::load(attrs);
+        if (paris) {
+            // The ground chase's cars pressure Bond without the generic heavy volleys.
+            weapons.rockets = weapons.missiles = weapons.torpedoes = false;
+        }
+        const bool vanquish_sled = vanquish && dyn == AiDynamics::Sled;
+        const bool finale_sled = s.roster_slot == 13 || s.roster_slot == 14 || s.roster_slot == 19;
+        const bool vanquish_copter = vanquish && name == "subcopter";
+        // Light harassment through the chase and a limited rocket volley at the airstrip.
+        if (vanquish_sled && !finale_sled) weapons.rockets = false;
+        // This model is shared with the submarine mission, where it drops torpedoes.
+        if (vanquish_copter) weapons.torpedoes = false;
+        auto driver = std::make_unique<AiDriver>(params, globals, half, weapons, role,
                                                  s.health > 0 ? float(s.health) : 100.0f, dyn);
+        if (vanquish_copter) driver->enable_helicopter_gunner();
+        if (vanquish_sled && finale_sled && weapons.rockets) {
+            auto& loadout = driver->weapons();
+            loadout.add_ammo(SecondaryKind::Rockets, 1 - loadout.ammo(SecondaryKind::Rockets));
+        }
         driver->set_wake_range(std::clamp(s.wake > 0 ? s.wake : 400.0f, 60.0f, 600.0f));
         Vec3 p = s.pos;
-        if (role == AiRole::Heli) p[1] += 18.0f;  // scripted altitude over the spawn [INFERENCE]
+        if (role == AiRole::Heli && !vanquish) p[1] += 18.0f;
         driver->reset(p, s.yaw, session_.collision());
         AiCar c;
         c.driver = std::move(driver);
         c.car = s.car;
         c.model = model;
         c.node = road_.empty() ? -1 : road_.nearest(p);
+        c.roster_slot = s.roster_slot;
+        c.active = !paris && (!vanquish ||
+            (std::ranges::find(kVanquishActorCues, s.roster_slot, &VanquishActorCue::slot) ==
+                 std::end(kVanquishActorCues) &&
+             std::ranges::find(kVanquishDeferredActors, s.roster_slot) == std::end(kVanquishDeferredActors)));
+        if (vanquish && name == "subcopter") load_vanquish_helicopter_route(c);
         ai_.push_back(std::move(c));
         ++n;
     }
 }
 
+void Mission::load_vanquish_helicopter_route(AiCar& actor) const {
+    // Each controller names an AISp approach. Continue with separate original
+    // runway loops so the three aircraft keep moving after they converge.
+    struct Route { int slot; std::string_view approach; std::string_view orbit; };
+    constexpr Route routes[] = {
+        {9, "path_Approach1", "path_NorthLoop"},
+        {11, "path_Approach2", "path_SouthEastLoop"},
+        {20, "path_Approach3", "path_SouthLoop"},
+    };
+    const auto route = std::ranges::find(routes, actor.roster_slot, &Route::slot);
+    if (route == std::end(routes)) return;
+    try {
+        auto append = [&](const ScenePath& path) {
+            for (const auto& key : path.positions)
+                if (actor.flight_waypoints.empty() || length(key.value - actor.flight_waypoints.back()) > 8.0f)
+                    actor.flight_waypoints.push_back(key.value);
+        };
+        append(ScenePath::load(level_.carp(), route->approach));
+        actor.flight_loop = actor.flight_waypoints.size();
+        append(ScenePath::load(level_.carp(), route->orbit));
+    } catch (const FormatError&) {
+        actor.flight_waypoints.clear();
+    }
+}
+
 void Mission::spawn_traffic() {
-    if (max_traffic_ <= 0 || traffic_cars_.empty() || road_.empty()) return;
+    if (max_traffic_ <= 0 || traffic_cars_.empty() || road_.empty() || spine_.empty()) return;
+    const bool paris = level_.desc().viv == "MIS01";
+    if (paris) build_paris_lanes();
+    else if (level_.desc().viv == "MIS4") build_vanquish_traffic_road();
+    const bool two_way = vanquish_traffic_road_.size() > 1;
     const PhysicsGlobals globals = PhysicsGlobals::load(
         Attributes::parse_flat(level_.read_text("data\\tuning\\physics\\rigid\\default.tun")),
         Attributes::parse_flat(level_.read_text("data\\tuning\\physics\\physical\\default.tun")));
@@ -396,21 +612,110 @@ void Mission::spawn_traffic() {
         if (model >= 0) half = models_[std::size_t(model)].half;
         auto driver = std::make_unique<AiDriver>(VehicleParams::load(attrs), globals, half,
                                                  WeaponSpec::load(attrs), AiRole::Traffic, 60.0f);
-        Vec3 p = road_.node(std::size_t(node)).pos;
-        const Vec3 dir = road_.node(std::size_t(node)).dir;
-        p += Vec3{-dir[2], 0, dir[0]} * ((i % 2) ? 3.0f : -3.0f);  // lane offset
-        driver->reset(p, std::atan2(dir[0], dir[2]), session_.collision());
         AiCar c;
         c.driver = std::move(driver);
         c.car = car;
         c.model = model;
         c.node = node;
+        if (paris) {
+            if (!place_paris_traffic(c, i)) continue;
+        } else if (two_way) {
+            c.lane_direction = i % 2 ? 1 : -1;
+            c.lane_distance = vanquish_traffic_initial_distance_ * (float(i) + 0.48f) / float(max_traffic_);
+            const auto lane = sample_vanquish_lane(c.lane_distance, c.lane_direction);
+            c.driver->reset(lane.aim, std::atan2(lane.heading[0], lane.heading[2]), session_.collision());
+        } else {
+            Vec3 p = road_.node(std::size_t(node)).pos;
+            const Vec3 dir = road_.node(std::size_t(node)).dir;
+            p += Vec3{-dir[2], 0, dir[0]} * ((i % 2) ? 3.0f : -3.0f);
+            c.driver->reset(p, std::atan2(dir[0], dir[2]), session_.collision());
+        }
         ai_.push_back(std::move(c));
     }
 }
 
+void Mission::build_vanquish_traffic_road() {
+    // rn lists several disconnected route groups out of order. Connect the
+    // public road downhill, through the village and market, to the last hairpin.
+    static constexpr std::size_t kRoadNodes[] = {
+        23, 22, 80, 79, 0, 1, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 99,
+        5, 6, 10, 9, 368, 7, 8, 369, 370, 371, 372, 373, 374, 375, 376, 377, 378, 379,
+        380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 18, 103, 104, 105, 106, 107,
+        108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
+        123, 124, 125, 126, 127, 128, 129, 130, 131, 132,
+    };
+    if (data_.route.size() <= 389) return;
+    auto append = [&](std::size_t i) {
+        const Vec3 pos = data_.route[i];
+        const float distance = vanquish_traffic_road_.empty() ? 0.0f
+            : vanquish_traffic_road_.back().distance + length(pos - vanquish_traffic_road_.back().pos);
+        if (vanquish_traffic_road_.empty() || distance >= vanquish_traffic_road_.back().distance + 0.5f)
+            vanquish_traffic_road_.push_back({pos, distance});
+    };
+    for (std::size_t i : kRoadNodes) append(i);
+    vanquish_traffic_initial_distance_ = vanquish_traffic_road_.back().distance;
+    for (std::size_t i = 133; i <= 212; ++i) append(i);
+    append(42);
+    append(213);
+}
+
+TrafficTarget Mission::sample_vanquish_lane(float distance, int direction) const {
+    auto sample = [&](float d) {
+        const auto& path = vanquish_traffic_road_;
+        const auto past = std::ranges::upper_bound(path, d, {}, &TrafficRoadNode::distance);
+        if (past == path.begin()) return path.front().pos;
+        if (past == path.end()) return path.back().pos;
+        const auto& from = *(past - 1);
+        return from.pos + (past->pos - from.pos) * ((d - from.distance) / (past->distance - from.distance));
+    };
+    const Vec3 center = sample(distance);
+    const Vec3 ahead = (sample(distance + 5.0f) - sample(distance - 5.0f)) * float(direction);
+    const Vec3 heading = vnormalized({ahead[0], 0, ahead[2]});
+    const Vec3 right{heading[2], 0, -heading[0]};
+    return {center + right * 2.45f, heading, 14.0f};
+}
+
+TrafficTarget Mission::vanquish_traffic_target(AiCar& car, const Vec3& player) {
+    const auto& path = vanquish_traffic_road_;
+    const int sign = car.lane_direction;
+    const Vec3 pos = car.driver->position();
+    const float current = car.lane_distance;
+    float best = 1e30f;
+    auto sample = std::ranges::lower_bound(path, current - 35.0f, {}, &TrafficRoadNode::distance);
+    if (sample != path.begin()) --sample;
+    for (; sample + 1 != path.end() && sample->distance < current + 35.0f; ++sample) {
+        const auto& next = *(sample + 1);
+        const Vec3 delta = next.pos - sample->pos;
+        const float t = std::clamp(dot(pos - sample->pos, delta) / dot(delta, delta), 0.0f, 1.0f);
+        const Vec3 offset = sample->pos + delta * t - pos;
+        const float error = dot(offset, offset);
+        if (error < best) {
+            best = error;
+            car.lane_distance = std::lerp(sample->distance, next.distance, t);
+        }
+    }
+    const float length_total = path.back().distance;
+    const float end_distance = sign > 0 ? length_total - car.lane_distance : car.lane_distance;
+    if (end_distance < 5.5f && length(pos - player) > 95.0f) {
+        const float entry = sign > 0 ? 8.0f : length_total - 8.0f;
+        const auto enter = sample_vanquish_lane(entry, sign);
+        if (length(enter.aim - player) > 135.0f) {
+            car.lane_distance = entry;
+            car.driver->reset(enter.aim, std::atan2(enter.heading[0], enter.heading[2]), session_.collision());
+        }
+    }
+    const auto lane = sample_vanquish_lane(car.lane_distance, sign);
+    const float lead = 8.5f + std::abs(car.driver->speed()) * 0.32f;
+    auto target = sample_vanquish_lane(std::clamp(car.lane_distance + float(sign) * lead, 0.0f, length_total), sign);
+    const float alignment = std::clamp(dot(lane.heading, target.heading), 0.0f, 1.0f);
+    target.speed = std::min(5.5f + 8.5f * alignment, std::max(0.0f, end_distance - 3.0f));
+    target.heading = lane.heading;
+    return target;
+}
+
 void Mission::spawn_pickups() {
     for (const PowerUpSpot& s : data_.powerups) pickups_.push_back({s.pos, s.kind, 0});
+    if (level_.desc().viv == "MIS01") return;
     // Supplement along the route so every mission has an ammo economy (PowerUp* smackables are
     // sparse in the data) [INFERENCE].
     static const char* kinds[] = {"missiles", "mines", "oil", "smoke", "emp", "boost", "shield", "health", "rockets"};
@@ -448,6 +753,12 @@ void Mission::damage_player(float amount, int zone, const std::string& what) {
 
 void Mission::tick(const PadState& pad) {
     if (state_ != MissionState::Running) return;  // frozen end screen; nfdrive offers restart
+    if (paris_intro_ && paris_intro_->active()) {
+        const auto result = paris_intro_->tick(pad, sfx_);
+        if (result == ParisIntro::Result::Complete) start_paris_chase();
+        return;
+    }
+    if (tick_vanquish_bridge()) return;
     if (alpine_) {
         const bool had_armor = alpine_->armor();
         const bool had_ravine_armor = alpine_->ravine_armor_collected();
@@ -480,7 +791,16 @@ void Mission::tick(const PadState& pad) {
     }
     fire_pad_.push(autodrive_ ? auto_gun() : pad);
     clock_ = float(ticks_) * kDt;
+    if (tick_vanquish_finale() || tick_paris_bridge() || tick_paris_finale()) return;
+    const Vec3 before_motion = session_.player_position();
     tick_player(pad);
+    tick_track_prop_sounds();
+    if (level_.desc().viv == "MIS4") {
+        if (begin_vanquish_bridge(before_motion)) return;
+        tick_vanquish_script(before_motion);
+    }
+    if (paris_chase_) tick_paris_chase(before_motion);
+    if (level_.desc().viv == "MIS4" || paris_chase_) tick_q_smoke();
     tick_districts();
     tick_recoveries();
     tick_ai(clock_);
@@ -506,7 +826,7 @@ void Mission::tick(const PadState& pad) {
         const int psi = spine_index(player_node_);
         int ahead = 0;
         for (const AiCar& a : ai_) {
-            if (a.driver->role() == AiRole::Heli || !a.driver->weapons().alive()) continue;
+            if (!a.live() || a.driver->role() == AiRole::Heli) continue;
             if (a.lap > player_lap_ || (a.lap == player_lap_ && spine_index(a.node) > psi)) ++ahead;
         }
         hud_.position = ahead + 1;
@@ -526,13 +846,23 @@ void Mission::tick(const PadState& pad) {
         hud_.blips.push_back({dot(d, pr), dot(d, pf), kind});
     };
     for (const AiCar& a : ai_) {
-        if (!a.driver->weapons().alive()) continue;
+        if (!a.live()) continue;
         blip(a.driver->position(), a.driver->role() == AiRole::Traffic ? 3 : 0);
     }
     for (const Pickup& p : pickups_)
         if (p.respawn <= 0) blip(p.pos, 1);
     if (!gates_.empty()) blip(gates_.back().pos, 2);
     ++ticks_;
+}
+
+void Mission::tick_track_prop_sounds() {
+    const auto impacts = session_.track_impacts();
+    for (std::size_t i = 0; i < impacts.size(); ++i) {
+        if (impacts[i].age != 0) continue;
+        const auto& prop = session_.track_props()[i];
+        const Vec3 center = transform_point(prop.placement, (prop.bounds_min + prop.bounds_max) * 0.5f);
+        sfx_.push_back({prop.glass ? "SFX_GlassShatter2" : "SFX_Patio2", center, 0.9f});
+    }
 }
 
 void Mission::update_walk() {
@@ -616,7 +946,7 @@ void Mission::tick_districts() {
     // No deck, render instance, or dynamic (`ps` type-2) exists in the seams, so no driver
     // (human or bot) can drive them on real collision; the game respawns across (loading).
     // When the car reaches a seam node, respawn it at the next one (fall in and settle).
-    if (spine_.empty() || player_walk_ < 0) return;
+    if (level_.desc().viv == "MIS4" || paris_chase_ || spine_.empty() || player_walk_ < 0) return;
     const Vec3 pp = session_.player_position();
     for (int hops = 0; hops < 4; ++hops) {
         const int w = player_walk_;
@@ -634,6 +964,11 @@ void Mission::tick_districts() {
  }
  
 void Mission::tick_recoveries() {
+     if (paris_chase_) return;
+     if (level_.desc().viv == "MIS4") {
+         if (session_.kind() == PlayerKind::Car) tick_vanquish_recovery();
+         return;
+     }
      // Driver-agnostic safety net (EResetPlayerCar family): lost/progress/gate respawns
      // protect manual drivers too, not just the autopilot.
      const Vec3 pp = session_.player_position();
@@ -695,6 +1030,61 @@ void Mission::tick_recoveries() {
          message("Vehicle recovered", 2.0f);
      }
  }
+
+void Mission::tick_vanquish_recovery() {
+    const auto& car = session_.vehicle();
+    const Vec3 pos = session_.player_position();
+    const auto& scrape = car.wall_scrape();
+    vanquish_scrape_cool_ -= kDt;
+    if (scrape && vanquish_scrape_cool_ <= 0.0f) {
+        const bool metal = scrape->surface == Surface::Metal || scrape->surface == Surface::NoDrive;
+        sfx_.push_back({metal ? "SFX_ScrapeMetal" : "SFX_ScrapeRock", scrape->point, 0.65f});
+        vanquish_scrape_cool_ = 0.45f;
+    }
+
+    GroundHit floor;
+    const bool has_floor = session_.collision().ground_below(pos + Vec3{0, 5, 0}, floor);
+    const bool near_floor = has_floor && std::abs(pos[1] - floor.point[1]) < 8.0f;
+    if (near_floor && floor.normal[1] > 0.55f && car.wheels_in_contact() >= 3 && !scrape &&
+        length(pos - vanquish_last_ground_) > 5.0f) {
+        // A centre probe can land on the very edge of a curb even while
+        // the car straddles a drop. Save a clear, fully supported road pose.
+        const Vec3 lane = RoadNetwork::snap_to_lanes(data_.road, floor.point, 12.0f);
+        GroundHit road;
+        if (session_.collision().ground_below(lane + Vec3{0, 2, 0}, road) &&
+            std::abs(road.point[1] - lane[1]) < 1.0f) {
+            const float yaw = yaw_between({}, session_.player_forward());
+            const auto axes = axes_from_yaw(yaw);
+            const Vec3 half = car.body().half_extents() + Vec3{0.35f, 0, 0.35f};
+            const Vec3 eye = road.point + Vec3{0, half[1] + 0.25f, 0};
+            bool clear = true;
+            for (const float x : {-half[0], half[0]})
+                for (const float z : {-half[2], half[2]}) {
+                    const Vec3 corner = eye + axes.to_world({x, 0, z});
+                    GroundHit support;
+                    SegmentHit obstruction;
+                    clear = clear && session_.collision().ground_below(corner + Vec3{0, 0.5f, 0}, support) &&
+                            std::abs(support.point[1] - road.point[1]) < 0.85f &&
+                            support.normal[1] > 0.65f &&
+                            !session_.collision().segment_hit(eye, corner, obstruction);
+                }
+            if (clear) {
+                vanquish_last_ground_ = road.point;
+                vanquish_last_yaw_ = yaw;
+            }
+        }
+    }
+    // A brief loss of contact at a seam, berm or crest is normal. Recover
+    // only after the car has dropped well below its last supported pose.
+    const bool falling_out = !near_floor && pos[1] < vanquish_last_ground_[1] - 16.0f &&
+                             car.body().velocity()[1] < -3.0f;
+    vanquish_fall_time_ = falling_out ? vanquish_fall_time_ + kDt : 0.0f;
+    if (vanquish_fall_time_ >= 0.5f) {
+        session_.place_at_start(vanquish_last_ground_, vanquish_last_yaw_);
+        vanquish_fall_time_ = 0.0f;
+        message("Vehicle recovered", 2.0f);
+    }
+}
  
  PadState Mission::auto_gun() {
     // Demo-driver gunner: hold the MG trigger, re-edging every few seconds so a loaded
@@ -707,7 +1097,7 @@ void Mission::tick_recoveries() {
     // 60 m dodge instead of duelling. MGs fire freely.
     bool hunter_zone = false;
     for (const AiCar& a : ai_) {
-        if (!a.driver || !a.driver->weapons().alive()) continue;
+        if (!a.live()) continue;
         const AiRole r = a.driver->role();
         if (r == AiRole::Traffic || r == AiRole::Parked) continue;
         const Vec3 d = a.driver->position() - session_.player_position();
@@ -726,7 +1116,7 @@ void Mission::tick_recoveries() {
     {
         bool chased = false;
         for (const AiCar& a : ai_) {
-            if (!a.driver || !a.driver->weapons().alive()) continue;
+            if (!a.live()) continue;
             const AiRole r = a.driver->role();
             if (r == AiRole::Traffic || r == AiRole::Parked || r == AiRole::Fleeing) continue;
             const Vec3 d = a.driver->position() - session_.player_position();
@@ -776,7 +1166,7 @@ void Mission::tick_player(const PadState& pad) {
              // behind, which can never complete.
              float bd = 1e30f;
              for (const AiCar& a : ai_) {
-                 if (!a.driver || !a.driver->weapons().alive()) continue;
+                 if (!a.live()) continue;
                  const AiRole r = a.driver->role();
                  if (r == AiRole::Traffic || r == AiRole::Parked) continue;
                  const Vec3 d = a.driver->position() - pp;
@@ -857,7 +1247,7 @@ void Mission::tick_player(const PadState& pad) {
                     float bd = 1e30f;
                     Vec3 bm{};
                     for (const AiCar& a : ai_) {
-                        if (!a.driver || !a.driver->weapons().alive()) continue;
+                        if (!a.live()) continue;
                         const Vec3 toz = {a.driver->position()[0] - pp[0], 0, a.driver->position()[2] - pp[2]};
                         const float ahead = dot(toz, fn);
                         if (ahead < 2.0f || ahead > 60.0f) continue;
@@ -877,7 +1267,7 @@ void Mission::tick_player(const PadState& pad) {
                 float bd = 30.0f * 30.0f;
                 Vec3 bp{};
                 for (const AiCar& a : ai_) {
-                    if (!a.driver || !a.driver->weapons().alive()) continue;
+                    if (!a.live()) continue;
                     const AiRole r = a.driver->role();
                     if (r == AiRole::Traffic || r == AiRole::Parked) continue;
                     const Vec3 d = a.driver->position() - pp;
@@ -1080,7 +1470,7 @@ void Mission::tick_player(const PadState& pad) {
                 {
                     float flee_bd = 1e30f, chase_bd = 1e30f;
                     for (const AiCar& a : ai_) {
-                        if (!a.driver || !a.driver->weapons().alive()) continue;
+                        if (!a.live()) continue;
                         const Vec3 d = a.driver->position() - pp;
                         const float q = dot(d, d);
                         const AiRole r = a.driver->role();
@@ -1152,7 +1542,8 @@ void Mission::tick_player(const PadState& pad) {
         session_.collision().ground_below({pp[0], pp[1] + 3.0f, pp[2]}, g);
     const bool ground_vehicle =
         session_.kind() == PlayerKind::Car || session_.kind() == PlayerKind::Sled;
-    if (ground_vehicle && recover_cool_ <= 0 && (!has_ground || pp[1] < g.point[1] - 15.0f)) {
+    if (level_.desc().viv != "MIS4" && !paris_chase_ && ground_vehicle && recover_cool_ <= 0 &&
+        (!has_ground || pp[1] < g.point[1] - 15.0f)) {
         // Respawn ahead in walk order (EResetPlayerCarPos leapfrog): falling through a bed
         // hole must advance past it, not pin the car (nearest-road respawns loop forever
         // against the same hole). Falls back to nearest when the walk is unavailable.
@@ -1172,23 +1563,48 @@ void Mission::tick_player(const PadState& pad) {
     const Vec3 fwd = session_.player_forward();
     const Vec3 muzzle = pp + fwd * 3.0f + Vec3{0, 1.0f, 0};
     // R1 secondary / L1 gadget / R2+D-pad secondary cycle (drivecfg.def).
+    const bool vanquish_weapons = level_.desc().viv == "MIS4" && session_.car() == level_.desc().player_car;
+    if (vanquish_weapons) update_vanquish_lock();
     if (!machine_gun_selected_ && fire_pad_.pressed(kPadR1) && player_weapons_.selected() != SecondaryKind::None) {
+        const std::size_t first = projectiles_.size();
         if (!player_weapons_.fire_secondary(now, muzzle, fwd, true, projectiles_, sfx_))
             sfx_.push_back({"SFX_DryFire", muzzle, 0.6f});
+        if (vanquish_weapons && player_weapons_.selected() == SecondaryKind::Missiles) {
+            vanquish_shots_ += int(projectiles_.size() - first);
+            const Vec3 right = session_.vehicle().body().axes().right;
+            const auto target = vanquish_missile_target();
+            for (std::size_t i = first; i < projectiles_.size(); ++i) {
+                auto& missile = projectiles_[i];
+                const float side = i == first ? -1.0f : 1.0f;
+                missile.pos = pp + fwd * 1.25f + right * (side * 0.64f) + Vec3{0, 0.90f, 0};
+                Vec3 heading = target.value_or(pp + fwd * 30.0f) - missile.pos;
+                heading[1] = 0;
+                if (const float distance = length(heading); distance > 0.1f) heading = heading * (1.0f / distance);
+                missile.vel = heading * 15.0f + right * (side * 4.0f) + Vec3{0, 26.0f, 0};
+                missile.lock_target = vanquish_lock_;
+                missile.loft_time = 0;
+            }
+        }
     }
     if (fire_pad_.pressed(kPadL1)) {
-        // First gadget with charges (smoke/oil/emp/shield/mines), else boost when charged.
+        // Q assigns the EMP to the gadget control once Bond reaches the quay.
         for (GadgetKind g : {GadgetKind::Smoke, GadgetKind::Oil, GadgetKind::Emp, GadgetKind::Shield,
                              GadgetKind::Mine, GadgetKind::Boost}) {
-            if (g != GadgetKind::Boost && player_weapons_.gadget_count(g) <= 0) continue;
-            if (g == GadgetKind::Boost && player_weapons_.gadget_count(g) <= 0) continue;
-            const Vec3 at = (g == GadgetKind::Mine) ? pp - fwd * 4.0f : muzzle;
-            if (player_weapons_.fire_gadget(now, g, at, fwd, true, zones_, sfx_)) break;
+            if (player_weapons_.gadget_count(g) <= 0 || (paris_emp_available_ && g != GadgetKind::Emp)) continue;
+            const bool q_smoke = (vanquish_weapons || paris_chase_) && g == GadgetKind::Smoke;
+            if (q_smoke && hud_.smoke_time > 0.0f) break;
+            const Vec3 at = (g == GadgetKind::Mine || q_smoke) ? pp - fwd * 4.0f : muzzle;
+            const auto before = zones_.size();
+            if (!player_weapons_.fire_gadget(now, g, at, fwd, true, zones_, sfx_)) continue;
+            if (q_smoke && zones_.size() > before) {
+                hud_.smoke_time = kQSmokeDuration;
+                smoke_emit_at_ = now + 0.18f;
+            }
+            break;
         }
     }
     const bool next_weapon = fire_pad_.pressed(kPadR2) || fire_pad_.pressed(kPadRight);
     const bool prev_weapon = fire_pad_.pressed(kPadLeft);
-    const bool vanquish_weapons = level_.desc().viv == "MIS4" && session_.car() == level_.desc().player_car;
     if (vanquish_weapons && (next_weapon || prev_weapon)) {
         machine_gun_selected_ = !machine_gun_selected_;
     } else if (next_weapon) {
@@ -1201,12 +1617,13 @@ void Mission::tick_player(const PadState& pad) {
     // Other missions with independent guns keep their existing simultaneous fire.
     if ((!vanquish_weapons || machine_gun_selected_) && fire_pad_.now.held(kPadR1) && player_weapons_.spec().machine_guns)
         if (player_weapons_.fire_primary(now, muzzle, fwd, 0.02f, sfx_)) {
+            if (vanquish_weapons) ++vanquish_shots_;
             // Hitscan vs AI (120 m cone; SWeaponManager_FirePrimary/ActActor_SpawnWeapon).
             // The demo driver aims like a player would: nearest live target in range.
             float best = 120.0f;
             AiCar* hit = nullptr;
             for (AiCar& a : ai_) {
-                if (!a.driver->weapons().alive()) continue;
+                if (!a.live()) continue;
                 // The demo driver also leads helicopters; a human aims the fixed forward
                 // cone instead, which helis stay out of.
                 if (!autodrive_ && a.driver->role() == AiRole::Heli) continue;
@@ -1219,6 +1636,7 @@ void Mission::tick_player(const PadState& pad) {
                 }
             }
             if (hit) {
+                if (vanquish_weapons) ++vanquish_hits_;
                 const float dmg = 4.0f * (1.0f - best / 150.0f);
                 hit->driver->weapons().apply_damage(dmg, 0);
                 if (!hit->driver->weapons().alive()) {
@@ -1233,18 +1651,32 @@ void Mission::tick_player(const PadState& pad) {
 }
 
 void Mission::tick_ai(float now) {
+    const bool vanquish = level_.desc().viv == "MIS4";
+    const bool road_contacts = (vanquish || paris_chase_) && session_.kind() == PlayerKind::Car;
+    const float ram_distance = road_contacts ? 3.4f : 4.5f;
     const Vec3 pp = session_.player_position();
+    const bool paris_road_ai = paris_chase_ && !paris_lanes_.empty();
+    if (paris_road_ai && (paris_pursuit_distance_.empty() || ticks_ % 12 == 0))
+        update_paris_pursuit_routes(pp);
+    if (vanquish && road_contacts) retire_vanquish_traffic(pp);
     const Vec3 pv = session_.player_forward() * session_.player_speed();
     std::vector<Vec3> blockers;
     blockers.push_back(pp);
     for (const AiCar& a : ai_) {
-        if (a.driver->role() == AiRole::Heli) continue;
+        if (!a.live() || a.driver->role() == AiRole::Heli) continue;
         blockers.push_back(a.driver->position());
     }
     int n = 0;
     ram_cooldown_ -= kDt;  // once per tick (not per car)
     for (AiCar& a : ai_) {
-        if (!a.driver->weapons().alive()) continue;
+        if (!a.live()) continue;
+        if (paris_chase_ && a.roster_slot == 1) {
+            tick_paris_van(a);
+            continue;
+        }
+        // Paris roadblocks remain at their authored poses. They participate
+        // in car contacts and damage without running the suspension solver.
+        if (paris_chase_ && a.driver->role() == AiRole::Parked) continue;
         // Dormant until the player enters wake range (per-spawn AIEl wake). Helis stage
         // from their spawns the same way: scripted waves join as the player advances.
         if (!a.driver->awake(pp)) {
@@ -1252,9 +1684,19 @@ void Mission::tick_ai(float now) {
             continue;
         }
         if (a.driver->role() == AiRole::Heli) {
-            const float t = now * 0.15f + float(n) * 2.1f;
-            a.driver->set_heli_anchor(pp + Vec3{std::cos(t) * 55.0f, 22.0f, std::sin(t) * 55.0f});
-        } else if (!road_.empty() && !spine_.empty()) {
+            if (!a.flight_waypoints.empty()) {
+                const Vec3 position = a.driver->position();
+                if (length(a.flight_waypoints[a.flight_waypoint] - position) < 8.0f) {
+                    ++a.flight_waypoint;
+                    if (a.flight_waypoint == a.flight_waypoints.size())
+                        a.flight_waypoint = std::min(a.flight_loop, a.flight_waypoints.size() - 1);
+                }
+                a.driver->set_heli_anchor(a.flight_waypoints[a.flight_waypoint]);
+            } else {
+                const float t = now * 0.15f + float(n) * 2.1f;
+                a.driver->set_heli_anchor(pp + Vec3{std::cos(t) * 55.0f, 22.0f, std::sin(t) * 55.0f});
+            }
+        } else if (!paris_road_ai && a.lane_direction == 0 && !road_.empty() && !spine_.empty()) {
             // Route the AI along the walk, guarding teleport jumps (targets beyond 80 m
             // are section boundaries: keep the current node and push straight instead).
             // Monotonic route progress: search forward from the last known walk position
@@ -1285,17 +1727,22 @@ void Mission::tick_ai(float now) {
                 }
             }
         }
-        const AiEvents ev =
-            a.driver->step(pp, pv, road_, a.node, session_.collision(), blockers, projectiles_, zones_, sfx_, now);
+        std::optional<TrafficTarget> lane;
+        if (paris_road_ai && a.driver->dyn() == AiDynamics::Car && a.driver->role() != AiRole::Parked)
+            lane = paris_lane_target(a, pp);
+        else if (a.lane_direction != 0) lane = vanquish_traffic_target(a, pp);
+        const AiEvents ev = a.driver->step(pp, pv, road_, a.node, session_.collision(), blockers, projectiles_,
+                                          zones_, sfx_, now, lane ? &*lane : nullptr);
         if (ev.mg_hit) damage_player(2.0f, 0, "Machine gun fire");
         // Ram damage both ways, sharing the per-tick cooldown above.
-        if (a.driver->role() != AiRole::Heli && ram_cooldown_ <= 0) {
+        if (a.driver->role() != AiRole::Heli && ram_cooldown_ <= 0 &&
+            !(road_contacts && a.driver->dyn() == AiDynamics::Car)) {
             const float d = length(a.driver->position() - pp);
-            if (d < 4.5f) {
+            if (d < ram_distance) {
                 ram_cooldown_ = 0.5f;
                 damage_player(3.0f, 0, "Collision");
                 if (!a.driver->weapons().apply_damage(3.0f, 0)) {
-                } else if (!a.driver->weapons().alive()) {
+                } else if (!a.live()) {
                     message("Enemy destroyed!", 3.0f);
                 }
             }
@@ -1304,21 +1751,24 @@ void Mission::tick_ai(float now) {
     }
     // Car-car separation (the original resolves vehicle overlap in the contact solver;
     // without it pile-ups pin the player). Wrecks and parked cars are immovable.
+    if (road_contacts) resolve_vanquish_car_contacts();
     auto separated = [&](AiCar& a, const Vec3& q, bool anchored) {
-        if (!a.driver->weapons().alive() || a.driver->role() == AiRole::Heli) return;
+        if (!a.live() || a.driver->role() == AiRole::Heli) return;
         if (a.driver->role() == AiRole::Parked) return;
         const Vec3 d = a.driver->position() - q;
         const float dist = length(d);
         if (dist >= 4.2f || dist < 1e-3f) return;
         a.driver->nudge(d * ((4.2f - dist) / dist) * (anchored ? 1.0f : 0.5f));
     };
-    for (AiCar& a : ai_) separated(a, pp, true);  // AI out of the player
+    for (AiCar& a : ai_)
+        if (!road_contacts || a.driver->dyn() != AiDynamics::Car) separated(a, pp, true);
     for (std::size_t i = 0; i < ai_.size(); ++i)
         for (std::size_t j = i + 1; j < ai_.size(); ++j) {
             AiCar& a = ai_[i];
             AiCar& b = ai_[j];
-            if (!a.driver->weapons().alive() || !b.driver->weapons().alive()) continue;
+            if (!a.live() || !b.live()) continue;
             if (a.driver->role() == AiRole::Heli || b.driver->role() == AiRole::Heli) continue;
+            if (road_contacts && a.driver->dyn() == AiDynamics::Car && b.driver->dyn() == AiDynamics::Car) continue;
             const Vec3 d = a.driver->position() - b.driver->position();
             const float dist = length(d);
             if (dist >= 4.2f || dist < 1e-3f) continue;
@@ -1328,6 +1778,201 @@ void Mission::tick_ai(float now) {
         }
 }
 
+void Mission::retire_vanquish_traffic(const Vec3& player) {
+    const auto civilian = [](const AiCar& actor) { return actor.active && actor.lane_direction != 0; };
+    auto excess = std::ranges::count_if(ai_, civilian) - max_traffic_;
+    for (auto& actor : ai_) {
+        if (excess <= 0) break;
+        if (civilian(actor) && length(actor.driver->position() - player) > 95.0f) {
+            actor.active = false;
+            --excess;
+        }
+    }
+}
+
+void Mission::resolve_vanquish_car_contacts() {
+    auto is_car = [](const AiCar& actor) {
+        return actor.active && actor.driver->dyn() == AiDynamics::Car;
+    };
+    auto fixed = [](const AiCar& actor) {
+        return !actor.live() || actor.driver->role() == AiRole::Parked;
+    };
+    auto resolve = [](Vehicle& a, Vehicle& b, float share_a, float share_b) {
+        const auto hit = car_contact(a, b);
+        if (!hit) return 0.0f;
+        const Vec3 normal = hit->outward;
+        const float closing = std::max(0.0f, dot(b.body().velocity() - a.body().velocity(), normal));
+        const Vec3 separation = normal * (hit->depth + 0.02f);
+        const Vec3 brake = normal * closing;
+        a.resolve_car_contact(separation * share_a, brake * share_a);
+        b.resolve_car_contact(separation * -share_b, brake * -share_b);
+        return closing;
+    };
+    Vehicle& player = session_.vehicle();
+    for (AiCar& actor : ai_) {
+        if (!is_car(actor)) continue;
+        const float share = fixed(actor) ? 1.0f : 0.65f;
+        const float closing = resolve(player, actor.driver->vehicle(), share, 1.0f - share);
+        if (closing > 2.0f && ram_cooldown_ <= 0.0f) {
+            ram_cooldown_ = 0.42f;
+            sfx_.push_back({"SFX_ScrapeMetal", player.body().position(), 0.72f});
+            if (closing > 8.0f)
+                damage_player(std::min(4.0f, closing * 0.12f), 0, "Collision");
+        }
+    }
+    for (auto a = ai_.begin(); a != ai_.end(); ++a) {
+        if (!is_car(*a)) continue;
+        for (auto b = a + 1; b != ai_.end(); ++b) {
+            if (!is_car(*b) || (fixed(*a) && fixed(*b))) continue;
+            const float share = fixed(*a) ? 0.0f : fixed(*b) ? 1.0f : 0.5f;
+            resolve(a->driver->vehicle(), b->driver->vehicle(), share, 1.0f - share);
+        }
+    }
+}
+
+void Mission::set_vanquish_actor(int slot, AiRole role, bool active) {
+    const auto actor = std::ranges::find(ai_, slot, &AiCar::roster_slot);
+    if (actor == ai_.end()) return;
+    actor->active = active;
+    actor->driver->set_role(role);
+}
+
+void Mission::finish_vanquish_bridge_encounter() {
+    // The bridge transition's element 268 changes which police are present.
+    for (int slot : {2, 32}) set_vanquish_actor(slot, AiRole::Parked, false);
+    for (int slot : {15, 16, 18}) set_vanquish_actor(slot, AiRole::Parked);
+}
+
+void Mission::tick_vanquish_script(const Vec3& previous) {
+    if (ticks_ == 0) objective_ = "Rendezvous with Q at the extraction point.";
+
+    const Vec3 pos = session_.player_position();
+    const Vec3 step = pos - previous;
+    const float distance_squared = dot(step, step);
+    std::erase_if(vanquish_triggers_, [&](const Trigger& trigger) {
+        // Use a swept check for thin or brief volumes. A safety reposition
+        // only tests its destination and cannot fire events in between.
+        Vec3 nearest = pos;
+        if (distance_squared > 1e-6f && distance_squared < 25.0f) {
+            const float t = std::clamp(dot(trigger.pos - previous, step) / distance_squared, 0.0f, 1.0f);
+            nearest = previous + step * t;
+        }
+        const Vec3 offset = nearest - trigger.pos;
+        if (dot(offset, offset) > trigger.radius * trigger.radius) return false;
+        // Default difficulty's EChangeMaxTraffic events on the public road.
+        if (trigger.element == kVanquishMarketTraffic) max_traffic_ = 3;
+        if (trigger.element == kVanquishEndTraffic) max_traffic_ = 0;
+        if (trigger.element == kVanquishExtractionTrigger) begin_vanquish_extraction();
+        if (trigger.element == 239) {
+            objective_ = "Rendezvous with Q at the extraction point";
+            message("Follow the road to the bridge", 5.0f);
+        }
+        if (trigger.element == 287) {
+            objective_ = "Evade Drake's pursuing forces";
+            message(objective_, 5.0f);
+        }
+        if (trigger.element == kVanquishSmokeObjective && session_.car() == level_.desc().player_car) {
+            player_weapons_.add_gadget(GadgetKind::Smoke);
+            objective_ = "Evade local police using non-lethal means";
+            sfx_.push_back({"SFX_par_smkscrnInit", trigger.pos, 0.8f});
+            message("Use your Q-Smoke to shake pursuers", 5.0f);
+        }
+        for (const auto& cue : kVanquishActorCues) {
+            if (cue.element == trigger.element) set_vanquish_actor(cue.slot, cue.role, cue.visible);
+        }
+        const auto radio = std::ranges::find(kVanquishRadioCues, trigger.element, &VanquishRadioCue::element);
+        if (radio != std::end(kVanquishRadioCues) &&
+            std::ranges::find(played_vanquish_radio_, radio->stream) == played_vanquish_radio_.end()) {
+            played_vanquish_radio_.push_back(radio->stream);
+            sfx_.push_back({std::string(radio->stream), trigger.pos, 1.0f, true});
+        }
+        return true;
+    });
+}
+
+void Mission::tick_q_smoke() {
+    hud_.gadget_smoke = player_weapons_.gadget_count(GadgetKind::Smoke);
+    hud_.smoke_available = hud_.gadget_smoke > 0 && !paris_emp_available_;
+    if (hud_.smoke_time <= 0.0f) return;
+    hud_.smoke_time = std::max(0.0f, hud_.smoke_time - kDt);
+    if (clock_ < smoke_emit_at_) return;
+    smoke_emit_at_ = clock_ + 0.18f;
+    // Drop overlapping clouds behind the moving car so the route stays obscured
+    // after it leaves. The launch plume comes from WeaponSet::fire_gadget.
+    const Vec3 rear = session_.player_position() - session_.player_forward() * 4.0f;
+    zones_.push_back({.pos = rear, .radius = 9.0f, .life = 8.0f,
+                      .kind = GadgetKind::Smoke, .from_player = true});
+}
+
+void Mission::vanquish_smoke_hit(AiCar& actor) {
+    if (actor.smoke_evaded || actor.driver->role() != AiRole::Pursuer ||
+        std::ranges::find(kVanquishSmokeTargets, actor.roster_slot) == std::end(kVanquishSmokeTargets)) return;
+    actor.smoke_evaded = true;
+    // The original SMOKED rule switches these actors to another controller.
+    // Let the blinded car peel away instead of returning to its pursuit after the cloud clears.
+    actor.driver->set_role(AiRole::Fleeing);
+    if (hud_.bond_tokens > 0) return;
+    ++hud_.bond_tokens;
+    message("Non-Lethal Bonus", 2.4f);
+    sfx_.push_back({std::string(kVanquishBondSting), actor.driver->position(), 1.0f, true});
+}
+
+void Mission::update_vanquish_lock() {
+    const Vec3 pos = session_.player_position();
+    const Vec3 forward = session_.player_forward();
+    int best = -1;
+    float best_score = 1e9f;
+    for (std::size_t i = 0; i < ai_.size(); ++i) {
+        const AiCar& actor = ai_[i];
+        if (!actor.live()) continue;
+        const AiRole role = actor.driver->role();
+        if (!vanquish_finale_target(actor) && role != AiRole::Pursuer &&
+            (role != AiRole::Parked || actor.car != "alpine_police")) continue;
+        const Vec3 offset = actor.driver->position() - pos;
+        const float distance = length(offset);
+        const bool held = vanquish_lock_ == int(i);
+        if (distance < 0.1f || distance > (held ? 210.0f : 185.0f)) continue;
+        // Direction is a preference only. The target and the camera are independent.
+        const float score = distance + (1.0f - dot(forward, offset) / distance) * 22.0f - (held ? 18.0f : 0.0f);
+        if (score < best_score) {
+            best = int(i);
+            best_score = score;
+        }
+    }
+    vanquish_lock_ = best;
+}
+
+std::optional<Vec3> Mission::vanquish_missile_target() const {
+    if (machine_gun_selected_ || player_weapons_.selected() != SecondaryKind::Missiles ||
+        vanquish_lock_ < 0 || !ai_[std::size_t(vanquish_lock_)].live())
+        return std::nullopt;
+    return ai_[std::size_t(vanquish_lock_)].driver->position() + Vec3{0, 0.55f, 0};
+}
+
+void Mission::guide_vanquish_missile(Projectile& missile) const {
+    missile.loft_time += kDt;
+    if (missile.loft_time < 0.24f) return;
+    const float current_speed = length(missile.vel);
+    const Vec3 heading = missile.vel * (1.0f / std::max(0.1f, current_speed));
+    Vec3 desired{heading[0], missile.loft_time < 0.85f ? 0.08f : -0.20f, heading[2]};
+    float target_distance = 100.0f;
+    if (missile.lock_target >= 0) {
+        const auto& actor = ai_[std::size_t(missile.lock_target)];
+        if (actor.live()) {
+            const Vec3 aim = actor.driver->position() + Vec3{0, 0.45f, 0};
+            target_distance = length(aim - missile.pos);
+            const float lead = std::min(0.55f, target_distance / 170.0f);
+            desired = aim + actor.driver->forward() * (actor.driver->speed() * lead) - missile.pos;
+        }
+    }
+    const float desired_length = length(desired);
+    if (desired_length < 0.1f) return;
+    const Vec3 turn = heading * 0.85f + desired * (0.15f / desired_length);
+    const float speed_limit = std::clamp(target_distance * 2.7f, 34.0f, 86.0f);
+    const float speed = std::min(speed_limit, current_speed + 140.0f * kDt);
+    missile.vel = turn * (speed / length(turn));
+}
+
 void Mission::tick_weapons(float now) {
     (void)now;
     // Projectiles: homing steer, world impact, car hits, blast.
@@ -1335,13 +1980,15 @@ void Mission::tick_weapons(float now) {
         Projectile& p = projectiles_[i];
         p.life -= kDt;
         // Homing (missiles/torpedoes track the other side).
-        if (p.homing && p.life > 0) {
+        if (p.loft_time >= 0.0f && p.life > 0) {
+            guide_vanquish_missile(p);
+        } else if (p.homing && p.life > 0) {
             Vec3 target{};
             bool have = false;
             if (p.from_player) {
                 float best = 1e30f;
                 for (const AiCar& a : ai_) {
-                    if (!a.driver->weapons().alive() || a.driver->role() == AiRole::Heli) continue;
+                    if (!a.live() || a.driver->role() == AiRole::Heli) continue;
                     const float d = length(a.driver->position() - p.pos);
                     if (d < best) {
                         best = d;
@@ -1367,23 +2014,27 @@ void Mission::tick_weapons(float now) {
                 }
             }
         }
-        const Vec3 next = p.pos + p.vel * kDt;
+        Vec3 next = p.pos + p.vel * kDt;
         SegmentHit h;
         bool dead = p.life <= 0;
-        if (!dead && session_.collision().segment_hit(p.pos, next, h)) dead = true;  // world impact
+        if (!dead && session_.collision().segment_hit(p.pos, next, h)) {
+            next = h.point;
+            dead = true;
+        }
         // Car hits (2.6 m spheres).
         auto test_car = [&](const Vec3& q) { return length(q - next) < 2.6f + p.blast * 0.2f; };
         if (!dead && !p.from_player && test_car(session_.player_position())) {
             damage_player(p.damage * 0.6f, 0, "Enemy fire");  // the player gets a fair chance
             dead = true;
         }
-        if (!dead && p.from_player) {
+        if (!dead && p.from_player && (p.loft_time < 0.0f || p.loft_time >= 0.24f)) {
             for (AiCar& a : ai_) {
-                if (!a.driver->weapons().alive()) continue;
+                if (!a.live()) continue;
                 const Vec3 q = a.driver->position();
                 if (test_car(q)) {
+                    if (p.loft_time >= 0.0f) ++vanquish_hits_;
                     if (!a.driver->weapons().apply_damage(p.damage, 0)) {
-                    } else if (!a.driver->weapons().alive()) {
+                    } else if (!a.live()) {
                         message("Enemy destroyed!", 3.0f);
                         sfx_.push_back({"SFX_ExplosionTrans", q, 1.0f});
                     }
@@ -1399,7 +2050,10 @@ void Mission::tick_weapons(float now) {
                     const float d = length(q - next);
                     if (d > p.blast + 2.6f) return;
                     const float dmg = p.damage * (1.0f - d / (p.blast + 2.6f));
-                    if (player) damage_player(dmg * 0.6f, 0, "Blast");
+                    if (player) {
+                        const float scale = p.from_player && p.loft_time >= 0.0f ? 0.20f : 0.60f;
+                        damage_player(dmg * scale, 0, "Blast");
+                    }
                     else if (ai && !ai->driver->weapons().apply_damage(dmg, 0)) {
                     } else if (ai && !ai->driver->weapons().alive()) {
                         message("Enemy destroyed!", 3.0f);
@@ -1407,7 +2061,7 @@ void Mission::tick_weapons(float now) {
                 };
                 blast_car(session_.player_position(), true, nullptr);
                 for (AiCar& a : ai_) {
-                    if (a.driver->role() == AiRole::Heli) continue;
+                    if (!a.live() || a.driver->role() == AiRole::Heli) continue;
                     blast_car(a.driver->position(), false, &a);
                 }
                 sfx_.push_back({"SFX_ExplosionTrans", next, 1.0f});
@@ -1430,20 +2084,25 @@ void Mission::tick_weapons(float now) {
                 message("EMP hit! Controls failing!", 3.0f);
             }
             for (AiCar& a : ai_) {
-                if (a.driver->role() == AiRole::Heli) continue;
-                if (inside(a.driver->position()) && a.driver->weapons().alive() &&
-                    z.from_player)
+                if (!a.live() || a.driver->role() == AiRole::Heli) continue;
+                if (inside(a.driver->position()) && z.from_player) {
                     a.driver->weapons().emp_hit(4.0f);
+                    if (paris_chase_ && a.roster_slot == 1 && paris_van_disabled_at_ < 0) {
+                        paris_van_disabled_at_ = ticks_;
+                        objective_ = "Bomb van disabled";
+                        message(objective_, 3.0f);
+                    }
+                }
             }
         } else if (z.kind == GadgetKind::Mine && z.life > 0) {
             // EDropMine: detonate under the first enemy (or the player, for AI mines).
             bool boom = false;
             for (AiCar& a : ai_) {
-                if (a.driver->role() == AiRole::Heli || !a.driver->weapons().alive()) continue;
+                if (!a.live() || a.driver->role() == AiRole::Heli) continue;
                 if (z.from_player && a.driver->role() == AiRole::Traffic) continue;  // no friendly fire
                 if (inside(a.driver->position())) {
                     a.driver->weapons().apply_damage(60.0f, 0);
-                    if (!a.driver->weapons().alive()) message("Enemy destroyed!", 3.0f);
+                    if (!a.live()) message("Enemy destroyed!", 3.0f);
                     boom = true;
                     break;
                 }
@@ -1457,14 +2116,16 @@ void Mission::tick_weapons(float now) {
                 z.life = 0;
             }
         } else if (z.kind == GadgetKind::Smoke || z.kind == GadgetKind::Oil) {
-            if (inside(session_.player_position())) {
-                if (z.kind == GadgetKind::Smoke) message("In smoke!", 1.0f);
-            }
+            const bool q_smoke = z.from_player && z.kind == GadgetKind::Smoke &&
+                                 (level_.desc().viv == "MIS4" || paris_chase_);
+            if (!q_smoke && z.kind == GadgetKind::Smoke && inside(session_.player_position()))
+                message("In smoke!", 1.0f);
             for (AiCar& a : ai_) {
-                if (a.driver->role() == AiRole::Heli) continue;
+                if (!a.live() || a.driver->role() == AiRole::Heli) continue;
                 if (inside(a.driver->position())) {
                     if (z.kind == GadgetKind::Smoke) a.driver->weapons().in_smoke = true;
                     if (z.kind == GadgetKind::Oil) a.driver->weapons().in_oil = true;
+                    if (q_smoke && !paris_chase_) vanquish_smoke_hit(a);
                 }
             }
         }
@@ -1534,18 +2195,23 @@ Mission::PlayerDebug Mission::player_debug() const {
 }
 
 void Mission::tick_objectives(float now) {
-    if (state_ != MissionState::Running) return;
+    if (state_ != MissionState::Running || paris_chase_) return;
     if (level_.desc().viv == "MIS4") {
         hud_.time_remaining = std::max(0.0f, kVanquishTimeLimit - now);
+        if (ticks_ == int((kVanquishTimeLimit - 60.0f) / kDt))
+            sfx_.push_back({std::string(kVanquishHurryRadio), session_.player_position(), 1.0f, true});
         if (hud_.time_remaining <= 0.0f) {
             state_ = MissionState::Lost;
             banner_ = "MISSION FAILED - time expired";
-            return;
+            hud_.lost = true;
+            hud_.banner = banner_;
+            sfx_.push_back({std::string(kVanquishFailureRadio), session_.player_position(), 1.0f, true});
         }
+        return;
     }
     if (spine_.empty()) {
         for (const AiCar& a : ai_) {
-            if (!a.driver->weapons().alive()) continue;
+            if (!a.live()) continue;
             if (a.driver->role() == AiRole::Traffic || a.driver->role() == AiRole::Parked) continue;
             return;  // hunters remain
         }
@@ -1599,7 +2265,9 @@ void Mission::tick_objectives(float now) {
 }
 
 Mat4 Mission::ai_body_matrix(std::size_t i) const {
-    return ai_[i].driver->body_matrix();
+    const AiCar& actor = ai_[i];
+    if (const auto pose = paris_van_scene_pose(actor)) return *pose;
+    return actor.driver->body_matrix();
 }
 
 Mat4 Mission::ai_wheel_matrix(std::size_t i, int wheel) const {
@@ -1608,9 +2276,16 @@ Mat4 Mission::ai_wheel_matrix(std::size_t i, int wheel) const {
     if (a.driver->dyn() != AiDynamics::Car) return a.driver->body_matrix();
     const Vehicle& v = a.driver->vehicle();
     const WheelPose& p = v.wheels()[std::size_t(wheel)];
-    Mat4 m = mul(v.model_matrix(), translation(v.wheel_hub(std::size_t(wheel))));
-    if (wheel < 2) m = mul(m, rot_y(p.steer_angle));
-    const float spin = p.spin_phase * 6.2831853f, c = std::cos(spin), s = std::sin(spin);
+    const auto* actors = paris_intro_ && paris_intro_->active() ? &paris_intro_->actors() : nullptr;
+    const ParisIntro::Actor* staged = nullptr;
+    if (actors) {
+        const auto match = std::ranges::find(*actors, a.roster_slot, &ParisIntro::Actor::roster_slot);
+        if (match != actors->end() && match->visible) staged = &*match;
+    }
+    Mat4 m = mul(staged ? staged->pose : ai_body_matrix(i), translation(v.wheel_hub(std::size_t(wheel))));
+    if (wheel < 2 && !staged) m = mul(m, rot_y(p.steer_angle));
+    const float spin = staged ? staged->distance_travelled / v.params().wheel_radius : p.spin_phase * 6.2831853f;
+    const float c = std::cos(spin), s = std::sin(spin);
     const Mat4 rx{1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, 0, 0, 1};
     return mul(m, rx);
 }

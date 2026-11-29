@@ -61,6 +61,9 @@ struct AppConfig {
     int difficulty = 1;  // 0 Agent, 1 Secret Agent, 2 00 Agent
     // Fixed gameplay logic rate for this process; selected by --logic-hz and not persisted.
     int logic_hz = 60;
+    // Debug display preferences for the current run, retained across map transitions.
+    bool sp_debug_mission = false;
+    bool sp_debug_collision = false;
 };
 
 std::filesystem::path config_path();

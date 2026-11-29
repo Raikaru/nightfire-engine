@@ -96,7 +96,10 @@ public:
         rooms_.enable_portal_geometry(room);
         collision_.set_room_map(rooms_);
     }
-    void hide_room_overlap(std::string_view room, std::string_view overlap) { rooms_.hide_room_overlap(room, overlap); }
+    void hide_room_overlap(std::string_view room, std::string_view overlap, bool block_collision = false) {
+        rooms_.hide_room_overlap(room, overlap, block_collision);
+        if (block_collision) collision_.set_room_map(rooms_);
+    }
 
 private:
     friend class MpSeedImporter;

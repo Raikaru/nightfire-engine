@@ -74,6 +74,8 @@ public:
     bool playing() const { return playing_; }
     bool locks_player() const { return playing_ && locks_player_; }
     bool locks_drones() const { return playing_ && locks_drones_; }
+    // A linked scene can contain the release events for locks taken by the previous scene.
+    void inherit_locks(bool player_locked, bool drones_locked);
     float time() const { return time_; }  // SCRIPTINFO+160, 60 Hz frames
 
     // Advances every stream by `frames` (60 Hz frames; one 30 Hz tick = 2.0).
@@ -82,6 +84,7 @@ public:
     bool staged() const { return staged_; }
     void stage();
     void resume() { staged_ = false; }
+    void pause() { staged_ = true; }
     void set_origin(const Mat4& origin) { origin_ = origin; }
 
     // Script-camera override (`ScriptCam` + `Script_UpdateCamera`): eye and forward when a camera

@@ -89,9 +89,27 @@ void CutscenePlayer::animation_sounds(Stream& stream, float frame) {
 }
 
 void CutscenePlayer::stop() {
-    for (Stream& stream : streams_) cue_sound(stream, SoundAction::End);
+    for (Stream& stream : streams_) {
+        cue_sound(stream, SoundAction::End);
+        // Script_Free calls Script_KillStream for still-live entities too. With flag 0x10
+        // they remain at their last pose even if the stream ended without an EntityEnd.
+        if (detach_entities_ && stream.has_entity) stream.detached_entity = true;
+    }
     playing_ = false;
     if (depth_ == 0) host_->set_scriptcam(0);
+}
+
+void CutscenePlayer::inherit_locks(bool player_locked, bool drones_locked) {
+    if (!(player_locked || drones_locked) || !camera()) return;
+    for (const Stream& stream : streams_) {
+        for (const ScriptCommand& command : stream.cmds) {
+            if (command.op != std::uint8_t(CutsceneOp::Event) || command.payload.size() < 2) continue;
+            // Script_Free resumes each independently. Event 6 supplies the player spawn
+            // transform (flag 0x100) and event 7 restores the NPCs (flag 0x80).
+            locks_player_ |= player_locked && command.payload[1] == 6;
+            locks_drones_ |= drones_locked && command.payload[1] == 7;
+        }
+    }
 }
 
 void CutscenePlayer::cue_sound(Stream& stream, SoundAction action) {
@@ -310,7 +328,7 @@ void CutscenePlayer::fire(const ScriptCommand& cmd, Stream& s) {
             }
             break;
         }
-        case 7:  // flag 0x80 (NIS skip arm): nothing to present
+        case 7:  // flag 0x80: release NPCs when the scene ends
             break;
         case 8: {  // `Drone_CoderCreate` at the object: spawn a drone with 4 args
             const std::uint32_t args[4] = {arg(0), arg(1), arg(2), arg(3)};

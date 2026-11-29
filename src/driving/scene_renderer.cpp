@@ -64,10 +64,28 @@ uniform int u_lamp_count;
 uniform vec3 u_lamps[12];
 uniform vec3 u_sled, u_sled_dir;
 uniform bool u_lamp_glow;
+uniform bool u_night;
+uniform int u_street_lamp_count;
+uniform vec4 u_street_lamps[24];   // xyz: source, w: radius squared
+uniform vec3 u_street_colours[24];
+uniform vec4 u_glare_halo, u_glare_spike; // rgb: additive tint, w: size within the billboard
 out vec4 o_color;
 void main() {
     if (u_lamp_glow) {
         vec2 p = v_uv * 2.0 - 1.0;
+        if (u_night) {
+            vec2 hp = p / max(u_glare_halo.w, 0.01);
+            vec2 sp = p / max(u_glare_spike.w, 0.01);
+            float halo = exp(-4.7 * dot(hp, hp)) * (1.0 - smoothstep(0.66, 1.0, dot(hp, hp)));
+            // Compact PS2-style star streaks at the socket, behind nearby geometry.
+            vec2 diagonals = vec2(sp.x + sp.y, sp.x - sp.y) * 0.707107;
+            float spike = exp(-60.0 * min(abs(diagonals.x), abs(diagonals.y))) * exp(-4.4 * dot(sp, sp));
+            float core = exp(-240.0 * dot(p, p));
+            float visibility = 1.0 - smoothstep(68.0, 205.0, v_depth);
+            o_color = vec4(1.0 * u_glare_halo.rgb * halo + u_glare_spike.rgb * (1.7 * spike) +
+                           vec3(1.0, 0.92, 0.69) * core, visibility);
+            return;
+        }
         float r2 = dot(p, p);
         float halo = exp(-4.8 * r2) * (1.0 - smoothstep(0.6, 1.0, r2));
         float core = exp(-75.0 * r2);
@@ -83,29 +101,46 @@ void main() {
     if (u_light_enabled) {
         vec3 normal = normalize(cross(dFdx(v_world), dFdy(v_world)));
         if (dot(normal, u_eye - v_world) < 0.0) normal = -normal;
-        lighting = lighting * 0.87 + u_key_colour * max(dot(normal, u_key_dir), 0.0);
-        for (int i = 0; i < u_lamp_count; ++i) {
-            vec3 offset = u_lamps[i] - v_world;
-            float d = length(offset);
-            float falloff = 1.0 - smoothstep(2.0, 17.0, d);
-            lighting += vec3(0.70, 0.49, 0.25) * falloff *
-                        (0.18 + 0.82 * max(dot(normal, offset / max(d, 0.01)), 0.0));
+        lighting = lighting * (u_night ? vec3(0.60, 0.64, 0.73) : vec3(0.87)) +
+                   u_key_colour * max(dot(normal, u_key_dir), 0.0);
+        if (u_night) {
+            vec3 spill = vec3(0.0);
+            for (int i = 0; i < u_street_lamp_count; ++i) {
+                vec3 offset = u_street_lamps[i].xyz - v_world;
+                float d2 = dot(offset, offset);
+                if (d2 >= u_street_lamps[i].w) continue;
+                float t = d2 / u_street_lamps[i].w;
+                float falloff = (1.0 - t) * (1.0 - t);
+                float facing = max(dot(normal, offset * inversesqrt(max(d2, 0.001))), 0.0);
+                spill += u_street_colours[i] * falloff * (0.08 + 0.92 * facing);
+            }
+            // Multi-arm bridge fixtures overlap. Compress their combined exposure,
+            // preserving the warm texture of the deck and masonry beneath them.
+            lighting += spill / (1.0 + 0.28 * spill);
+        } else {
+            for (int i = 0; i < u_lamp_count; ++i) {
+                vec3 offset = u_lamps[i] - v_world;
+                float d = length(offset);
+                float falloff = 1.0 - smoothstep(2.0, 17.0, d);
+                lighting += vec3(0.70, 0.49, 0.25) * falloff *
+                            (0.18 + 0.82 * max(dot(normal, offset / max(d, 0.01)), 0.0));
+            }
+            vec3 headlamp = u_sled + 1.45 * u_sled_dir + vec3(0.0, 0.8, 0.0);
+            vec3 beam = v_world - headlamp;
+            float distance_to_sled = length(beam);
+            vec3 to_surface = beam / max(distance_to_sled, 0.01);
+            vec3 lamp_dir = normalize(u_sled_dir - vec3(0.0, 0.20, 0.0));
+            float cone = smoothstep(0.89, 0.98, dot(to_surface, lamp_dir));
+            float throw_light = max(1.0 - distance_to_sled / 32.0, 0.0);
+            lighting += vec3(0.40, 0.49, 0.66) * cone * throw_light *
+                        (0.46 + 0.54 * max(dot(normal, -to_surface), 0.0));
+            vec3 offset = v_world - u_sled;
+            vec3 sled_right = cross(vec3(0.0, 1.0, 0.0), u_sled_dir);
+            vec2 footprint = vec2(dot(offset, sled_right) / 1.4, dot(offset, u_sled_dir) / 2.5);
+            float shadow = (1.0 - smoothstep(0.20, 1.0, dot(footprint, footprint))) *
+                           (1.0 - smoothstep(0.18, 0.85, abs(offset.y + 0.35)));
+            lighting *= 1.0 - 0.40 * shadow * max(normal.y, 0.0);
         }
-        vec3 headlamp = u_sled + 1.45 * u_sled_dir + vec3(0.0, 0.8, 0.0);
-        vec3 beam = v_world - headlamp;
-        float distance_to_sled = length(beam);
-        vec3 to_surface = beam / max(distance_to_sled, 0.01);
-        vec3 lamp_dir = normalize(u_sled_dir - vec3(0.0, 0.20, 0.0));
-        float cone = smoothstep(0.89, 0.98, dot(to_surface, lamp_dir));
-        float throw_light = max(1.0 - distance_to_sled / 32.0, 0.0);
-        lighting += vec3(0.40, 0.49, 0.66) * cone * throw_light *
-                    (0.46 + 0.54 * max(dot(normal, -to_surface), 0.0));
-        vec3 offset = v_world - u_sled;
-        vec3 sled_right = cross(vec3(0.0, 1.0, 0.0), u_sled_dir);
-        vec2 footprint = vec2(dot(offset, sled_right) / 1.4, dot(offset, u_sled_dir) / 2.5);
-        float shadow = (1.0 - smoothstep(0.20, 1.0, dot(footprint, footprint))) *
-                       (1.0 - smoothstep(0.18, 0.85, abs(offset.y + 0.35)));
-        lighting *= 1.0 - 0.40 * shadow * max(normal.y, 0.0);
     }
     vec3 lit = t.rgb * lighting;
     if (u_light_enabled) lit /= 1.0 + max(lit - 0.82, 0.0) * 0.8;
@@ -134,6 +169,12 @@ SceneRenderer::SceneRenderer(const std::vector<SshFile>& shapes) : level_shapes_
     u_lamp_glow_ = glGetUniformLocation(program_, "u_lamp_glow");
     u_sled_ = glGetUniformLocation(program_, "u_sled");
     u_sled_dir_ = glGetUniformLocation(program_, "u_sled_dir");
+    u_night_ = glGetUniformLocation(program_, "u_night");
+    u_street_lamp_count_ = glGetUniformLocation(program_, "u_street_lamp_count");
+    u_street_lamps_ = glGetUniformLocation(program_, "u_street_lamps[0]");
+    u_street_colours_ = glGetUniformLocation(program_, "u_street_colours[0]");
+    u_glare_halo_ = glGetUniformLocation(program_, "u_glare_halo");
+    u_glare_spike_ = glGetUniformLocation(program_, "u_glare_spike");
     for (std::size_t i = 0; i < u_lamps_.size(); ++i)
         u_lamps_[i] = glGetUniformLocation(program_, ("u_lamps[" + std::to_string(i) + "]").c_str());
     glUseProgram(program_);
@@ -201,6 +242,36 @@ void SceneRenderer::set_view_lights(const Vec3& eye, std::span<const Vec3> lamps
     }
 }
 
+void SceneRenderer::set_street_lights(const Vec3& eye, const Vec3& target, std::span<const TrackLamp> lamps) {
+    const Vec3 aim = target - eye;
+    const Vec3 forward = aim * (1.0f / std::max(length(aim), 0.001f));
+    const auto priority = [&](const TrackLamp& lamp) {
+        const Vec3 offset = lamp.position - eye;
+        const float d = length(offset);
+        const float view = dot(offset, forward) / std::max(d, 0.001f);
+        // Keep lights near the scoped surface as well as lights immediately by the camera.
+        return std::max(d - lamp.radius, 0.0f) * (view >= 0.0f ? 1.4f - 0.68f * view : 2.0f);
+    };
+    const auto end = std::partial_sort_copy(lamps.begin(), lamps.end(), street_lamps_.begin(), street_lamps_.end(),
+                                           [&](const TrackLamp& a, const TrackLamp& b) { return priority(a) < priority(b); });
+    street_lamp_count_ = std::size_t(end - street_lamps_.begin());
+    std::array<std::array<float, 4>, kStreetLampLimit> sources{};
+    std::array<Vec3, kStreetLampLimit> colours{};
+    for (std::size_t i = 0; i < street_lamp_count_; ++i) {
+        const auto& lamp = street_lamps_[i];
+        sources[i] = {lamp.position[0], lamp.position[1], lamp.position[2], lamp.radius * lamp.radius};
+        colours[i] = lamp.colour;
+    }
+    glUseProgram(program_);
+    glUniform1i(u_night_, 1);
+    glUniform3f(u_eye_, eye[0], eye[1], eye[2]);
+    glUniform1i(u_street_lamp_count_, int(street_lamp_count_));
+    if (street_lamp_count_ != 0) {
+        glUniform4fv(u_street_lamps_, GLsizei(street_lamp_count_), sources[0].data());
+        glUniform3fv(u_street_colours_, GLsizei(street_lamp_count_), colours[0].data());
+    }
+}
+
 GLuint SceneRenderer::texture_for(const std::string& shape, const std::vector<const SshFile*>& pools) {
     if (shape.empty()) return white_;
     std::vector<const SshFile*> all = pools;
@@ -263,9 +334,47 @@ void SceneRenderer::draw_sky(Handle h, const Mat4& view_projection, const Vec3& 
     glClear(GL_DEPTH_BUFFER_BIT);
 }
 
+void SceneRenderer::upload_track_props(std::span<const TrackSmackable> props) {
+    track_props_.reserve(props.size());
+    for (const auto& source : props) {
+        auto& prop = track_props_.emplace_back(Prop{{upload(source.intact.mesh), source.intact.pose}, {}, source.glass});
+        for (const auto& piece : source.debris) prop.debris.push_back({upload(piece.mesh), piece.pose});
+        if (prop.debris.empty() && !prop.glass) prop.debris.push_back(prop.intact);
+    }
+}
+
+void SceneRenderer::draw_track_props(const Mat4& view_projection, std::span<const TrackPropImpact> impacts) const {
+    for (std::size_t i = 0; i < track_props_.size(); ++i) {
+        const auto& prop = track_props_[i];
+        const auto& impact = impacts[i];
+        if (impact.age < 0) {
+            draw(prop.intact.mesh, view_projection, prop.intact.pose);
+            continue;
+        }
+        if (impact.age >= 1.45f) continue;
+        const float drift = (1.0f - std::exp(-2.7f * impact.age)) / 2.7f;
+        const Vec3 lateral = cross(Vec3{0, 1, 0}, impact.direction);
+        for (std::size_t j = 0; j < prop.debris.size(); ++j) {
+            const auto& piece = prop.debris[j];
+            const float spread = float((i * 3 + j * 13) % 11) / 5.0f - 1.0f;
+            const float speed = std::clamp(impact.speed * 0.42f, 2.5f, 16.0f);
+            const Vec3 slide = (impact.direction * speed + lateral * (spread * 6.0f)) * drift;
+            const float lift = std::max(-0.35f, impact.age * (3.0f + spread) - 4.9f * impact.age * impact.age);
+            const float angle = impact.age * (3.0f + spread * 2.3f);
+            const float sn = std::sin(0.5f * angle);
+            Mat4 pose = piece.pose;
+            const Vec3 origin{pose[12], pose[13], pose[14]};
+            pose[12] = pose[13] = pose[14] = 0;
+            const Mat4 spin = quat_trans_to_mat({sn * lateral[0], 0, sn * lateral[2], std::cos(0.5f * angle)},
+                                                origin + slide + Vec3{0, lift, 0});
+            draw(piece.mesh, view_projection, mul(spin, pose));
+        }
+    }
+}
+
 void SceneRenderer::draw_lamp_glows(const Mat4& view_projection, const Vec3& eye, const Vec3& target,
                                     const Vec3& up) const {
-    if (!lighting_ || lamp_count_ == 0) return;
+    if (!lighting_ || (lamp_count_ == 0 && street_lamp_count_ == 0)) return;
     const Mat4 view = drive_view_matrix(eye, target, up);
     const Vec3 right{view[0], view[4], view[8]};
     const Vec3 vertical{view[1], view[5], view[9]};
@@ -277,18 +386,27 @@ void SceneRenderer::draw_lamp_glows(const Mat4& view_projection, const Vec3& eye
     glBlendFunc(GL_SRC_ALPHA, GL_ONE);
     glDepthMask(GL_FALSE);
     glBindVertexArray(quad.vao);
-    for (std::size_t i = 0; i < lamp_count_; ++i) {
-        const auto& lamp = closest_lamps_[i];
+    const auto draw_glow = [&](const Vec3& lamp, float radius, float cutoff) {
         const float distance = length(lamp - eye);
-        if (distance >= 125.0f || distance < 0.4f) continue;
+        if (distance >= cutoff || distance < 0.4f || radius <= 0.0f) return;
         const Vec3 center = lamp + (eye - lamp) * (0.13f / distance);
-        constexpr float radius = 1.1f;
         const Vec3 x = right * radius, y = vertical * radius;
         const Mat4 panel{x[0], x[1], x[2], 0, y[0], y[1], y[2], 0, 0, 0, 1, 0,
                          center[0], center[1], center[2], 1};
         const Mat4 mvp = mul(view_projection, panel);
         glUniformMatrix4fv(u_mvp_, 1, GL_FALSE, mvp.data());
         glDrawElements(GL_TRIANGLES, quad.count, GL_UNSIGNED_INT, nullptr);
+    };
+    for (std::size_t i = 0; i < lamp_count_; ++i) draw_glow(closest_lamps_[i], 1.1f, 125.0f);
+    for (std::size_t i = 0; i < street_lamp_count_; ++i) {
+        const auto& lamp = street_lamps_[i];
+        const float size = std::max(lamp.halo_size, lamp.spike_size);
+        if (size <= 0.0f) continue;
+        const auto& halo = lamp.halo_colour;
+        const auto& spike = lamp.spike_colour;
+        glUniform4f(u_glare_halo_, halo[0], halo[1], halo[2], lamp.halo_size / size);
+        glUniform4f(u_glare_spike_, spike[0], spike[1], spike[2], lamp.spike_size / size);
+        draw_glow(lamp.position, size * 0.88f, 205.0f);
     }
     glUniform1i(u_lamp_glow_, 0);
     glDepthMask(GL_TRUE);

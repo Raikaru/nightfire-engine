@@ -51,7 +51,7 @@ public:
     // Opt in rooms whose overlapping geometry needs portal selection. Other rooms retain
     // the existing bounds-based behavior until their room links have been checked.
     void enable_portal_geometry(std::string_view room);
-    void hide_room_overlap(std::string_view room, std::string_view overlap);
+    void hide_room_overlap(std::string_view room, std::string_view overlap, bool block_collision = false);
     std::vector<std::size_t> blocked_geometry(const CollisionWorld& world, const Vec3& from,
                                               const Vec3& to, float radius, int tracked_room = kNone) const;
     std::vector<std::size_t> hidden_geometry(const CollisionWorld& world, const Vec3& eye, const Mat4& vp,
@@ -78,11 +78,12 @@ private:
         float water;
         bool portal_geometry = false;
         std::optional<std::size_t> hidden_overlap;
+        bool block_overlap_collision = false;
         std::vector<std::size_t> linked_geometry;
         std::vector<Portal> portals;   // in the order Cel_ObjectLeftCel visits them (last built first)
     };
     bool crosses_portal(const Portal& portal, const Vec3& from, const Vec3& to) const;
-    int portal_geometry_room(const CollisionWorld& world, const Vec3& p, int tracked_room) const;
+    int geometry_room(const CollisionWorld& world, const Vec3& p, int tracked_room, bool collision) const;
     std::vector<std::size_t> omitted_placements(const std::vector<bool>& reached) const;
 
     std::vector<Room> rooms_;   // file order; the original's cel list is walked from the back

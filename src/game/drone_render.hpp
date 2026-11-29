@@ -2,16 +2,17 @@
 
 // DroneRenderer: draws every drone with CharacterRenderer (header-only so nf_game keeps no GL dependency).
 // The model matrix uses the drone's root position, with +z forward.
-// A weapon skin (DroneLook::weapon_model_hash) is attached at the hand datum (DroneLook::hand_datum)
-// through CharacterInstance::datum_world, as AnimDatumSetEntity does.
+// The held third-person weapon follows the animated hand, as AnimDatumSetEntity does.
 
 #include <algorithm>
 #include <cmath>
 #include <functional>
-#include <unordered_map>
+#include <optional>
+#include <span>
 #include <vector>
 
 #include "game/drone_system.hpp"
+#include "game/drone_weap.hpp"
 #include "render/character_renderer.hpp"
 
 namespace nf::drone {
@@ -36,7 +37,7 @@ public:
         float yaw = 0.0f;
     };
 
-    explicit DroneRenderer(CharacterBank& bank) : bank_(bank), chars_(bank) {}
+    explicit DroneRenderer(CharacterBank& bank) : chars_(bank) {}
 
     RenderPose interpolated_pose(const Drone& d, float alpha) const {
         alpha = std::clamp(alpha, 0.0f, 1.0f);
@@ -68,26 +69,23 @@ public:
             CharacterLighting light = lighting ? lighting(pose.origin) : CharacterLighting{};
             const float k = std::max(0.15f, d.fade);   // fading corpses darken (no alpha pass in CharacterRenderer)
             for (float& component : light.tint) component *= k;
-            chars_.draw(cam, aspect, d.character->skin(), d.character->palette(), model, 0, d.character->facial(), light);
-            if (d.look.weapon_model_hash != 0 && d.look.hand_datum >= 0) {
-                const SkinDef* ws = bank_.skin(d.look.weapon_model_hash);
-                if (!ws) continue;
-                auto it = weapon_palettes_.find(ws->hash);
-                if (it == weapon_palettes_.end()) {
-                    const Skeleton* sk = bank_.skeleton(std::uint16_t(ws->skeleton));
-                    if (!sk) continue;
-                    it = weapon_palettes_.emplace(ws->hash, bind_palette(*ws, *sk)).first;
-                }
-                const Mat4 hand = d.character->datum_world(d.look.hand_datum);
-                chars_.draw(cam, aspect, *ws, it->second, mul(model, hand), 0, {}, light);
+            const auto weapon = weap::held_weapon(d);
+            std::optional<CharacterAttachment> sword;
+            // DroneAnim_EventFunc moves the sword between the left hand (40)
+            // and the sheath (100), alongside the right-hand firearm.
+            if (d.dtype == kDtypeNinja) {
+                const int datum = d.ninja_sword_drawn ? 40 : 100;
+                if (d.character->skin().find_datum(datum))
+                    sword = CharacterAttachment{0x02000312, d.character->datum_world(datum)};
             }
+            chars_.draw(cam, aspect, d.character->skin(), d.character->palette(), model, 0, d.character->facial(),
+                        light, 0, weapon ? weapon->model_hash : 0u, weapon ? weapon->transform : Mat4{}, false,
+                        sword ? std::span<const CharacterAttachment>(&*sword, 1) : std::span<const CharacterAttachment>{});
         }
     }
 
 private:
-    CharacterBank& bank_;
     CharacterRenderer chars_;
-    std::unordered_map<std::uint32_t, Palette> weapon_palettes_;
     std::vector<Pose> previous_;
 };
 

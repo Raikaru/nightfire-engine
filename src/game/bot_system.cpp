@@ -904,8 +904,7 @@ void BotSystem::drop_weapon(drone::Drone& d) {
             const WeaponDef& weapon = table.weapon(weapon_id);
             if (weapon.pickup_celglist != 0) {
                 const Vec3 pos = drone::weap::drop_position(d, weapon.drop_bone);
-                const float scale = game_rng().frand(0.5f) + (weapon.clip_size >= 10 ? 0.25f : 0.5f);
-                const int rounds = int(std::lrintf(float(weapon.clip_size) * scale));
+                const int rounds = drone::weap::drop_rounds(weapon);
                 bool added = impl_->cfg.arena->drop_weapon(pos, weapon_id, rounds);
 
                 // DroneWeap_DropWeapon also drops hidden item 27 for a weapon with base id 0x1A.

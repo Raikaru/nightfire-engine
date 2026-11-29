@@ -37,8 +37,8 @@ Drone* sp_drone_by_id(Drone& d, int id);
 // scared clip and escalate to CivilianScared (msg flow of NDrone2_DSTATE_Civilian 0x15d118).
 void civilian_scare(Drone& d);
 
-// Hostage-killer pairing: the killer drone paired with this hostage (Drone+0x2b0), if live.
-Drone* hostage_killer_of(Drone& d);
+// The live drone on the other side of a hostage pairing (Drone+0x2b0).
+Drone* hostage_partner(Drone& d);
 // Test hook mirroring what the level scripts do when they fire a drone's start channel (and the
 // Drone_EnableAll 0x1383e8 effect): a drone sitting in WaitSwitch is enabled and resumes with its
 // initial state (TruckDriverInit for DTYPE 0x17, PlayScript when it has a script). Headless verification

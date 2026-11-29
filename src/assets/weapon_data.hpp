@@ -34,7 +34,7 @@ struct WeaponDef {
     std::uint32_t fire_interval = 0;   // +64 frames
     std::uint16_t fire_delay = 0;      // +68 frames after the fire anim starts before the bullet spawns
     std::uint32_t muzzle_script = 0;   // +72
-    std::uint8_t drop_bone = 0xFF;     // +80 animation bone used by AnimDatumGetWeaponInfo/AnimGetBoneWorldTrans
+    std::uint8_t drop_bone = 0xFF;     // +80 drop bone / third-person grip datum ID (AnimDatumGetWeaponInfo)
     std::uint8_t flash_b = 0, flash_g = 0, flash_r = 0;   // +84,+85,+86 muzzle light colour
     std::uint32_t projectile_gfx = 0;  // +92
     std::uint32_t fire_sound = 0;      // +96 SFX id of the shot as heard by other players / from drones (SFX_WEAPON_DRONE_*_SHOT)
@@ -44,7 +44,7 @@ struct WeaponDef {
     std::int16_t trail_length = 0;     // +118
     std::uint8_t casing_speed = 0;     // +120
     std::uint32_t datum0_gfx = 0;      // +124
-    std::uint32_t pickup_celglist = 0; // +128
+    std::uint32_t pickup_celglist = 0; // +128 third-person mesh for pickups and held NPC weapons
     float zoom_max = 1.0f;             // +136
     std::uint8_t ammo_type = 0;        // +144 index into ammo_data / the ammo pool (0 = infinite)
     std::uint8_t rounds_per_shot = 0;  // +145

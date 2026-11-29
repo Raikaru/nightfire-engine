@@ -5,10 +5,11 @@
 #include <vector>
 
 #include "assets/anim.hpp"
-#include "driving/alpine_checkpoint.hpp"
+#include "driving/driving_checkpoint.hpp"
 #include "driving/car_weapons.hpp"
 #include "driving/drive_session.hpp"
 #include "driving/mission_data.hpp"
+#include "driving/scene_path.hpp"
 
 namespace nf::driving {
 
@@ -86,7 +87,7 @@ public:
     bool chalet_rail_broken(std::size_t rail) const { return chalet_rail_at_[rail] >= 0; }
 
     AlpineEscape(DriveSession& session, const CarpFile& carp, const MissionData& data, const TrackRenderExtras& extras,
-                 AlpineCheckpoint checkpoint = AlpineCheckpoint::Garage);
+                 DrivingCheckpoint checkpoint = DrivingCheckpoint::Garage);
 
     // Returns incoming damage this tick. Sound events use the common driving mixer.
     float tick(const PadState& pad, DriveSession& session, std::vector<SoundEvent>& sounds);
@@ -157,16 +158,7 @@ private:
         CaveJump, TrailEnd
     };
 
-    struct ScenePath {
-        struct PositionKey { float frame; Vec3 value; };
-        struct RotationKey { float frame; nf::Quat value; };
-        std::vector<PositionKey> positions;
-        std::vector<RotationKey> rotations;
-        static ScenePath load(const CarpFile& carp, std::string_view name);
-        Mat4 pose(float frame) const;
-        float end_frame() const { return positions.back().frame; }
-    };
-    void start_at(DriveSession& session, AlpineCheckpoint checkpoint);
+    void start_at(DriveSession& session, DrivingCheckpoint checkpoint);
     void begin_chalet_chase(std::size_t route_point);
     void advance_bridge(DriveSession& session);
     void advance_chalet(DriveSession& session);

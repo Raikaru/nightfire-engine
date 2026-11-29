@@ -447,7 +447,7 @@ void Player::collision_setup(FrameTiming timing) {
                             unsigned& pick, std::size_t& ignore) const {
      radius = 0.55f;
      if (substate == SubState::Dead || substate == SubState::DeadInWater) radius = std::min(h, 0.55f);
-     pick = 0;
+     pick = params_.health.damage.mode == GameMode::SinglePlayer ? pick::kIgnoreMaterials0D0E : 0;
      ignore = SIZE_MAX;
      if (substate == SubState::Crouch) {
          a = {base[0], base[1] + (0.1f - (h - 0.55f)), base[2]};
@@ -460,7 +460,7 @@ void Player::collision_setup(FrameTiming timing) {
          a = {base[0], base[1] + 0.275f, base[2]};
          b = {base[0], base[1] + (2.1f - h), base[2]};
          if (rope_.wire) ignore = rope_.wire->placement;
-         if (substate == SubState::Zipline) pick = 0x1C0;
+         if (substate == SubState::Zipline) pick |= 0x1C0;
      } else {
          const Vec3 up = orientation()[1];   // Mat_GetUp: the capsule follows a tilted (zero-G) body
          a = base + up * 0.275f;
@@ -493,7 +493,8 @@ void Player::resolve_collisions(const CollisionWorld& world) {
         return;
     }
     const Vec3 up = orientation()[1];
-    FeetResult feet = world.feet_on_point(pos, result.b, up, stand_height, result.contact);
+    FeetResult feet = world.feet_on_point(pos, result.b, up, stand_height, result.contact,
+                                         q.pick & pick::kIgnoreMaterials0D0E);
     if (const auto* moving = object_world_ ? object_world_->moving_meshes() : nullptr) {
         auto platform = moving->feet_on_point(pos, result.b, up, stand_height, result.contact);
         if (platform.ground && (!feet.ground || platform.ground->dist < feet.ground->dist)) feet = platform;
@@ -593,7 +594,9 @@ void Player::stand_at(const Vec3& position, float new_yaw, const CollisionWorld&
     water.surfaced = true;
     // build_PointOnFloor from 0.1 above the marker (range 3), then 1.1 above the floor.
     const Vec3 probe = {position[0], position[1] + 0.1f, position[2]};
-    if (auto floor = world.point_on_floor(probe, 3.0f)) pos[1] = (*floor)[1] + 1.1f;
+    const unsigned floor_pick =
+        params_.health.damage.mode == GameMode::SinglePlayer ? pick::kIgnoreMaterials0D0E : 0;
+    if (auto floor = world.point_on_floor(probe, 3.0f, {0, -1, 0}, floor_pick)) pos[1] = (*floor)[1] + 1.1f;
     settled_pos = prev_pos_ = pos;
     water.room = rooms ? rooms->find(pos, world) : RoomMap::kNone;   // build_LinkToRoom
     water.room_from = pos;

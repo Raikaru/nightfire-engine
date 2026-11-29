@@ -87,12 +87,22 @@ void set_key(AppConfig& c, const std::string& key, const std::string& value) {
 bool load_config(const std::filesystem::path& path, AppConfig& cfg) {
     std::ifstream in(path);
     if (!in) return false;
+    bool old_driving_gadget = false, old_driving_look_back = false;
     std::string line;
     while (std::getline(in, line)) {
         if (const auto hash = line.find('#'); hash != std::string::npos) line.resize(hash);
         const auto eq = line.find('=');
         if (eq == std::string::npos) continue;
-        set_key(cfg, line.substr(0, eq), line.substr(eq + 1));
+        const std::string key = line.substr(0, eq), value = line.substr(eq + 1);
+        if (key == "bind_driving_l1") old_driving_gadget = value == "Mouse Right,G";
+        if (key == "bind_driving_l2") old_driving_look_back = value == "Q";
+        set_key(cfg, key, value);
+    }
+    // Older builds wrote every default binding to disk, so Q otherwise stays
+    // on look-back across an upgrade. Preserve any personalized pair.
+    if (old_driving_gadget && old_driving_look_back) {
+        input_bindings().set("bind_driving_l1", "Q,Mouse Right,G");
+        input_bindings().set("bind_driving_l2", "V");
     }
     return true;
 }

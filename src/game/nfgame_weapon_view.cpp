@@ -7,7 +7,7 @@ using namespace gl;
 WeaponView::WeaponView(CharacterBank& bank, CharacterRenderer& chars) : bank_(bank), chars_(chars) {}
 
 Vec3 WeaponView::draw(const Camera& cam, float aspect, const ViewModel& vm, const WeaponDef& def,
-                      const CharacterLighting& light, const CollisionWorld* collision) {
+                      const CharacterLighting& light, const CollisionWorld* collision, bool use_level_ambient) {
     if (!vm.visible || !vm.skin || !vm.anim) return {0, 0, 0};
     const Vec3 f = cam.forward(), r = cam.right(), right{-r[0], -r[1], -r[2]}, u = cross(r, f);
     const Vec3 gun = {cam.eye[0] + right[0] * vm.offset[0] + u[0] * vm.offset[1] + f[0] * vm.offset[2],
@@ -19,8 +19,9 @@ Vec3 WeaponView::draw(const Camera& cam, float aspect, const ViewModel& vm, cons
     const Mat4 model = {x[0], x[1], x[2], 0, y[0], y[1], y[2], 0, z[0], z[1], z[2], 0, gun[0], gun[1], gun[2], 1};
     // First-person arms use the viewer's cel ambient (the VU1 lit path treats 0x80 as unit intensity).
     CharacterLighting view_light = light;
-    if (const auto ambient = bank_.ambient_at(cam.eye)) {
-        view_light.tint = {float((*ambient)[0]) / 255.0f, float((*ambient)[1]) / 255.0f, float((*ambient)[2]) / 255.0f};
+    if (use_level_ambient) {
+        if (const auto ambient = bank_.ambient_at(cam.eye))
+            view_light.tint = {float((*ambient)[0]) / 255.0f, float((*ambient)[1]) / 255.0f, float((*ambient)[2]) / 255.0f};
     }
     chars_.draw(cam, aspect, *vm.skin, vm.anim->palette(), model, vm.sleeve, vm.anim->facial(), view_light,
                 vm.datum0_part, vm.datum0_entity,

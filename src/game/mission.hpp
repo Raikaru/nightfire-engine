@@ -96,6 +96,8 @@ public:
         std::uint32_t label = 0;
         int frames = 180;
         int type = 2;
+        std::uint32_t arg_label = 0;
+        int count = 0;
     };
     struct Music {
         int event = 0, value = 0;
@@ -183,12 +185,14 @@ public:
 private:
     void monitor_objectives();
     void update_state(FrameTiming timing);
-    CutscenePlayer* play_script(std::uint32_t hash, bool stage = false);
+    CutscenePlayer* play_script(std::uint32_t hash, bool stage = false, const Mat4& origin = identity());
     void start_ready_scripts(World& world);
     void apply_script_locks(World& world);
     void finish_cutscene(World& world, CutscenePlayer& scene, FrameTiming timing);
     void update_moving_geometry(World& world);
     void update_script_models(World& world, const WeaponEvents& events);
+    void update_ceiling_guns(World& world, float frames);
+    void drop_drone_weapon(drone::Drone& drone);
     void update_escape_copter(World& world, const WeaponEvents& events, FrameTiming timing);
 
     Level& level_;
@@ -226,6 +230,22 @@ private:
     std::optional<std::size_t> gondola_floor_handle_;
     CollisionWorld* moving_geometry_ = nullptr;
     std::vector<Placement> script_models_;
+    struct CeilingGun {
+        std::size_t placement = 0;
+        std::uint16_t wake_channel = 0;
+        std::uint16_t stop_channel = 0;
+        std::array<std::unique_ptr<CutscenePlayer>, 2> tracks;
+        enum class State { Hidden, Deploying, Scanning, Tracking, Retracting };
+        State state = State::Hidden;
+        float pose_frame = 0;
+        float scan_frames = 0;
+        float lost_frames = 0;
+        float shot_cooldown = 0;
+        float muzzle_flash = 0;
+        Vec3 aim{};
+    };
+    std::vector<CeilingGun> ceiling_guns_;
+    bool ceiling_guns_loaded_ = false;
     struct ScriptCollider {
         std::size_t handle;
         bool active = false;

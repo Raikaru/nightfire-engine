@@ -275,20 +275,53 @@ bool ready2fire(Drone& d) {
 }
 
 // ---- firing ---------------------------------------------------------------------------------------------------------
-Vec3 muzzle_position(const Drone& d) {
-    // AnimDatumGetWeaponInfo: the held weapon's datum. Skins without datums (MP characters) use the right hand
-    // height of the torso.
-    if (d.character && d.look.hand_datum >= 0 &&
-        std::size_t(d.look.hand_datum) < d.character->skin().datums.size()) {
-        const Mat4 m = d.character->datum_world(d.look.hand_datum);
-        const float s = std::sin(d.yaw), c = std::cos(d.yaw);
-        const Vec3 o{m[12], m[13], m[14]};
-        return d.pos + Vec3{o[0] * c + o[2] * s, o[1], -o[0] * s + o[2] * c};
+std::optional<HeldWeapon> held_weapon(const Drone& d) {
+    if (!d.character || d.weapon_dropped) return std::nullopt;
+    const WeaponDef* weapon = weapon_def(d);
+    if (!weapon || weapon->pickup_celglist == 0 || weapon->pickup_celglist == 0xFFFFFFFFu) return std::nullopt;
+
+    // AnimObjectDraw -> AnimDatumGetWeaponInfo binds the third-person model
+    // at the weapon's datum ID in the animated palette.
+    const int id = weapon->drop_bone == 0xFF ? 0 : weapon->drop_bone;
+    const SkinDef& skin = d.character->skin();
+    const Datum* grip = skin.find_datum(id);
+    if (!grip) {
+        // Many guard skins omit weapon datums. The shared combat skin in
+        // their level carries the same hand rig and authored grip offsets.
+        const auto& bank = d.sys->bank();
+        const SkinDef* shared = bank.skin(0x05000007);
+        const Skeleton* rig = bank.skeleton(skin.skeleton);
+        const Skeleton* shared_rig = shared ? bank.skeleton(shared->skeleton) : nullptr;
+        if (rig && shared_rig && rig_compatible(*rig, *shared_rig)) {
+            grip = shared->find_datum(id);
+            if (grip && (grip->bone < 0 || std::size_t(grip->bone) >= skin.parent.size() ||
+                         !skin.bone_active(std::size_t(grip->bone)) ||
+                         skin.bone_parent(std::size_t(grip->bone)) != shared->bone_parent(std::size_t(grip->bone))))
+                grip = nullptr;
+        }
     }
+    if (!grip || (grip->bone >= 0 && std::size_t(grip->bone) >= skin.parent.size())) return std::nullopt;
+    const Mat4 local = quat_trans_to_mat(grip->rotation, grip->translation);
+    const Mat4 pose = grip->bone < 0 ? local : mul(d.character->bone_world(std::size_t(grip->bone)), local);
+    return HeldWeapon{weapon->pickup_celglist, pose};
+}
+
+Vec3 muzzle_position(const Drone& d) {
+    // Keep the aiming origin at hand height near the torso.
     const Vec3 torso = drone_bone_pos(d, 2);
     const Vec3 fwd = d.forward();
     const Vec3 right{std::cos(d.yaw), 0.0f, -std::sin(d.yaw)};
     return torso + fwd * 0.45f + right * 0.12f + Vec3{0, 0.05f, 0};
+}
+
+void ninja_sword_impact(Drone& d) {
+    // DroneWeap_CloseCombatImpact (0x1789c0): ninjas use weapon 99 within 2 m.
+    auto* weapons = d.sys->weapons();
+    if (!weapons || !d.alive() || !d.opponent.valid() || d.opp_dist > 2.0f) return;
+    const Vec3 origin = drone_bone_pos(d, 2);
+    const Vec3 to_target = target_bone_pos(*d.sys, d.opponent, 2) - origin;
+    const float distance = length(to_target);
+    if (distance > 0.0f) weapons->fire({d.shooter_id, origin, to_target * (1.0f / distance)}, 99);
 }
 Vec3 drop_position(const Drone& d, std::uint8_t bone) {
     const Vec3 origin = d.pos;
@@ -304,6 +337,11 @@ Vec3 drop_position(const Drone& d, std::uint8_t bone) {
     }
     if (d.sys && d.sys->collision().ray(origin, pos, 0x125)) return origin;
     return pos;
+}
+
+int drop_rounds(const WeaponDef& weapon) {
+    const float scale = game_rng().frand(0.5f) + (weapon.clip_size >= 10 ? 0.25f : 0.5f);
+    return int(std::lrintf(float(weapon.clip_size) * scale));
 }
 
 
@@ -325,17 +363,26 @@ float bullet_damage_scale(const Drone& d) {
 void fire_weapon(Drone& d) {
     // DroneWeap_FireWeapon 0x178f68
     if (d.hooks.has_ammo && !d.hooks.has_ammo(d)) return;
+    const Vec3 origin = muzzle_position(d);
+    DroneSystem& sys = *d.sys;
+    if (!multiplayer(d)) {
+        // DroneVision_GunThroughWall checks the weapon from inside the collision
+        // cylinder. A projectile starting at the muzzle alone can start beyond cover.
+        const Vec3 body{d.pos[0], origin[1], d.pos[2]};
+        constexpr unsigned mask = pick::kIgnoreGhost | pick::kIgnoreMaterial10;
+        const auto* moving = sys.world().objects().moving_meshes();
+        if (!sys.collision().line_of_sight(body, origin, mask) ||
+            (moving && !moving->line_of_sight(body, origin, pick::kIgnoreGhost))) return;
+    }
     const bool bot = d.dtype == kDtypeBot;
     if (!bot && do_bullet_accuracy(d)) ++d.shots_hit_roll;   // accuracy statistic: rolls that aim true
     d.shots_fired++;
-    const Vec3 origin = muzzle_position(d);
     Vec3 dir = d.forward();
     if (d.opponent.valid()) {
         Vec3 to = (d.opp_pos + d.aim_offset) - origin;
         const float len = length(to);
         if (len > 1e-4f) dir = to * (1.0f / len);
     }
-    DroneSystem& sys = *d.sys;
     bool fired = false;
     if (sys.callbacks().fire) {
         fired = sys.callbacks().fire(d, origin, dir, d.weapon);

@@ -38,6 +38,8 @@ public:
     // car falls in and settles on its wheels. A grounded placement can balance on marginal
     // support and hover; falling in punches through. Starts use place_at_start instead.
     void place_dropped(const Vec3& position, float yaw);
+    // CARP cutscenes use +X as forward; the live car uses +Z.
+    void set_scene_car_pose(const Mat4& pose, const Vec3& velocity, bool rejoin = false);
 
     // One simulation tick with this controller sample.
     void tick(const PadState& pad);
@@ -59,8 +61,11 @@ public:
     void trigger_player_boost();
 
     const Vehicle& vehicle() const { return *vehicle_; }  // valid for Car kind
+    Vehicle& vehicle() { return *vehicle_; }
     const CameraPose& camera_pose() const { return camera_pose_; }
     const TrackCollision& collision() const { return collision_; }
+    std::span<const TrackSmackable> track_props() const { return track_props_; }
+    std::span<const TrackPropImpact> track_impacts() const { return track_impacts_; }
     std::size_t tick_count() const { return ticks_; }
 
     // Car meshes in car space (origin at the body box centre) and the shape library of the car.
@@ -79,10 +84,13 @@ public:
 private:
     class Rays;
     void floor_start(Vec3& pos) const;
+    void hit_track_props(const Vec3& from, const Vec3& to);
 
     PlayerKind kind_ = PlayerKind::Car;
     std::string car_;
     TrackCollision collision_;
+    std::span<const TrackSmackable> track_props_;
+    std::vector<TrackPropImpact> track_impacts_;
     std::unique_ptr<Rays> rays_;
     CameraIni camera_ini_;
     std::unique_ptr<ChaseCamera> camera_;

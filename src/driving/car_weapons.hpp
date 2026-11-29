@@ -62,6 +62,8 @@ struct Projectile {
     bool from_player = false;
     bool homing = false;
     SecondaryKind kind = SecondaryKind::None;
+    int lock_target = -1;          // index into the mission's AI roster
+    float loft_time = -1.0f;       // negative uses the default projectile flight
 };
 
 // A lingering hazard: smoke cloud (blinds AI: accuracy/range collapse while inside,
@@ -95,6 +97,7 @@ public:
     void select_prev();
     int ammo(SecondaryKind k) const;
     int gadget_count(GadgetKind k) const;
+    bool gadget_ready(float now) const { return now >= gadget_cooldown_; }
 
     // Pickups (EPowerUpAmmo/Health/Shield...): rockets/missiles/torpedoes/cannon/mines ammo,
     // gadget charges, repairs, shield/invulnerability timers.

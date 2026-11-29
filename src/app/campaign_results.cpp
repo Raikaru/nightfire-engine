@@ -62,6 +62,7 @@ void configure_campaign_results(Frontend& menu, const AppContext& ctx, const App
                      {"Shots", std::to_string(stats.shots())},
                      {"Hits", std::to_string(stats.hits())},
                      {"Kills", std::to_string(stats.kills())},
+                     {"Bond Moves", std::to_string(stats.bond_move_count())},
                      {"007 Tokens", std::to_string(stats.bond_count())}};
     if (score.valid && score.total > std::uint32_t(std::max(0, menu.profile().best_score(base))))
         results.stats.emplace_back("Best", "New!");

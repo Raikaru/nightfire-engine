@@ -67,8 +67,9 @@ struct Vehicle::DriveCommand {
     Vec3 velocity{};               // body velocity the tyre model reads
 };
 
-Vehicle::Vehicle(const VehicleParams& params, const PhysicsGlobals& globals, const Vec3& half_extents)
-    : params_(params), g_(globals), body_(params.mass, half_extents) {
+Vehicle::Vehicle(const VehicleParams& params, const PhysicsGlobals& globals, const Vec3& half_extents,
+                 RoadHandling handling)
+    : params_(params), g_(globals), body_(params.mass, half_extents), handling_(handling) {
     const Vec3& h = half_extents;
     const float x = params.wheel_x_offset, zf = params.wheel_zf_offset, zr = params.wheel_zr_offset;
     // sub_1F72D8: the first four levers are the wheels, on the bottom face of the box.
@@ -85,6 +86,19 @@ Vec3 Vehicle::wheel_hub(std::size_t wheel) const {
     Vec3 hub = wheel_local_[wheel];
     hub[1] += params_.wheel_radius - params_.spring_rest_length + wheel_poses_[wheel].compression;
     return hub;
+}
+
+void Vehicle::set_scene_pose(const Vec3& position, const Axes& axes, const Vec3& velocity) {
+    body_.reset(position, axes);
+    body_.set_momentum(velocity * body_.mass());
+    phase_front_ = std::fmod(phase_front_ + length(velocity) * kTickDt / (6.2831853f * params_.wheel_radius), 1.0f);
+    phase_rear_ = phase_front_;
+    for (auto& wheel : wheel_poses_) {
+        wheel.in_contact = false;
+        wheel.spin_phase = phase_front_;
+        wheel.compression *= 0.9f;
+    }
+    grounded_ = 0;
 }
 
 void Vehicle::reset(const Vec3& position, float yaw) {
@@ -108,6 +122,7 @@ void Vehicle::reset(const Vec3& position, float yaw) {
     boost_timer_ = 0;
     since_object_hit_ = 0;
     slip_out_ = {};
+    wall_scrape_.reset();
     const Axes& ax = body_.axes();
     for (int i = 0; i < 4; ++i) {
         wheel_[i].position = position + ax.to_world(wheel_local_[i]);
@@ -142,6 +157,11 @@ Mat4 Vehicle::model_matrix() const {
             a.forward[0], a.forward[1], a.forward[2], 0, p[0],         p[1],         p[2],         1};
 }
 
+float Vehicle::road_speed_limit() const {
+    const float boost = std::clamp(float(boost_timer_) / float(std::max(1, 3 * params_.boost_time)), 0.0f, 1.0f);
+    return handling_.speed_limit + handling_.boost_headroom * boost;
+}
+
 void Vehicle::step(const DriveInput& input, const CollisionWorld& world) {
     update_controls(input);
     // sub_1F7C60: gravity joins the force accumulator (the original adds it at the end of the previous step).
@@ -149,6 +169,17 @@ void Vehicle::step(const DriveInput& input, const CollisionWorld& world) {
     car_forces(world);
     collide_world(world);
     body_.integrate(kTickDt, g_.m_limit, g_.am_limit);
+    if (handling_.speed_limit > 0.0f) {
+        Vec3 momentum = body_.momentum();
+        const float speed = std::hypot(momentum[0], momentum[2]) / body_.mass();
+        const float limit = road_speed_limit();
+        if (speed > limit) {
+            const float scale = limit / speed;
+            momentum[0] *= scale;
+            momentum[2] *= scale;
+            body_.set_momentum(momentum);
+        }
+    }
     if (since_object_hit_ < 0xFFFF) ++since_object_hit_;
 
     for (int i = 0; i < 4; ++i) {
@@ -202,7 +233,11 @@ void Vehicle::query_wheel(int i, const CollisionWorld& world) {
     const Vec3 p = w.position;
     GroundHit hit;
     bool found = world.ground_below(p, hit);
-    const bool had_ground = w.cache_valid && w.cache.surface != Surface::NoDrive;
+    if (!found && handling_.require_ground) found = world.ground_below(p + Vec3{0, 0.35f, 0}, hit);
+    const bool cache_nearby = !handling_.require_ground ||
+                              (std::hypot(w.cache.point[0] - p[0], w.cache.point[2] - p[2]) < 0.6f &&
+                               w.cache.point[1] <= p[1] + 0.35f);
+    const bool had_ground = w.cache_valid && w.cache.surface != Surface::NoDrive && cache_nearby;
     if (!found) {
         if (had_ground) {
             // sub_1F6AE0 retries three times, 0.1 m further along +X each time (a crack between triangles).
@@ -212,6 +247,12 @@ void Vehicle::query_wheel(int i, const CollisionWorld& world) {
                 found = world.ground_below(q, hit);
             }
             if (!found) hit = w.cache;  // keep the last known triangle
+        } else if (handling_.require_ground) {
+            w.cache_valid = false;
+            w.ground_normal = {0, 1, 0};
+            w.ground_w = -params_.spring_rest_length;
+            w.surface = Surface::NoDrive;
+            return;
         } else {
             hit = GroundHit{p, {0, 1, 0}, Surface::Paved};  // sub_232228: flat probe triangle at the wheel
         }
@@ -347,9 +388,10 @@ void Vehicle::car_forces(const CollisionWorld& world) {
         const float excess = speed_h_ - P.speed_cutoff_reverse;
         if (excess > 0) rev_acc = std::max(rev_acc - excess * P.speed_cutoff_rate_reverse, 0.0f);
     }
-    float drive_cmd;
-    if (reverse_ && boost_timer_ == 0) drive_cmd = (boost_acc + gas_ * max_acc) - brake_ * rev_acc;
-    else drive_cmd = (boost_acc + gas_ * max_acc) - brake_ * P.max_brake;
+    float power = boost_acc + gas_ * max_acc;
+    if (handling_.speed_limit > 0.0f && v_fwd > 0.0f)
+        power *= std::clamp((road_speed_limit() - speed_h_) / 5.0f, 0.0f, 1.0f);
+    float drive_cmd = power - brake_ * (reverse_ && boost_timer_ == 0 ? rev_acc : P.max_brake);
     if (extra_drag_ != 0) drive_cmd -= extra_drag_ * (speed_h_ >= 0 ? 1.0f : -1.0f);
 
     // Free-spin rate of the wheels in revolutions per tick.
@@ -641,6 +683,9 @@ void Vehicle::update_gear_and_rpm(float speed) {
 // eight box corners (widened by 0.18 on X), the nose and the two sides, each advanced by one tick of velocity.
 void Vehicle::collide_world(const CollisionWorld& world) {
     collided_ = false;
+    wall_scrape_.reset();
+    std::optional<SegmentHit> wall;
+    float wall_depth = 0.0f;
     const Axes ax = body_.axes();
     const Vec3 pos = body_.position();
     const Vec3 vel = body_.velocity();
@@ -667,6 +712,15 @@ void Vehicle::collide_world(const CollisionWorld& world) {
             scale = 0.25f;
         }
         const Vec3 n = vnormalized(hit.normal);
+        const float wall_slope = hit.surface == Surface::Terrain ? 0.78f : 0.45f;
+        if (handling_.wall_slide && std::abs(n[1]) < wall_slope) {
+            const float overlap = dot(hit.point - end, n);
+            if (overlap > wall_depth) {
+                wall = hit;
+                wall_depth = overlap;
+            }
+            continue;
+        }
 
         // The contact height is pulled towards the centre of gravity (CAR_COLLIDE_* bias of sub_1FC2F0).
         float bias;
@@ -679,6 +733,19 @@ void Vehicle::collide_world(const CollisionWorld& world) {
         Vec3 point = hit.point;
         point[1] = (point[1] - dot(end - pos, ax.up)) + bias;
         world_contact(point, n, depth, scale);
+    }
+    if (wall) {
+        // Resolve the dominant face once. Counting each corner as a separate hard
+        // impact both kills the tangent speed and twists the car into the rail.
+        const Vec3 normal = vnormalized({wall->normal[0], 0, wall->normal[2]});
+        const Vec3 velocity = body_.velocity();
+        const float inward = std::min(0.0f, dot(velocity, normal));
+        const Vec3 slide = (Vec3{velocity[0], 0, velocity[2]} - normal * inward) * 0.992f;
+        body_.set_momentum(Vec3{slide[0], velocity[1], slide[2]} * body_.mass());
+        body_.set_position(body_.position() + normal * std::min(wall_depth, 0.22f));
+        body_.apply_angular_damping(0.9f);
+        collided_ = true;
+        if (speed > 3.0f) wall_scrape_ = wall;
     }
 }
 

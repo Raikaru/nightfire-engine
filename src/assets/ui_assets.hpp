@@ -11,6 +11,10 @@
 namespace nf {
 
 constexpr unsigned kFontBakeScale = 4;
+constexpr std::uint32_t kStockStartArtwork = 0x03000074;
+constexpr std::uint32_t kWideStartArtwork = 0x7E000010;
+constexpr unsigned kStartArtworkWidth = 1920, kStartArtworkHeight = 1080;
+constexpr unsigned kStartArtworkSafeWidth = 1440;
 
 // The level bin that holds the front end: menu script (entry type 8), the menu backdrop map and the
 // shared UI chunk files (fonts, window skins, menu sprites). LoaderProcess hands its type-8 entry to

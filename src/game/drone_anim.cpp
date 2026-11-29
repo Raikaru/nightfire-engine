@@ -343,6 +343,10 @@ void anim_update(Drone& d) {
                 case 16: d.weapon_ready = d.fire_window = false; break;        // +0x20/+0x21
                 case 18: d.weapon_ready = d.fire_window = true; break;
                 default:
+                    if (d.dtype == kDtypeNinja && e.script == a.script) {
+                        if (e.arg == 3 || e.arg == 4) d.ninja_sword_drawn = e.arg == 3;
+                        if (e.arg == 5) weap::ninja_sword_impact(d);
+                    }
                     if (d.sys->callbacks().on_anim_event) d.sys->callbacks().on_anim_event(d, e.arg);
                     break;
             }

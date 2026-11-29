@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <vector>
 
 namespace nf::driving {
@@ -35,6 +36,45 @@ Mat4 rot_y(float a) {
 Mat4 rot_x(float a) {
     const float c = std::cos(a), s = std::sin(a);
     return {1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, 0, 0, 1};
+}
+
+std::optional<Vec3> swept_prop_contact(const TrackSmackable& prop, const Axes& car, const Vec3& half,
+                                      const Vec3& from, const Vec3& to) {
+    const Mat4& m = prop.placement;
+    const Vec3 center = transform_point(m, (prop.bounds_min + prop.bounds_max) * 0.5f);
+    const Vec3 prop_half = (prop.bounds_max - prop.bounds_min) * 0.5f;
+    const Vec3 relative = from - center, travel = to - from;
+    const std::array<Vec3, 3> prop_axes{{{m[0], m[1], m[2]}, {m[4], m[5], m[6]}, {m[8], m[9], m[10]}}};
+    const std::array<Vec3, 3> car_axes{car.right, car.up, car.forward};
+    float enter = 0, leave = 1;
+    // Sweep the Aston's body box against the authored prop box. The car and
+    // edge-crossing axes prevent early hits on corners of rotated furniture.
+    const auto overlap = [&](const Vec3& axis) {
+        if (dot(axis, axis) < 1e-10f) return true;
+        float radius = 0;
+        for (int i = 0; i < 3; ++i)
+            radius += std::abs(dot(car_axes[i], axis)) * half[i] + std::abs(dot(prop_axes[i], axis)) * prop_half[i];
+        const float start = dot(relative, axis), delta = dot(travel, axis);
+        if (std::abs(delta) < 1e-6f) return std::abs(start) <= radius;
+        const float a = (-radius - start) / delta, b = (radius - start) / delta;
+        enter = std::max(enter, std::min(a, b));
+        leave = std::min(leave, std::max(a, b));
+        return enter <= leave;
+    };
+    for (const Vec3& axis : prop_axes)
+        if (!overlap(axis)) return std::nullopt;
+    for (const Vec3& axis : car_axes) {
+        if (!overlap(axis)) return std::nullopt;
+        for (const Vec3& prop_axis : prop_axes)
+            if (!overlap(cross(axis, prop_axis))) return std::nullopt;
+    }
+    const Vec3 closest = relative + travel * enter;
+    Vec3 contact = center;
+    for (int i = 0; i < 3; ++i) {
+        const float distance = dot(closest, prop_axes[i]) / dot(prop_axes[i], prop_axes[i]);
+        contact += prop_axes[i] * std::clamp(distance, -prop_half[i], prop_half[i]);
+    }
+    return contact;
 }
 
 }  // namespace
@@ -119,7 +159,9 @@ static bool road_start(const CarpFile& carp, Vec3& pos, float& yaw) {
 
 DriveSession::DriveSession(DrivingLevel& level, const std::string& car)
     : car_(car),
-      collision_(TrackCollision::load(level.carp(), level.inactive_track_instances())),
+      collision_(TrackCollision::load(level.carp(), level.inactive_track_instances(),
+                                     level.desc().viv == "MIS4" || level.desc().viv == "MIS01")),
+      track_props_(level.render_extras().smackables), track_impacts_(track_props_.size()),
       rays_(std::make_unique<Rays>(collision_)),
       camera_ini_(CameraIni::parse(level.read_text("data\\render\\camera.ini"))) {
     // Vehicle model.
@@ -134,7 +176,9 @@ DriveSession::DriveSession(DrivingLevel& level, const std::string& car)
     const ElfImage elf = carp.load_elf();
     car_shapes_ = parse_ssh(level.read_file("data\\car\\model\\" + stem + ".ssh"));
     const bool vanquished = level.desc().viv == "MIS4";
-    auto parts = build_vehicle_parts(carp, elf, stem == "supersnow" || vanquished, vanquished);
+    const bool paris = level.desc().viv == "MIS01";
+    const bool assembled_aston = vanquished || paris;
+    auto parts = build_vehicle_parts(carp, elf, stem == "supersnow" || assembled_aston, assembled_aston);
     Vec3 lo{}, hi{};
     const bool vanquish = stem.rfind("vanquish", 0) == 0 && stem != "vanquishsub";
     int wheel_count = 0;
@@ -148,13 +192,13 @@ DriveSession::DriveSession(DrivingLevel& level, const std::string& car)
         }
     }
     if (body_.batches.empty()) throw FormatError("vehicle model " + stem + " has no body mesh");
-    if (vanquish && !vanquished)
+    if (vanquish && !assembled_aston)
         for (const VehiclePart& p : parts)
             for (int id : kVanquishExtraParts)
                 if (p.id == id) body_.batches.insert(body_.batches.end(), p.mesh.batches.begin(), p.mesh.batches.end());
     Vec3 half{};
     for (int a = 0; a < 3; ++a) body_center_[a] = (lo[a] + hi[a]) / 2, half[a] = (hi[a] - lo[a]) / 2;
-    if (vanquish && vanquished) {
+    if (vanquish && assembled_aston) {
         std::erase_if(parts, [](const VehiclePart& part) {
             return std::ranges::find(kVanquishExterior, part.id) == std::end(kVanquishExterior);
         });
@@ -192,7 +236,14 @@ DriveSession::DriveSession(DrivingLevel& level, const std::string& car)
         Attributes::parse_flat(level.read_text("data\\tuning\\physics\\physical\\default.tun")));
     const VehicleParams params = VehicleParams::load(attrs);
     params_ = params;
-    if (kind_ == PlayerKind::Car) vehicle_ = std::make_unique<Vehicle>(params, globals, half);
+    if (kind_ == PlayerKind::Car) {
+        // A readable pace for the snowy bends: 135 km/h, with boost up to 162 km/h.
+        RoadHandling handling;
+        if (vanquished && car == level.desc().player_car)
+            handling = {.speed_limit = 37.5f, .boost_headroom = 7.5f, .wall_slide = true, .require_ground = true};
+        if (paris) handling.wall_slide = true;
+        vehicle_ = std::make_unique<Vehicle>(params, globals, half, handling);
+    }
     const float top_speed = params.gear_limit[5] > 0 ? params.gear_limit[5] : 60.0f;
     if (kind_ == PlayerKind::Sub) sub_ = std::make_unique<Submarine>(params, top_speed);
     if (kind_ == PlayerKind::Fly) fly_ = std::make_unique<Ultralight>(params, top_speed);
@@ -287,6 +338,25 @@ void DriveSession::trigger_player_boost() {
     else sled_->set_boost(3.0f);
 }
 
+void DriveSession::hit_track_props(const Vec3& from, const Vec3& to) {
+    const Vec3 travel{to[0] - from[0], 0, to[2] - from[2]};
+    const float distance = length(travel);
+    const float speed = distance / kTickDt;
+    for (std::size_t i = 0; i < track_impacts_.size(); ++i) {
+        auto& impact = track_impacts_[i];
+        if (impact.age >= 0) {
+            impact.age += kTickDt;
+            continue;
+        }
+        if (speed < 1.5f) continue;
+        const auto hit = swept_prop_contact(track_props_[i], vehicle_->body().axes(), half_, from, to);
+        if (!hit) continue;
+        SegmentHit obstruction;
+        if (collision_.segment_hit(from, *hit, obstruction) && obstruction.t < 0.97f) continue;
+        impact = {0, travel * (1.0f / distance), speed};
+    }
+}
+
 void DriveSession::tick(const PadState& pad) {
     pad_.push(pad);
     const PadActions actions = actions_from_pad(pad_);
@@ -295,7 +365,11 @@ void DriveSession::tick(const PadState& pad) {
     if (kind_ == PlayerKind::Sub) sub_->step(flight, collision_);
     else if (kind_ == PlayerKind::Fly) fly_->step(flight, collision_);
     else if (kind_ == PlayerKind::Sled) sled_->step(actions.drive, collision_);
-    else vehicle_->step(actions.drive, collision_);
+    else {
+        const Vec3 before = vehicle_->body().position();
+        vehicle_->step(actions.drive, collision_);
+        if (!track_props_.empty()) hit_track_props(before, vehicle_->body().position());
+    }
     if (actions.change_camera) camera_->cycle_view();
     camera_->set_look_back(actions.look_back);
     camera_pose_ = camera_->update(player_camera_target(), rays_.get());
@@ -328,6 +402,16 @@ void DriveSession::place_at_start(const Vec3& position, float yaw) {
     }
     camera_->reset(player_camera_target());
     camera_pose_ = camera_->update(player_camera_target(), rays_.get());
+}
+
+void DriveSession::set_scene_car_pose(const Mat4& pose, const Vec3& velocity, bool rejoin) {
+    if (kind_ != PlayerKind::Car) return;
+    const Axes axes{{-pose[8], -pose[9], -pose[10]}, {pose[4], pose[5], pose[6]}, {pose[0], pose[1], pose[2]}};
+    vehicle_->set_scene_pose({pose[12], pose[13], pose[14]}, axes, velocity);
+    if (rejoin) {
+        camera_->reset(player_camera_target());
+        camera_pose_ = camera_->update(player_camera_target(), rays_.get());
+    }
 }
 
 void DriveSession::place_dropped(const Vec3& position, float yaw) {
