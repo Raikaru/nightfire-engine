@@ -69,6 +69,7 @@ void set_key(AppConfig& c, const std::string& key, const std::string& value) {
     else if (key == "screen_y") c.screen_y = n;
     else if (key == "fullscreen") c.fullscreen = b;
     else if (key == "vsync") c.vsync = b;
+    else if (key == "msaa_samples") c.msaa_samples = n == 2 || n == 4 ? n : 0;
     else if (key == "crosshair_style") c.crosshair_style = std::clamp(n, 0, 4);
     else if (key == "high_contrast") c.high_contrast = b;
     else if (key == "colorblind_teams") c.colorblind_teams = b;
@@ -125,6 +126,7 @@ bool save_config(const std::filesystem::path& path, const AppConfig& c) {
     out << "pillarbox=" << (c.pillarbox ? 1 : 0) << "\n";
     out << "screen_x=" << c.screen_x << "\nscreen_y=" << c.screen_y << "\n";
     out << "fullscreen=" << (c.fullscreen ? 1 : 0) << "\nvsync=" << (c.vsync ? 1 : 0) << "\n";
+    out << "msaa_samples=" << c.msaa_samples << "\n";
     out << "crosshair_style=" << c.crosshair_style << "\nhigh_contrast=" << (c.high_contrast ? 1 : 0) << "\n";
     out << "colorblind_teams=" << (c.colorblind_teams ? 1 : 0) << "\n";
     for (const std::string& server : c.favourite_servers) out << "favourite_server=" << server << "\n";

@@ -463,13 +463,38 @@ int state_elevator_jumper(Drone& d, const Msg& m) {
 }
 
 // ---- Abseil 0x8e..0x92 ----------------------------------------------------------------------------------------------------------------------------
+constexpr float kAbseilSpeed = 6.9f;     // AbseilSlide 0x1697ac
+constexpr float kAbseilCombatHeight = 3.0f;
+
+void update_abseil_aim(Drone& d) {
+    d.fire_requested = d.opponent.valid() && (d.sight_flags & sight::kSeen) != 0 && !d.fire_lock;
+    const auto& notify_attack = d.sys->callbacks().seen_and_attacking;
+    if (d.fire_requested && notify_attack) notify_attack(d);
+    set_angle_to_obj(d, d.opponent, 0.0f, true);
+}
+
 int state_abseil_init(Drone& d, const Msg& m) {
-    if (m.id == kMsgNone) return 1;
-    if (m.id == kMsgEnter || m.id == kMsgTick) {
-        anim_call(d, 0, kAbseilHang, 0, kStAbseilSlide);
+    switch (m.id) {
+    case kMsgNone:
         return 1;
+    case kMsgEnter:
+        d.mv.disabled = true; // The rope supports the drone before descent starts.
+        d.mv.fly = true;       // Allow yaw steering without horizontal thrust.
+        d.mv.fly_speed = 0.0f;
+        d.fly_velocity = d.fall_velocity = {};
+        d.flags |= flag::kAware;
+        anim_call(d, 0, kAbseilHang);
+        d.timer1 = {d.now() + 1 + d.sys->rand_int(d.seconds(1.0f)), 0};
+        return 1;
+    case kMsgTimer1:
+        d.set_state(kStAbseilSlide);
+        return 1;
+    case kMsgTick:
+        set_angle_to_obj(d, d.opponent, 0.0f, true);
+        return 1;
+    default:
+        return skel_impact(d, m, kStAbseilInit);
     }
-    return 1;
 }
 
 int state_abseil_slide(Drone& d, const Msg& m) {
@@ -477,16 +502,27 @@ int state_abseil_slide(Drone& d, const Msg& m) {
     case kMsgNone:
         return 1;
     case kMsgEnter:
+        d.flags |= flag::kAware;
         anim_call(d, 0, kAbseilSlide);
-        set_idle_timeout(d, 4, 0);
         return 1;
-    case kMsgTimeout:
-        d.set_state(kStAbseilHang);
+    case kMsgTick: {
+        update_abseil_aim(d);
+        if (d.dtype == 0x1b && d.on_ground) {
+            d.set_state(kStAbseilStepOff);
+            return 1;
+        }
+        if (d.dtype == 0x1c) {
+            const float distance = d.opponent.valid()
+                ? d.pos[1] - target_pos(*d.sys, d.opponent)[1] - kAbseilCombatHeight : 0.0f;
+            if (distance <= 0.01f) d.set_state(kStAbseilHang);
+            else d.fly_velocity[1] = -std::min(kAbseilSpeed, distance * d.rate());
+        } else {
+            d.fly_velocity[1] = -kAbseilSpeed;
+        }
         return 1;
-    case kMsgTick:
-        return 1;
+    }
     default:
-        return 1;
+        return skel_impact(d, m, kStAbseilSlide);
     }
 }
 
@@ -495,23 +531,27 @@ int state_abseil_hang(Drone& d, const Msg& m) {
     case kMsgNone:
         return 1;
     case kMsgEnter:
+        d.flags |= flag::kAware;
         anim_call(d, 0, kAbseilHang);
-        set_idle_timeout(d, 2, 0);
-        return 1;
-    case kMsgTimeout:
-        d.set_state(kStAbseilStepOff);
+        d.fly_velocity = {};
         return 1;
     case kMsgTick:
+        update_abseil_aim(d);
+        if (d.opponent.valid() && d.pos[1] - target_pos(*d.sys, d.opponent)[1] > kAbseilCombatHeight + 0.15f)
+            d.set_state(kStAbseilSlide);
         return 1;
     default:
-        return 1;
+        return skel_impact(d, m, kStAbseilHang);
     }
 }
 
 int state_abseil_step_off(Drone& d, const Msg& m) {
     if (m.id == kMsgNone) return 1;
     if (m.id == kMsgEnter) {
-        anim_call(d, 0, kCStand, 0, kStAttack);
+        d.mv.disabled = d.mv.fly = d.fire_requested = false;
+        d.fly_velocity = {};
+        d.dtype = d.dtype_base;
+        anim_call(d, 0, kStandAlert, 0, kStAttack);
         return 1;
     }
     if (m.id == kMsgTick) return 1;
@@ -519,11 +559,14 @@ int state_abseil_step_off(Drone& d, const Msg& m) {
 }
 
 int state_abseil_death(Drone& d, const Msg& m) {
-    if (m.id == kMsgNone || m.id == kMsgEnter || m.id == kMsgTick) {
-        if (m.id == kMsgEnter) notify_death(d);
-        anim_call(d, 0, kDeathFall, 0, kStDead);
-        return 1;
-    }
+    if (m.id != kMsgEnter) return 1;
+    d.mv.disabled = d.mv.fly = d.fire_requested = false;
+    d.fly_velocity = {};
+    d.timer1 = {};
+    d.ghost = true;
+    on_init_death(d);
+    notify_death(d);
+    anim_call(d, 0, kDeath, 0, kStDead);
     return 1;
 }
 

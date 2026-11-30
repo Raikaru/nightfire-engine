@@ -223,6 +223,9 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
         } else if (level_id_ == 0x07000002) {
             // The bathhouse interior shell overlaps the south garden behind the exterior facade.
             world.hide_room_overlap("southgarden0", "MergedEntity", true);
+        } else if (level_id_ == 0x07000011) {
+            // The tower facade cuts across the interior stairs when both rooms are drawn or collide together.
+            world.hide_room_overlap("ROOM_StairWell_2", "exterior_cell5_back_right", true);
         }
     }
      // Mines detonate through `WeaponSystem::explode_at` below, which needs the world for its
@@ -287,6 +290,7 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
         if (level_id_ == 0x0700000a && p->id() == 0x06000708) continue;
         // The bridge and terminal also use their actual mesh collision.
         if (level_id_ == 0x0700000b && (p->id() == 0x06000037 || p->id() == 0x06000035)) continue;
+        if (level_id_ == 0x0700004a) continue;  // the lift has a rideable collision mesh
         for (const auto& e : p->entities()) {
             SpObjects::ScriptEntity se;
             se.hash = e.hash;
@@ -300,6 +304,7 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
     update_escape_copter(world, weapon_events, timing);
     update_moving_geometry(world);
     update_script_models(world, weapon_events);
+    if (level_id_ == 0x0700004a) update_shaft_charge(weapon_events, dt);
     update_ceiling_guns(world, dt);
     const auto illuminated = objects_->update_searchlights(touchers, world.collision(), timing.mul(), moving_geometry_);
     if (level_id_ == 0x07000005 && illuminated) {
@@ -543,6 +548,68 @@ bool MissionSystem::hit_copter_hull(const ImpactEvent& impact) const {
            impact.placement == escape_copter_->hull->handle;
 }
 
+void MissionSystem::update_shaft_charge(const WeaponEvents& events, float frames) {
+    if (!channel(34) || channel(132) || !character_bank_ || state_ != State::Playing) return;
+    const auto ref = character_bank_->find_model(0x02000758);  // OBJECT_DemoCharge
+    if (!ref || ref->chunk >= level_.chunks().size() ||
+        level_.chunks()[ref->chunk].entry.hash != character_bank_->chunks()[ref->chunk].entry.hash) return;
+    // Last charge key of 060006cf, in world space at its channel-64 anchor.
+    const Vec3 position{3.226f, -54.310f, -5.379f};
+    Mat4 pose = quat_trans_to_mat({-.3436f, -.159129f, -.119143f, -.917835f}, position);
+    float lift_height = shaft_charge_lift_height_;
+    for (const auto& script : players_) {
+        if (script->id() != 0x06000571) continue;
+        for (const auto& lift : script->entities()) {
+            if (lift.hash == 0x020005b4) lift_height = lift.transform[13];
+        }
+    }
+    const auto handle = level_.placements().size() + 1;
+    if (!shaft_charge_collision_) {
+        moving_geometry_->add_model(level_, handle, ref->chunk, ref->model, pose);
+        shaft_charge_collision_ = true;
+        shaft_charge_lift_height_ = lift_height;
+    }
+    if (!shaft_charge_disarmed_) {
+        const bool heating = std::any_of(events.impacts.begin(), events.impacts.end(), [&](const ImpactEvent& hit) {
+            return hit.shooter == 0 && (hit.weapon == 0x4e || hit.weapon == 0x4f) &&
+                   (hit.placement == handle || length(hit.point - position) < .18f);
+        });
+        shaft_charge_heat_ = std::max(0.0f, shaft_charge_heat_ + (heating ? 1.0f : -.5f) * frames);
+        if (shaft_charge_heat_ >= 48) {
+            shaft_charge_disarmed_ = true;
+            sounds_.push_back({{0x5dd, position, true}});
+        } else {
+            shaft_charge_remaining_ -= frames;
+            if (shaft_charge_remaining_ <= 0) {
+                moving_geometry_->set_model_enabled(handle, false);
+                weapons_.explode_at(position, weapons_.table().weapon(0x3b), -1);
+                fail_mission(0x04000034);
+                return;
+            }
+        }
+    }
+    // The disarmed satchel stays on the deck as the original display scrambles.
+    shaft_charge_display_frames_ += shaft_charge_disarmed_ ? frames : 0.0f;
+    if (shaft_charge_disarmed_) {
+        pose[13] += lift_height - shaft_charge_lift_height_;
+        moving_geometry_->move_model(handle, pose);
+    }
+    script_models_.push_back({ref->chunk, ref->model, 0, pose});
+    const int number = shaft_charge_disarmed_
+        ? (int(shaft_charge_display_frames_ / 6.0f) * 37 + 61) % 100
+        : int(std::ceil(shaft_charge_remaining_ / FrameTiming::kReferenceHz));
+    for (int index = 0; index < 2; ++index) {
+        const auto digit = character_bank_->find_model(0x02000791 + (index == 0 ? number / 10 : number % 10));
+        if (!digit || digit->chunk >= level_.chunks().size() ||
+            level_.chunks()[digit->chunk].entry.hash != character_bank_->chunks()[digit->chunk].entry.hash) continue;
+        Mat4 display = identity();
+        display[12] = index == 0 ? -.077f : -.026f;
+        display[13] = .103f;
+        display[14] = .002f;
+        script_models_.push_back({digit->chunk, digit->model, 0, mul(pose, display)});
+    }
+}
+
 void MissionSystem::update_script_models(World& world, const WeaponEvents& events) {
     script_models_.clear();
     objects_->append_weapon_drops(script_models_);
@@ -741,7 +808,11 @@ void MissionSystem::start_ready_scripts(World& world) {
             continue;
         }
         if (a.started) continue;
-        const Mat4& origin = level_.placements()[a.placement].transform;
+        // Both shaft bomb scenes use staging sets in world space. Their marker
+        // positions only trigger playback, including the nested digit and FX tracks.
+        const bool shaft_bomb_scene = level_id_ == 0x0700004a &&
+            (a.hash == 0x060006cf || a.hash == 0x060006d3);
+        const Mat4 origin = shaft_bomb_scene ? identity() : level_.placements()[a.placement].transform;
         const bool triggered = channels_.on(a.trigger_channel);
         // Executive-floor mode-1 scripts can pause before their first cue (Script_EventHandler
         // event 3). SP_Update resumes them on the channel when flag 1 is set. In particular,
@@ -775,7 +846,8 @@ void MissionSystem::apply_script_locks(World& world) {
             if (player->alive()) {
                 if (player_handoff_) {
                     player->enable_at(player_handoff_->position, player_handoff_->yaw);
-                    if (player_handoff_->mode != 0) player->attach_near_script_wall(world.collision());
+                    if (player_handoff_->mode != 0 && level_id_ != 0x0700004a)
+                        player->attach_near_script_wall(world.collision());
                 } else {
                     player->enable();
                 }
@@ -831,12 +903,16 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
     const float frames = timing.mul();  // 60 Hz frames this tick (2.0 at 30 Hz)
     for (auto& p : players_) {
         const bool garage_lift = level_id_ == 0x07000009 && (p->id() == 0x0600007d || p->id() == 0x0600007e);
+        const bool shaft_lift = level_id_ == 0x0700004a && p->id() == 0x06000571;
         if (garage_lift && !p->staged()) {
             // Event 3 in each lift track holds at the garage landing until Action.
             const float landing = p->time() < 531 ? 531.0f : 1080.0f;
             p->tick(std::min(frames, landing - p->time()));
             if (p->time() == 1080) p->stage();
             else if (p->time() == landing) p->pause();
+        } else if (shaft_lift && !shaft_charge_disarmed_) {
+            constexpr float satchel_stop = 1611;
+            p->tick(std::min(frames, satchel_stop - p->time()));
         } else if (p->playing()) {
             p->tick(frames);
         }
@@ -1129,7 +1205,16 @@ void MissionSystem::set_link_byte(const std::array<float, 3>& pos, std::uint8_t 
     objects_->set_link_byte(pos, value);
 }
 
-void MissionSystem::load_level(std::uint32_t id) { pending_level_ = id; }
+void MissionSystem::load_level(std::uint32_t id) {
+    if (level_id_ == 0x0700004a && id == 0x0720004a) {
+        // The shaft finale uses a special reset-map target. The disc's next
+        // gameplay archive is the Phoenix Fire lobby.
+        set_channel(74, 1);
+        script_exit_channel_ = 74;
+        id = 0x07000013;
+    }
+    pending_level_ = id;
+}
 
 void MissionSystem::set_scriptcam(std::uint32_t id) { scriptcam_ = id; }
 

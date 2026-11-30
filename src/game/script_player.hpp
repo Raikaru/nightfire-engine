@@ -95,6 +95,7 @@ public:
         std::array<float, 3> eye{};
         std::array<float, 3> forward{0, 0, 1};
         float fov = 1.0471976f;  // vertical radians
+        Vec3 right{-1, 0, 0};
     };
     std::optional<Camera> camera() const;
 
@@ -178,6 +179,7 @@ private:
         float fov = 60.0f;
         std::array<float, 3> eye{};
         std::array<float, 3> forward{0, 0, 1};
+        Vec3 camera_right{-1, 0, 0};
         bool camera_live = false;
     };
     std::vector<Stream> streams_;

@@ -131,7 +131,9 @@ struct DoorObject {
     bool has_path = false;
     bool swings_both_ways = false;  // the middle key is closed, either end is open
     bool auto_door = false;  // opens on proximity (`obj+244 & 2`, data: p0 = 2)
+    bool drone_only = false;  // shaft ambush doors respond to a guard on the landing
     bool hold_open = false;  // Door_Update flags 0x20 skips the idle close timer
+    bool fixed_closed = false;  // decorative leaf, with solid collision but no activation
     std::uint16_t flags = 0;        // param 0 (door mode bits)
     float idle_frames = 0;          // open frames with nobody near (auto-close)
     std::array<float, 3> last_max{};  // mover displacement tracking
@@ -257,6 +259,7 @@ public:
     // Use-action entry for Movement's `Player_Activate` probe (Cross): toggles the nearest
     // door / switch / lock / monitor / fusebox in the sphere, true when something took it.
     bool activate_at(const Vec3& center, float radius, std::optional<Vec3> actor_pos = std::nullopt);
+    bool can_open_load_door(const Vec3& center, float radius) const;
     struct MountedGunView { Vec3 eye; float yaw, pitch, heat; };
     std::optional<MountedGunView> mounted_gun_view() const;
     void update_mounted_gun(World& world, WeaponSystem& weapons, FrameTiming timing, bool allowed);
@@ -402,6 +405,7 @@ private:
     const StaticInstance* statics(std::size_t placement) const;
     std::array<float, 3> placement_pos(std::size_t placement) const;
     void object_bounds(std::size_t placement, std::array<float, 3>& mn, std::array<float, 3>& mx) const;
+    const TriggerObject* load_door_at(const Vec3& center, float radius) const;
     bool touch_test(std::size_t placement, const Toucher& t) const;
     bool use_door(DoorObject& d, const Vec3& from);  // `Door_Activate` toggle/deny for one use edge
     void set_door_target(DoorObject& door, bool open, const Vec3& from);
@@ -438,7 +442,7 @@ private:
     };
     std::vector<Keypad> keypads_;
     std::array<std::array<char, 4>, 51> keypad_codes_{};
-    struct CodeReader { std::size_t placement; std::uint16_t code_index; };
+    struct CodeReader { std::size_t placement; std::uint16_t code_index; std::uint16_t read_channel; };
     std::vector<CodeReader> code_readers_;
     std::optional<std::size_t> active_keypad_, decryptor_target_;
     Vec3 keypad_actor_{};

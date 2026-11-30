@@ -9,17 +9,32 @@
 
 namespace nf {
 
-Window::Window(const std::string& title, int width, int height, bool hidden) {
+Window::Window(const std::string& title, int width, int height, bool hidden, int msaa_samples) {
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD))
         throw std::runtime_error(std::string("SDL_Init: ") + SDL_GetError());
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
-    window_ = SDL_CreateWindow(title.c_str(), width, height,
-                               SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | (hidden ? SDL_WINDOW_HIDDEN : 0));
-    context_ = window_ ? SDL_GL_CreateContext(window_) : nullptr;
-    if (!context_ || !gl::load()) throw std::runtime_error(std::string("OpenGL 3.3 context: ") + SDL_GetError());
+    const auto flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | (hidden ? SDL_WINDOW_HIDDEN : 0);
+    for (int samples : {4, 2, 0}) {
+        if (samples != 0 && samples > msaa_samples) continue;
+        SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, samples > 0 ? 1 : 0);
+        SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, samples);
+        window_ = SDL_CreateWindow(title.c_str(), width, height, flags);
+        context_ = window_ ? SDL_GL_CreateContext(window_) : nullptr;
+        if (context_) break;
+        if (window_) SDL_DestroyWindow(window_);
+        window_ = nullptr;
+    }
+    if (!context_ || !gl::load()) {
+        const std::string error = SDL_GetError();
+        if (context_) SDL_GL_DestroyContext(context_);
+        if (window_) SDL_DestroyWindow(window_);
+        SDL_Quit();
+        throw std::runtime_error("OpenGL 3.3 context: " + error);
+    }
+    glGetIntegerv(GL_SAMPLES, &msaa_samples_);
     SDL_GL_SetSwapInterval(1);
 }
 

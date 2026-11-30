@@ -155,7 +155,7 @@ public:
     void apply_loadout(int slot);
     Inventory ram_save(int slot) const;
     void ram_load(World& world, int slot, const Inventory& inv);
-    std::uint16_t exit_channel() const { return objects_->exit_channel(); }
+    std::uint16_t exit_channel() const { return script_exit_channel_ ? script_exit_channel_ : objects_->exit_channel(); }
     const Inventory& carried_inventory() const { return carried_inventory_; }
 
     // Mission stats (`PlrStat_*` essence): frames, shots, hits, kills (drones report via Bots).
@@ -199,6 +199,7 @@ private:
     void finish_cutscene(World& world, CutscenePlayer& scene, FrameTiming timing);
     void update_moving_geometry(World& world);
     void update_script_models(World& world, const WeaponEvents& events);
+    void update_shaft_charge(const WeaponEvents& events, float frames);
     void update_ceiling_guns(World& world, float frames);
     void update_vision(World& world, float frames);
     void drop_drone_weapon(drone::Drone& drone);
@@ -242,6 +243,13 @@ private:
     std::optional<std::size_t> gondola_floor_handle_;
     CollisionWorld* moving_geometry_ = nullptr;
     std::vector<Placement> script_models_;
+    std::uint16_t script_exit_channel_ = 0;
+    float shaft_charge_remaining_ = 30 * FrameTiming::kReferenceHz;
+    float shaft_charge_heat_ = 0;
+    float shaft_charge_lift_height_ = 0;
+    float shaft_charge_display_frames_ = 0;
+    bool shaft_charge_disarmed_ = false;
+    bool shaft_charge_collision_ = false;
     struct CeilingGun {
         std::size_t placement = 0;
         std::uint16_t wake_channel = 0;

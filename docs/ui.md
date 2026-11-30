@@ -420,11 +420,12 @@ refresh over a filled list a small spinner in the title strip. Choosing a server
 spinner) while the session opens. `MenuChrome::spinner` is the shared busy animation for later network waits.
 
 **Settings screen** (`src/app/settings_screen.*`, main menu **Square**; the prompt row names it). Pages Graphics
-(display mode, V-Sync), Widescreen (native widescreen / original 4:3 pillarbox), Audio (music and effects volume,
+(display mode, V-Sync, MSAA), Widescreen (native widescreen / original 4:3 pillarbox), Audio (music and effects volume,
 speakers), Accessibility and Controls (mouse sensitivity), drawn with `MenuChrome` in the Join Game style: category list with icons, the
 settings panel with the original radio arrows (skin set 3 component 6) and a ten-segment volume meter, the
-description box and the glyph prompt row. Changes apply at once (`apply_settings`) and are saved when the screen
-closes. Scripted runs use `set-up`, `set-down`, `set-left`, `set-right`, `set-cross` and `set-circle` in `--press`.
+description box and the glyph prompt row. Changes save when the screen closes. MSAA defaults to Off and applies
+at the next launch. The driver can supply fewer samples than requested. Scripted runs use `set-up`, `set-down`,
+`set-left`, `set-right`, `set-cross` and `set-circle` in `--press`.
 There is no Texture Packs page: the engine has no texture-pack loader yet, so only its icon exists.
 
 **Accessibility** (all off by default; `nightfire.cfg` `crosshair_style`, `high_contrast`, `colorblind_teams`;

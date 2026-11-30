@@ -55,7 +55,7 @@ MovieScreen::MovieScreen(Window& window, ui::Renderer& ui, ui::TextRenderer& tex
 
 MovieScreen::~MovieScreen() = default;
 
-bool MovieScreen::play(std::uint32_t id, const std::string& shot, long max_frames) {
+bool MovieScreen::play(std::uint32_t id, const std::string& shot, long max_frames, bool audible) {
     Impl& s = *impl_;
     media::MoviePlayer player;
     const std::string path = Impl::path_for(s.gamedir, id);
@@ -65,7 +65,7 @@ bool MovieScreen::play(std::uint32_t id, const std::string& shot, long max_frame
     }
     std::printf("movie %08X: %dx%d %.1fs%s\n", id, player.video().width, player.video().height,
                 player.video().duration, player.audio().present ? " +audio" : "");
-    return s.present(player, shot, max_frames, false, true);
+    return s.present(player, shot, max_frames, false, audible);
 }
 
 bool MovieScreen::play_mpc(std::span<const std::uint8_t> bytes, bool audible, const std::string& shot, long max_frames) {
@@ -172,7 +172,10 @@ bool MovieScreen::Impl::present(media::MoviePlayer& player, const std::string& s
         } else {
             SDL_Event e;
             while (SDL_PollEvent(&e)) {
-                if (e.type == SDL_EVENT_QUIT) return true;
+                if (e.type == SDL_EVENT_QUIT) {
+                    SDL_PushEvent(&e);
+                    return true;
+                }
             }
             hist.push(s.menu_pad());
             // Skip on fresh Cross/Circle/Start/Select presses, like the menu movie pages.

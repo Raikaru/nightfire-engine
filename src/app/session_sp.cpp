@@ -98,16 +98,27 @@ const Checkpoint kDoubleCrossCheckpoints[] = {
         Vec3{-6.0f, 5.36f, 36.6f}, 2.67f, 18, {}, {0x06000083, 0x06000082}},
 };
 
+const Checkpoint kPhoenixFireCheckpoints[] = {
+    {"phoenix-stairwell", "Upper stairwell", "07000011.bin", Vec3{15.71f, 47.83f, -5.38f}, 1.57f, -1,
+        {{18, 1}, {56, 1}}, {0x060008c0}},
+    {"phoenix-stair-exit", "Lower stairwell exit", "07000011.bin", Vec3{15.51f, 16.13f, -3.03f}, -2.54f, -1,
+        {{18, 1}, {56, 1}}, {0x060008c0}},
+    {"phoenix-offices", "Lower office floor", "07000012.bin", std::nullopt, 0, -1, {}},
+    {"phoenix-shaft", "Elevator shaft", "0700004a.bin", std::nullopt, 0, -1, {{77, 1}}},
+    {"phoenix-lobby", "Lobby arrival", "07000013.bin", std::nullopt, 0, -1, {}},
+};
+
 std::span<const Checkpoint> mission_checkpoints(std::uint32_t mission_base) {
     switch (mission_base) {
     case 0x07000001: return kDoubleCrossCheckpoints;
     case 0x07000005: return kExchangeCheckpoints;
+    case 0x07000011: return kPhoenixFireCheckpoints;
     default: return {};
     }
 }
 
 const Checkpoint* find_checkpoint(std::string_view key) {
-    for (const auto base : {0x07000001u, 0x07000005u}) {
+    for (const auto base : {0x07000001u, 0x07000005u, 0x07000011u}) {
         for (const auto& checkpoint : mission_checkpoints(base))
             if (checkpoint.key == key) return &checkpoint;
     }
@@ -766,6 +777,7 @@ struct SpSession::Impl {
             wc = camera_for_eye_yaw_pitch(cutscene->eye, std::atan2(f[0], f[2]),
                                           std::asin(std::clamp(f[1], -1.0f, 1.0f)));
             wc.fovy = cutscene->fov;
+            if (level_id == 0x0700004a) wc.right_override = cutscene->right;
         } else if (mounted_gun) {
             wc = camera_for_eye_yaw_pitch(mounted_gun->eye, mounted_gun->yaw, mounted_gun->pitch);
             wc.fovy = kViewFovY * .5f;
@@ -883,6 +895,14 @@ struct SpSession::Impl {
             hud->draw_subtitle(ui, text);
         } else {
             hud->draw(ui, text);
+            if (mission_sys && player.alive() && player.enabled()) {
+                const auto probe = player.activation_probe();
+                if (mission_sys->objects().can_open_load_door(probe.center, probe.radius)) {
+                    ui.fill({24, 113, ui::kScreenW - 48, 24}, {24, 12, 8, 120});
+                    text.draw(ui::kScreenW * .5f, 128, ctx.assets.strings.label(0x02000009),
+                              ui::TextStyle{.font = 3, .drop_shadow = true, .align = ui::Align::Center});
+                }
+            }
             if (mounted_gun) {
                 const float x = ui::kScreenW * .9375f, y = ui::kScreenH * .66f;
                 const float height = ui::kScreenH * .22f, used = height * mounted_gun->heat;

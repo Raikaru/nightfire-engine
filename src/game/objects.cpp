@@ -80,7 +80,9 @@ std::array<float, 3> SpObjects::placement_pos(std::size_t placement) const {
 void SpObjects::build() {
     const MapChunk* map = level_.map() ? &level_.map()->chunk : nullptr;
     if (!map) return;
-    const bool tower_keypads = level_id_ == 0x0700000a || level_id_ == 0x0700000b;
+    const bool phoenix_upper = level_id_ == 0x07000011;
+    const bool phoenix_office = level_id_ == 0x07000012;
+    const bool tower_keypads = level_id_ == 0x0700000a || level_id_ == 0x0700000b || phoenix_upper || phoenix_office;
     if (tower_keypads) {
         // Locks_Init builds four-digit codes from a mission seed. Keep the
         // code stream separate from the simulation's shared RNG.
@@ -92,6 +94,7 @@ void SpObjects::build() {
         transient_channels_[kOfficeLaserTest] = true;
         transient_channels_[kExecutiveLaserTest] = true;
     }
+    if (phoenix_office) transient_channels_[135] = true;
     for (std::size_t i = 0; i < level_.placements().size(); ++i) {
         const Placement& p = level_.placements()[i];
         if (p.instance >= map->statics.size()) continue;
@@ -113,6 +116,9 @@ void SpObjects::build() {
             d.lock_channel = uparam16(s, 3);
             // Nightshift uses Door_IsLocked's active-unlock channel polarity.
             d.lock_requires_signal = level_id_ >= 0x07000009 && level_id_ <= 0x0700000b && d.lock_channel != 0;
+            if ((phoenix_upper && (d.lock_channel == 18 || d.lock_channel == 90)) ||
+                (phoenix_office && d.lock_channel == 10))
+                d.lock_requires_signal = true;
             d.open_sound = uparam16(s, 5);
             d.close_sound = uparam16(s, 6);
             d.locked_sound = uparam16(s, 7);
@@ -122,10 +128,21 @@ void SpObjects::build() {
             d.rate = 1.0f / 60.0f;  // full swing in ~1 s at 30 Hz (see `Door_Interp` advance)
             d.spline = uparam(s, 4) != 0;  // `+112 & 1`: spline vs keyframe framelist eval
             d.auto_door = (d.flags & 2) != 0;  // `obj+244 & 2`: proximity doors (data: p0 = 2)
+            if (level_id_ == 0x0700004a && d.auto_door) {
+                d.drone_only = true;
+                d.lock_requires_signal = d.lock_channel != 0;
+            }
             const auto state_flags = uparam(s, 8) | uparam(s, 9);
             d.opening = (state_flags & 4) != 0;
             d.progress = d.opening ? 1.0f : 0.0f;
             d.hold_open = (state_flags & 0x20) != 0;
+            // Upper-floor fake doors and unused stairwell landings share a permanent lock.
+            d.fixed_closed = phoenix_upper && d.lock_channel == 200;
+            if (d.fixed_closed) {
+                d.opening = false;
+                d.progress = 0;
+                d.rate = 0;
+            }
             if (d.opening && d.unlock_channel != 0) channels_.set(d.unlock_channel, true);
             doors_.push_back(d);
             break;
@@ -155,6 +172,10 @@ void SpObjects::build() {
             }
             if (level_id_ == 0x0700000b && t.out_channel == 53 && (t.touch_mask & 4))
                 t.gate_channel = 79;
+            if (phoenix_office && t.out_channel == 73 && (t.touch_mask & 4))
+                t.disable_channel = 0;  // the elevator reminder does not lock the security console
+            if (phoenix_office && t.out_channel == 31 && (t.touch_mask & 8))
+                t.gate_channel = 73;  // entering the elevator ends the floor after the override
             triggers_.push_back(t);
             break;
         }
@@ -173,6 +194,14 @@ void SpObjects::build() {
             // first objective in the next map.
             if (level_id_ == 0x0700000c && t.level_id == 0x0700000d && t.inputs[1] == 0)
                 t.inputs[1] = 35;
+            if (phoenix_office && t.level_id == 0x0700004a)
+                t.inputs[2] = 77;
+            if (phoenix_upper && t.level_id == 0x07000012) {
+                // The overlapping channel-30 load point shows a false denial on approach.
+                // The visible stairwell door is the exit operated by Action.
+                if (t.out_channel == 30 && t.inputs[0] == 0) break;
+                if (t.inputs[0] == 31) t.touch_mask = 4;
+            }
             t.gate_channel = uparam16(s, 10);
             triggers_.push_back(t);
             break;
@@ -355,7 +384,7 @@ void SpObjects::build() {
                 q_worm_computers_.push_back({i, channel});
             const auto code = uparam16(s, 0);
             if (tower_keypads && code > 0 && code < keypad_codes_.size() && uparam(s, 3) == 0)
-                code_readers_.push_back({i, code});
+                code_readers_.push_back({i, code, channel});
             break;
         }
         case 46:  // Lock_Create: p0 = lock type, p1 = key, p5 = unlocked channel
@@ -505,13 +534,13 @@ void SpObjects::build() {
         }
         for (DoorObject& d : doors_) {
             const Placement& dp = level_.placements()[d.placement];
-            if (dp.instance == ref.static_index && tracks[ref.path_index].keys.size() >= 2) {
+            if (!d.fixed_closed && dp.instance == ref.static_index && tracks[ref.path_index].keys.size() >= 2) {
                 d.path = tracks[ref.path_index].keys;
                 d.has_path = true;
                 d.swing = false;
-                // Door_SetupSwing starts manual hinges at the midpoint. Nightshift's
+                // Door_SetupSwing starts manual hinges at the midpoint. The tower's
                 // three keys describe two open sides with the closed pose between them.
-                d.swings_both_ways = level_id_ >= 0x07000009 && level_id_ <= 0x0700000b &&
+                d.swings_both_ways = ((level_id_ >= 0x07000009 && level_id_ <= 0x0700000b) || phoenix_upper) &&
                     !d.signal_driven && d.flags == 0 && d.path.size() == 3;
                 if (d.signal_driven) d.rate = 1.0f / (ref.aux == 0 ? 75.0f : float(ref.aux));
             }
@@ -722,6 +751,10 @@ void SpObjects::door_pose(DoorObject& d, std::array<float, 16>& out) const {
     m[8] = 2 * (x * z + y * w);
     m[9] = 2 * (y * z - x * w);
     m[10] = 1 - 2 * (x * x + y * y);
+    // The left skybridge shutters slide with the orientation of their placements.
+    // The translation tracks' quaternions turn these meshes 90 degrees out of their frame.
+    if (level_id_ == 0x07000012 && d.open_signal == 88 && (p.instance == 657 || p.instance == 676))
+        m = p.transform;
     m[12] = pos[0];
     m[13] = pos[1];
     m[14] = pos[2];
@@ -881,7 +914,7 @@ void SpObjects::update_script_entities(const std::vector<ScriptEntity>& ents) {
 }
 
 bool SpObjects::door_locked(const DoorObject& d) const {
-    return d.lock_channel != 0 && channels_.on(d.lock_channel) != d.lock_requires_signal;
+    return d.fixed_closed || (d.lock_channel != 0 && channels_.on(d.lock_channel) != d.lock_requires_signal);
 }
 
 void SpObjects::set_door_target(DoorObject& door, bool open, const Vec3& from) {
@@ -899,6 +932,7 @@ void SpObjects::set_door_target(DoorObject& door, bool open, const Vec3& from) {
 }
 
 bool SpObjects::use_door(DoorObject& d, const Vec3& from) {
+    if (d.drone_only) return false;
     if (d.signal_driven) {
         if (!d.action_opens || d.opening) return false;
         channels_.set(d.open_signal, true);
@@ -971,6 +1005,23 @@ bool SpObjects::use_switch(Switch& sw) {
     return false;
 }
 
+const TriggerObject* SpObjects::load_door_at(const Vec3& center, float radius) const {
+    for (const auto& trigger : triggers_) {
+        if (trigger.type != 10 || !(trigger.touch_mask & 4)) continue;
+        Vec3 lo, hi;
+        object_bounds(trigger.placement, lo, hi);
+        if (center[0] >= lo[0] - radius && center[0] <= hi[0] + radius &&
+            center[1] >= lo[1] - radius && center[1] <= hi[1] + radius &&
+            center[2] >= lo[2] - radius && center[2] <= hi[2] + radius)
+            return &trigger;
+    }
+    return nullptr;
+}
+
+bool SpObjects::can_open_load_door(const Vec3& center, float radius) const {
+    return load_door_at(center, radius) != nullptr;
+}
+
 bool SpObjects::activate_at(const Vec3& center, float radius, std::optional<Vec3> actor_pos) {
     if (mounted_gun_ || request_mounted_gun(center, actor_pos.value_or(center), radius)) return true;
     // The probe tests against object volumes (`Collide_SphereIntersect` radius 1.0), not centers.
@@ -1007,12 +1058,18 @@ bool SpObjects::activate_at(const Vec3& center, float radius, std::optional<Vec3
         if (dist_to(reader.placement) != 0) continue;
         const auto& code = keypad_codes_[reader.code_index];
         keypad_hint_ = std::string(code.data(), code.size());
+        if ((level_id_ == 0x07000011 || level_id_ == 0x07000012) && reader.read_channel != 0)
+            channels_.set(reader.read_channel, true);
         return true;
     }
     for (const auto& target : script_action_triggers_) {
         const float reach = radius + target.reach;
         if (channels_.on(target.channel) || dist2(center, target.center) > reach * reach) continue;
         channels_.set(target.channel, true);
+        return true;
+    }
+    if (const auto* door = load_door_at(center, radius)) {
+        channels_.set(door->inputs[0], true);
         return true;
     }
     for (auto& trigger : triggers_) {
@@ -1022,6 +1079,12 @@ bool SpObjects::activate_at(const Vec3& center, float radius, std::optional<Vec3
             continue;
         if (trigger.type == 1) trigger.once_fired = true;
         channels_.set(int(trigger.out_channel), true);
+        // The duplicated lift control volumes in the security room share one terminal.
+        if (level_id_ == 0x07000012 && (trigger.out_channel == 73 || trigger.out_channel == 89)) {
+            channels_.set(73, true);
+            channels_.set(89, true);
+            channels_.set(135, false);
+        }
         return true;
     }
     if (level_id_ == 0x0700000b) {
@@ -1033,7 +1096,7 @@ bool SpObjects::activate_at(const Vec3& center, float radius, std::optional<Vec3
     DoorObject* best_door = nullptr;
     float best_d = radius * radius;
     for (DoorObject& d : doors_) {
-        if (d.signal_driven && (!d.action_opens || d.opening)) continue;
+        if (d.fixed_closed || d.drone_only || (d.signal_driven && (!d.action_opens || d.opening))) continue;
         float dd = dist_to(d.placement);
         if (d.swings_both_ways && d.has_local) {
             Mat4 pose;
@@ -1414,6 +1477,9 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
         // Proximity scan (`Door_Update` sphere test): anyone within ~3 m of the panel.
         bool near = false;
         for (const Toucher& t : touchers) {
+            // Match the guard standing behind this floor's panels, at z=-0.9.
+            if (d.drone_only && (t.is_player || t.pos[2] < center[2] - .9f ||
+                                 std::abs(t.pos[1] - center[1] - 1.15f) > 1.5f)) continue;
             if (dist2(center, t.pos) < (3.0f + t.radius) * (3.0f + t.radius)) {
                 near = true;
                 break;
@@ -1481,7 +1547,7 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
                     d.locked_shown = false;
                     // Both secure-room leaves are linked to the card reader and
                     // share a channel even though their authored origins are zero.
-                    if (d.auto_door && (near || d.group == 1)) d.opening = true;
+                    if (d.auto_door && (near || (!d.drone_only && d.group == 1))) d.opening = true;
                 }
                 if (use_near(d.placement, 2.5f)) use_door(d, center);
             } else if (d.locked_shown) {  // frozen by the denied path; the unlock channel releases it
@@ -1582,7 +1648,7 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
         };
         bool player_touch = (t.touch_mask & 8) != 0 &&
             (mesh_trigger && has_capsule ? touched_meshes[t.placement] : touching(t.placement, true));
-        if (!player_touch && (t.touch_mask & 8) != 0 && t.type == 2 && mesh_trigger) {
+        if (!player_touch && (t.touch_mask & 8) != 0 && (t.type == 2 || level_id_ == 0x0700004a) && mesh_trigger) {
             // A capsule wholly inside a touch volume may miss every boundary triangle.
             player_touch = std::any_of(touchers.begin(), touchers.end(), [&](const Toucher& actor) {
                 return actor.is_player && inside_volume(actor);

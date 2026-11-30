@@ -196,7 +196,9 @@ Vec3 Camera::forward() const {
     return {-std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch)};
 }
 
-Vec3 Camera::right() const { return {std::cos(yaw), 0, -std::sin(yaw)}; }
+Vec3 Camera::right() const {
+    return right_override.value_or(Vec3{std::cos(yaw), 0, -std::sin(yaw)});
+}
 
 Mat4 Camera::view() const {
     Vec3 f = forward(), r = right(), u = cross(r, f);

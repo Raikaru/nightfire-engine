@@ -52,6 +52,7 @@ struct AppConfig {
     // Settings screen (not on the disc): display and opt-in accessibility. Defaults keep the original look.
     bool fullscreen = false;
     bool vsync = true;
+    int msaa_samples = 0;           // 0, 2 or 4. Applied when the window is created.
     int crosshair_style = 0;        // 0 the game's crosshair, else ui::CrosshairStyle
     bool high_contrast = false;     // HUD text and menu prompts on dark plates with a solid outline
     bool colorblind_teams = false;  // team colours from a colour-blind-safe pair, plus team shapes

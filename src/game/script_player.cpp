@@ -182,15 +182,15 @@ void CutscenePlayer::interpolate(Stream& s) {
         begin = s.entity_first;
         end = s.entity_last;
     }
+    const auto set_camera = [&](const Vec3& position, const std::array<float, 4>& q, float fov) {
+        const Mat4 axes = quat_trans_to_mat({q[0], q[1], q[2], q[3]}, {});
+        s.eye = position;
+        s.forward = {axes[8], axes[9], axes[10]};
+        s.camera_right = {-axes[0], -axes[1], -axes[2]};
+        s.fov = std::clamp(fov * (4.0f / 3.0f), 0.1f, 2.5f);
+    };
     if (begin >= end) {
-        if (s.has_camera) {
-            const auto p = key_pos(begin);
-            const auto q = key_quat(begin);
-            s.eye = p;
-            s.forward = {2 * (q[0] * q[2] + q[3] * q[1]), 2 * (q[1] * q[2] - q[3] * q[0]),
-                         1 - 2 * (q[0] * q[0] + q[1] * q[1])};
-            s.fov = std::clamp(key_aux(begin) * (4.0f / 3.0f), 0.1f, 2.5f);
-        }
+        if (s.has_camera) set_camera(key_pos(begin), key_quat(begin), key_aux(begin));
         if (s.has_entity) {
             s.epos = key_pos(begin) * translation_scale_;
             s.equat = key_quat(begin);
@@ -214,12 +214,7 @@ void CutscenePlayer::interpolate(Stream& s) {
         for (int k = 0; k < 3; ++k) p[std::size_t(k)] = pa[std::size_t(k)] * w0 + pb[std::size_t(k)] * w1;
         fov = key_aux(std::size_t(seg.i1)) * w0 + key_aux(std::size_t(seg.i2)) * w1;
     }
-    if (s.has_camera) {
-        s.eye = p;
-        s.forward = {2 * (q[0] * q[2] + q[3] * q[1]), 2 * (q[1] * q[2] - q[3] * q[0]),
-                     1 - 2 * (q[0] * q[0] + q[1] * q[1])};
-        s.fov = std::clamp(fov * (4.0f / 3.0f), 0.1f, 2.5f);
-    }
+    if (s.has_camera) set_camera(p, q, fov);
     if (s.has_entity) {
         s.epos = p * translation_scale_;
         s.equat = q;
@@ -515,6 +510,7 @@ std::optional<CutscenePlayer::Camera> CutscenePlayer::camera() const {
             c.eye = s.eye;
             c.forward = s.forward;
             c.fov = s.fov;
+            c.right = s.camera_right;
             return c;
         }
     }

@@ -188,6 +188,19 @@ void report_result(const FrontendResult& r) {
 constexpr std::uint32_t kPageMissionSelect = 0x4000001C;
 constexpr std::uint32_t kPageMainMenu = 0x40000002;
 
+// The PS2 disc ships opening PSS files for these seven campaign entries.
+constexpr std::uint32_t mission_opening_movie(std::uint32_t level) {
+    switch (level) {
+    case 0x07000001: case 0x07000005: case 0x07000009: case 0x0700000c:
+    case 0x07000011: case 0x07000014:
+        return level + 0x00100000;
+    case 0x0700001b:
+        return 0x07100018;  // Equinox's video uses the earlier space-station map number.
+    default:
+        return 0;
+    }
+}
+
 bool run_frontend(AppContext& ctx, Window& window, ui::Renderer& ui, ui::TextRenderer& text, AppConfig& cfg,
                   audio::AudioSystem* audio, const std::string& press, const std::string& shot,
                   const std::optional<std::uint32_t>& first_page, FrontendResult& out, bool match_takes_shot = false) {
@@ -546,6 +559,7 @@ void usage(const char* prog) {
                  "  --give ID: debug equip (scoped-capture hook): give + select the weapon at session start.\n"
                  "  --checkpoint truck|library|safe|gondola: start an Exchange debug checkpoint.\n"
                  "  --checkpoint mayhew-escort|mayhew-computer|geishas|pond|dragon-safe|servants|assassin: start a Double Cross debug checkpoint.\n"
+                 "  --checkpoint phoenix-stairwell|phoenix-stair-exit|phoenix-offices|phoenix-shaft|phoenix-lobby: start a Phoenix Fire debug checkpoint.\n"
                  "  --drive alps --checkpoint garage|forest|gate|bridge|chalet|pursuit|lower-forest: start Alpine Escape there.\n"
                  "  --drive alps2 --checkpoint start|village|market|bridge-jump|ice-lake|airstrip: start Enemies Vanquished there.\n"
                  "  --drive paris --checkpoint helicopter|chase|roadblock|quays|final-pursuit: start Paris Prelude there.\n",
@@ -645,7 +659,9 @@ int run(int argc, char** argv) {
                         !args.movie.empty() || !args.connect.empty();
     const bool headless_opts = args.frames >= 0 || !args.shot.empty() || !args.press.empty() || !args.inputs.empty();
     const bool hidden = (direct && headless_opts) || (!direct && (!args.press.empty() || !args.shot.empty()));
-    Window window("nightfire", args.width, args.height, hidden);
+    Window window("nightfire", args.width, args.height, hidden, cfg.msaa_samples);
+    if (cfg.msaa_samples != 0)
+        std::printf("MSAA samples: %d active (%d requested)\n", window.msaa_samples(), cfg.msaa_samples);
 
     // Frontend menu audio (best effort: the shared SFX ids, volumes from the settings).
     SoundArchive archive(args.gamedir);
@@ -1023,6 +1039,13 @@ int run(int argc, char** argv) {
                 continue;
             }
             if (result.action == FrontendResult::Action::StartMission) {
+                if (const auto movie = mission_opening_movie(result.level_id)) {
+                    const auto& pads = input_devices().gamepads();
+                    MovieScreen screen(window, ui, text, menu_audio_ptr, pads.empty() ? nullptr : pads.front(),
+                                       ctx->gamedir);
+                    screen.play(movie, {}, -1, !args.mute);
+                    if (SDL_HasEvent(SDL_EVENT_QUIT)) return 0;
+                }
                 // The mission map can also name a driving mission: launch it on the DRIVING side.
                 if (const auto* mission = driving::driving_mission_for_id(result.level_id)) {
                     AppConfig driving_cfg = cfg;

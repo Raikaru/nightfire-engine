@@ -20,7 +20,7 @@ ui::Accessibility accessibility_from_config(const AppConfig& cfg);
 void apply_settings(const AppConfig& cfg, Window& window, ui::Renderer& renderer, audio::AudioSystem* audio);
 
 // The Settings screen (main menu Square): display, audio, accessibility and PC controls drawn in the front
-// end's multiplayer-page style. Changes apply at once and are saved to nightfire.cfg when the screen closes.
+// end's multiplayer-page style. Changes are saved when the screen closes. MSAA applies at restart.
 // `press` replays `set-up`, `set-down`, `set-left`, `set-right`, `set-cross` and `set-circle` tokens (other tokens are
 // skipped); with a script the screen draws once, saves `shot` when given, and returns.
 void run_settings(const AppContext& ctx, Window& window, ui::Renderer& renderer, ui::TextRenderer& text,

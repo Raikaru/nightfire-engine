@@ -263,7 +263,11 @@ void anim_update(Drone& d) {
     const bool changing_posture = !d.is_bot() && a.cur_type == 5 && a.clip_running;
     if (a.req_state != 0 && !(changing_posture && a.req_state <= kWalkLimp)) {
         int blend = a.req_blend, flag = 0;
-        std::uint16_t id = data->anim_for(a.cur_state, a.req_state, a.req_variant, &blend, &flag);
+        // The adjacent rope states share transition entries pointing at the old pose.
+        // Movement already switches between the two directly, so use each state's loop.
+        const bool rope_pose = a.req_state == kAbseilHang || a.req_state == kAbseilSlide;
+        std::uint16_t id = rope_pose ? data->state(a.req_state).default_anim
+                                     : data->anim_for(a.cur_state, a.req_state, a.req_variant, &blend, &flag);
         const auto can_play = [&](std::uint16_t anim) {
             return anim != 0xffff && anim != 0 && data->script(anim, d.sub_class) != 0;
         };

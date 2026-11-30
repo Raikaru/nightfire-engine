@@ -106,7 +106,8 @@ bool weapon_raised(const Drone& d) {
     // collbody+0xC8 & 0x1000 (anim-driven): the gun is up in every aiming / shooting / cover pose.
     const int s = d.anim.cur_state;
     return d.anim.cur_type == 4 || (s >= kAimBackoff && s <= kCrouchCover) || s == kCStand || s == kShoot ||
-           s == k180Aim || s == k90AimLeft || s == k90AimRight || s == kzNinjaAimStand || s == kCCrouch;
+           s == k180Aim || s == k90AimLeft || s == k90AimRight || s == kzNinjaAimStand || s == kCCrouch ||
+           s == kAbseilHang || s == kAbseilSlide;
 }
 
 // ---- targetting / hit chance ----------------------------------------------------------------------------------------
@@ -264,6 +265,8 @@ bool ready2fire(Drone& d) {
     if (!weapon_raised(d)) return false;
     const Vec3 origin = muzzle_position(d);
     Vec3 to = d.opp_pos - origin;
+    // The rope pose aims down toward Bond rather than along the root's horizontal forward vector.
+    if (d.anim.cur_state == kAbseilHang || d.anim.cur_state == kAbseilSlide) to[1] = 0.0f;
     const float len = length(to);
     if (len < 1e-4f) return true;
     to = to * (1.0f / len);
