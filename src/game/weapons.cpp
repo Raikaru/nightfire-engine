@@ -874,6 +874,26 @@ void WeaponSystem::weapon_firing(int slot, PlayerWeapons& p, World& world, Frame
     if (p.current == kNoWeapon) return;
     if (!world.player(slot)->water.surfaced && !d.has(wf1::kFireUnderwater)) held = pressed = false;
 
+    if ((d.id == 86 || d.id == 87) && tuning_.mode == GameMode::SinglePlayer) {
+        if (held && (p.anim_state == WeaponAnim::Idle || p.anim_state == WeaponAnim::Firing)) {
+            const Player& player = *world.player(slot);
+            const Vec3 from = player.eye();
+            const Vec3 end = from + view_forward(player.yaw, player.view_pitch()) * d.range;
+            const auto hit = trace_segment(world, from, end, slot, collect_victims(world));
+            events_.decryptor_uses.push_back({from, hit.world || hit.victim >= 0 ? hit.point : end, d.id});
+        }
+        return;
+    }
+    if (d.base == 84 && tuning_.mode == GameMode::SinglePlayer) {
+        if (pressed && p.anim_state == WeaponAnim::Idle) {
+            const Player& player = *world.player(slot);
+            const Vec3 from = player.eye();
+            const Vec3 end = from + player.view_direction() * d.range;
+            const auto hit = trace_segment(world, from, end, slot, collect_victims(world));
+            events_.photos.push_back({from, hit.world || hit.victim >= 0 ? hit.point : end});
+        }
+        return;
+    }
     const int need = d.rounds_per_shot;
     // The command detonates the projectile already in flight, including the last round.
     if (pressed) {
@@ -1038,6 +1058,14 @@ void WeaponSystem::init_bullet(int slot, PlayerWeapons& p, World& world) {
     const Player* pl = world.player(slot);
     if (!pl) return;
     const Vec3 head = pl->eye();
+    if (d.id == 88 && tuning_.mode == GameMode::SinglePlayer) {
+        // PCQWorm_Update reacts to this gadget only. Use its stock two-metre range and clip
+        // the interaction to the nearest wall, moving object, or character.
+        const Vec3 end = head + view_forward(pl->yaw, pl->view_pitch()) * d.range;
+        const auto hit = trace_segment(world, head, end, slot, collect_victims(world));
+        events_.q_worm_uses.push_back({head, hit.world || hit.victim >= 0 ? hit.point : end});
+        return;
+    }
     // The watch follows the reticle when cutting small targets and ignores combat auto-aim.
     const bool cutting_beam = (d.flags2 & wf2::kLaserBeam) != 0;
     const Vec3 fwd = cutting_beam ? view_forward(pl->yaw, pl->view_pitch()) : aim_direction(slot, world);

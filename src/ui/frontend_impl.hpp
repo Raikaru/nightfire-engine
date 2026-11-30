@@ -61,6 +61,8 @@ struct Frontend::Impl : ui::MenuHost {
     void apply_profile(Profile profile);
     bool save_profile_snapshot();
     std::map<std::uint32_t, int> tweaks;     // P_TWEAKS/P_TWEAKS2 cheats by control id (C_CH*)
+    std::string keypad_digits;
+    bool p_lock_keypad(ui::Control&, const ui::Msg&);
     std::string name_entry;          // P_CNNAME letter grid buffer (max 8 chars)
     bool av_confirmed = false;       // P_CNAVOPTIONS confirm keeps slider/radio edits
     int screen_entry_x = 0, screen_entry_y = 0;  // P_SCREENADJUST entry values (0x6b restores)

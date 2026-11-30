@@ -267,6 +267,12 @@ void anim_update(Drone& d) {
         const auto can_play = [&](std::uint16_t anim) {
             return anim != 0xffff && anim != 0 && data->script(anim, d.sub_class) != 0;
         };
+        if (a.req_state == kStunDart1 || a.req_state == kStunDart2) {
+            // The default states hold the fallen loop. Enter through the
+            // authored collapse, which chains to that loop after the fall.
+            const auto collapse = std::uint16_t(a.req_state == kStunDart1 ? 240 : 241);
+            if (can_play(collapse)) id = collapse;
+        }
         if (!can_play(id)) {
             // GetDAnimForCall fallback: no transition record from the current anim (always the case on a
             // cold start from kUndefined) -> the requested state's default clip. Without this no drone anim

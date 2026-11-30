@@ -203,6 +203,9 @@ int state_stun_dart_impact(Drone& d, const Msg& m) {
         stop(d);
         sx(d).running_to_alarm = false;
         alert_status_set(d, AlertStatus::Relaxed);
+        // The dart interrupts the current gesture and its pending completion.
+        d.anim.clip_running = d.anim.clip_end_event = false;
+        d.anim.next_anim = d.anim.end_state = d.anim.end_msg = 0;
         const int fall = anim_can_do(d, kStunDart1) ? kStunDart1 : kStunDart2;
         if (anim_can_do(d, fall)) anim_call(d, 0, fall, 0, kStStunDartLoop);
         else d.set_state(kStStunDartLoop);

@@ -117,12 +117,13 @@ const Checkpoint* find_checkpoint(std::string_view key) {
 Camera interpolate_camera(const Vec3& previous_eye, float previous_yaw, float previous_pitch,
                           const Player& current, float alpha) {
     const Vec3 eye = previous_eye + (current.shaken_eye() - previous_eye) * alpha;
-    const float yaw = previous_yaw + std::remainder(current.yaw - previous_yaw, kTau) * alpha;
+    const float yaw = previous_yaw + std::remainder(current.view_yaw() - previous_yaw, kTau) * alpha;
     const float pitch = previous_pitch + (current.view_pitch() - previous_pitch) * alpha;
     return camera_for_eye_yaw_pitch(eye, yaw, pitch);
 }
 // P_ENDMISSION lives in the level-bin menu script (frontend_level.cpp); P_NFRESULTS in the frontend script.
 constexpr std::uint32_t kPageEndMission = 0x40000042;
+constexpr std::uint32_t kPageLockKeypad = 0x40000021;
 
 // Menu pad from the keyboard plus the first gamepad's buttons (the shared menu bindings).
 PadState menu_pad(SDL_Gamepad* gamepad) { return input_bindings().sample(InputContext::Menu, gamepad); }
@@ -192,6 +193,7 @@ struct SpSession::Impl {
     };
     std::map<std::pair<std::size_t, std::uint16_t>, ScriptSound> script_sounds;
     audio::SfxHandle watch_laser_sound = 0;
+    audio::SfxHandle mounted_laser_sound = 0;
     std::int32_t next_script_sound_tag = 1;
     float step_distance = 0.0f;
     SDL_Gamepad* gamepad = nullptr;
@@ -292,8 +294,8 @@ struct SpSession::Impl {
             mission_base = entry.base;
             mission_sys = mission.get();
             mission_sys->set_character_bank(bank.get());
-            world->player(0)->set_use_handler([mission = mission_sys](const Player::ActivationProbe& probe) {
-                return mission->objects().activate_at(probe.center, probe.radius);
+            world->player(0)->set_use_handler([mission = mission_sys, player = world->player(0)](const Player::ActivationProbe& probe) {
+                return mission->objects().activate_at(probe.center, probe.radius, player->pos);
             });
             world->add_system(std::move(mission));
             weapons->attach(*world);
@@ -358,6 +360,10 @@ struct SpSession::Impl {
         archive = std::make_unique<SoundArchive>(std::filesystem::path(ctx.gamedir));
         audio = std::make_unique<audio::AudioSystem>(*archive);
         audio->enter_level(level_id);
+        // The executive laser countdown can outlive its source map and PA bank.
+        if (level_id == 0x0700000b)
+            if (const auto bank = SoundArchive::level_bank_hash(0x0700000a))
+                audio->load_fallback_bank_hash(*bank);
         std::vector<MapSound> map_sounds;
         for (const auto& chunk : level->chunks()) {
             for (const auto& block : chunk.chunk.blocks) {
@@ -438,11 +444,21 @@ struct SpSession::Impl {
     void audio_frame(const Vec3& previous_pos) {
         update_listener();
         constexpr std::uint32_t watch_laser_sfx = 18; // SFX_GADGET_WATCH_LASER_SHOOT
-        const bool cutting = !weapons->events().beams.empty();
-        if (cutting && !audio->is_playing(watch_laser_sound))
-            watch_laser_sound = audio->play_sfx(watch_laser_sfx);
-        else if (!cutting && watch_laser_sound != 0)
-            audio->stop_sfx(std::exchange(watch_laser_sound, 0));
+        const auto& beams = weapons->events().beams;
+        const auto update_laser_sound = [&](bool mounted, std::uint32_t sound, audio::SfxHandle& handle) {
+            const auto active = std::find_if(beams.begin(), beams.end(), [mounted](const auto& beam) {
+                return beam.mounted == mounted;
+            });
+            if (active == beams.end()) {
+                if (handle != 0) audio->stop_sfx(std::exchange(handle, 0));
+            } else if (!audio->is_playing(handle)) {
+                audio::PlayOptions options;
+                if (mounted) options.position = active->from;
+                handle = audio->play_sfx(sound, options);
+            }
+        };
+        update_laser_sound(false, watch_laser_sfx, watch_laser_sound);
+        update_laser_sound(true, 1307, mounted_laser_sound);
         for (const SoundEvent& e : weapons->events().sounds) {
             if (e.id == int(watch_laser_sfx)) continue; // owned by beam activity, not its animation cue
             if (e.positional) {
@@ -577,22 +593,32 @@ struct SpSession::Impl {
         HudState hs;
         weapons->fill_hud(0, hs);
         const auto& player = *world->player(0);
-        hud->enable(HudPane::Air, player.substate == SubState::Swim);
-        hs.air_visible = (player.water.meter_flags & 0x10) != 0;
+        const bool hanging = player.substate == SubState::Wire;
+        hud->enable(HudPane::Air, player.substate == SubState::Swim || hanging);
+        hs.air_visible = hanging || (player.water.meter_flags & 0x10) != 0;
         hs.air = player.water.air;
+        hs.wire = player.wire_grip_used();
         hs.context_icon = player.icon_context();
         hs.controller_style = world->settings(0).controller_style;
         hs.bond_moment = std::exchange(bond_popup, false);
-        if (mission_sys) hs.mission_fail_label = mission_sys->fail_label();
+        if (mission_sys) {
+            hs.mission_fail_label = mission_sys->fail_label();
+            hs.night_mode = std::uint16_t(mission_sys->vision_mode());
+            hs.night_frames = mission_sys->vision_charge();
+        }
+        hud->enable(HudPane::NightSight, hs.night_mode == 1);
+        hud->enable(HudPane::XRay, hs.night_mode == 2);
         if (const auto* missile = player.alive() && player.enabled() ? weapons->guided_projectile(0) : nullptr) {
             hs.redeemer_flying = true;
             hs.redeemer_charge = missile->travelled / weapons->table().weapon(missile->weapon).range;
             hs.crosshair_enabled = false;
         }
         hud->enable(HudPane::Redeemer, hs.redeemer_flying);
-        const bool wall_hug = !(mission_sys && mission_sys->script_camera()) && player.substate == SubState::Creep;
-        if (wall_hug) hs.cam_mode = 1;
-        if (hud->enabled(HudPane::Ammo) == wall_hug) hud->enable(HudPane::Ammo, !wall_hug);
+        const bool third_person = !(mission_sys && mission_sys->script_camera()) &&
+                                  (player.substate == SubState::Creep || player.on_wire());
+        if (third_person) hs.cam_mode = 1;
+        const bool hide_ammo = third_person || player.substate == SubState::Gun;
+        if (hud->enabled(HudPane::Ammo) == hide_ammo) hud->enable(HudPane::Ammo, !hide_ammo);
         hud->update(hs);
     }
 
@@ -683,6 +709,12 @@ struct SpSession::Impl {
 
     void poll_mission() {
         if (!mission_sys) return;
+        if (const auto code = mission_sys->objects().take_keypad_hint()) {
+            std::string hint(ctx.assets.strings.label(0x02000014));
+            if (const auto format = hint.find("%c%c%c%c"); format != std::string::npos) hint.replace(format, 8, *code);
+            else hint = "Keycode " + *code;
+            hud->add_message({HudMsgType::Info, 0xFFFFFFFF, std::move(hint), 180});
+        }
         if (auto smoke = mission_sys->take_copter_smoke()) effects->emit_aircraft_smoke(*smoke);
         for (const auto& spawn : mission_sys->take_spawns()) spsys->spawn_scripted(spawn.pos, spawn.args);
         for (const MissionSystem::Sound& s : mission_sys->take_sounds()) play_mission_sound(s);
@@ -725,13 +757,18 @@ struct SpSession::Impl {
         wc.fovy = kViewFovY / std::max(1.0f, weapons->zoom(0));
         const Player& player = *world->player(0);
         const auto cutscene = mission_sys ? mission_sys->script_camera() : std::nullopt;
+        const auto mounted_gun = mission_sys ? mission_sys->objects().mounted_gun_view() : std::nullopt;
         const auto* missile = !cutscene && player.alive() && player.enabled() ? weapons->guided_projectile(0) : nullptr;
         const bool wall_hug = !cutscene && player.substate == SubState::Creep;
+        const bool hanging = !cutscene && player.on_wire();
         if (cutscene) {
             const Vec3& f = cutscene->forward;
             wc = camera_for_eye_yaw_pitch(cutscene->eye, std::atan2(f[0], f[2]),
                                           std::asin(std::clamp(f[1], -1.0f, 1.0f)));
             wc.fovy = cutscene->fov;
+        } else if (mounted_gun) {
+            wc = camera_for_eye_yaw_pitch(mounted_gun->eye, mounted_gun->yaw, mounted_gun->pitch);
+            wc.fovy = kViewFovY * .5f;
         } else if (missile) {
             const Vec3& f = missile->dir;
             const auto eye = missile->previous_pos + (missile->pos - missile->previous_pos) * interpolation;
@@ -758,24 +795,26 @@ struct SpSession::Impl {
         glClearColor(0.25f, 0.3f, 0.4f, 1);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         if (mission_sys) {
-            const int room = (cutscene || wall_hug || missile) ? RoomMap::kNone : player.water.room;
+            const int room = (cutscene || wall_hug || hanging || missile || mounted_gun) ? RoomMap::kNone : player.water.room;
             auto hidden = world->rooms().hidden_geometry(world->collision(), wc.eye,
                                                          renderer->view_projection(wc, aspect), room);
             const auto& objects = mission_sys->hides();
             hidden.insert(hidden.end(), objects.begin(), objects.end());
             renderer->set_hidden_placements(std::move(hidden));
         }
+        const Mat4 world_projection = renderer->view_projection(wc, aspect);
+        const Vec3 view_right = wc.right(), view_up = cross(view_right, wc.forward());
         renderer->draw(wc, aspect, false);
-        if (weather && weather->active())
-            weather->draw(wc, renderer->view_projection(wc, aspect));
+        if (weather && weather->active()) weather->draw(wc, world_projection);
         if (drone_renderer && drones)
-            drone_renderer->draw(wc, aspect, *drones, interpolation,
+            drone_renderer->draw(wc, world_projection, *drones, interpolation,
                                  [this](const Vec3& root) { return character_lighting(root); });
         auto object_draws = effects->take_blast_draws(interpolation);
         const auto rockets = effects->projectile_draws(weapons->projectiles(), interpolation, missile);
         object_draws.insert(object_draws.end(), rockets.begin(), rockets.end());
         if (mission_sys) {
             for (const auto& draw : mission_sys->draws()) {
+                if (!mission_sys->object_visible(draw)) continue;
                 const auto& placement = level->placements()[draw.placement];
                 object_draws.push_back({placement.chunk, draw.model == SIZE_MAX ? placement.model : draw.model,
                                         draw.transform, draw.tint});
@@ -787,17 +826,18 @@ struct SpSession::Impl {
                 if (!actor) continue;
                 const Mat4 root = actor->bone_world(0);
                 const Vec3 position = transform_point(pose.transform, {root[12], root[13], root[14]});
-                chars->draw(wc, aspect, actor->skin(), actor->palette(), pose.transform, 0, actor->facial(),
-                            character_lighting(position));
+                chars->draw_projected(world_projection, view_right, view_up, actor->skin(), actor->palette(),
+                                      pose.transform, 0, actor->facial(), character_lighting(position));
             }
         }
         renderer->draw_objects(wc, aspect, object_draws);
-        if (wall_hug) {
+        if (wall_hug || hanging) {
             if (const auto* actor = player.rope_character()) {
                 const float s = std::sin(player.yaw), c = std::cos(player.yaw);
                 const Mat4 transform{c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0,
                                      player.pos[0], player.pos[1], player.pos[2], 1};
-                chars->draw(wc, aspect, actor->skin(), actor->palette(), transform, 0, actor->facial());
+                chars->draw_projected(world_projection, view_right, view_up, actor->skin(), actor->palette(),
+                                      transform, 0, actor->facial(), character_lighting(player.pos));
             }
         }
         effects->draw(wc, aspect, *chars, weapons->projectiles(), interpolation);
@@ -809,7 +849,7 @@ struct SpSession::Impl {
             vm.muzzle_flash =
                 previous_viewmodel.muzzle_flash + (vm.muzzle_flash - previous_viewmodel.muzzle_flash) * interpolation;
         }
-        if (!cutscene && !missile && !wall_hug && vm.visible && vm.skin && vm.anim) {
+        if (!cutscene && !missile && !wall_hug && !hanging && !mounted_gun && vm.visible && vm.skin && vm.anim) {
             const auto& def = weapons->table().weapon(vm.weapon);
             const Vec3 muzzle = weapon_view->draw(wc, aspect, vm, def, effects->lighting_at(wc.eye, 2.0f),
                                                   &world->collision());
@@ -843,6 +883,16 @@ struct SpSession::Impl {
             hud->draw_subtitle(ui, text);
         } else {
             hud->draw(ui, text);
+            if (mounted_gun) {
+                const float x = ui::kScreenW * .9375f, y = ui::kScreenH * .66f;
+                const float height = ui::kScreenH * .22f, used = height * mounted_gun->heat;
+                ui.fill({x, y, 14, height}, {42, 13, 13, 72});
+                ui.fill({x, y + height - used, 14, used}, {176, 40, 34, 104});
+                ui.fill({x, y + height - used, 4, used}, {212, 53, 45, 110});
+            }
+            if (const auto code = mission_sys ? mission_sys->objects().decryptor_display() : std::string{}; !code.empty())
+                text.draw(ui::kScreenW * .5f, ui::kScreenH * .5f + 28, code,
+                          ui::TextStyle{.font = 3, .drop_shadow = true, .align = ui::Align::Center});
         }
         // Cutscene fade overlay (MissionSystem::fade 0..1 black).
         if (mission_sys && mission_sys->fade() > 0.001f) {
@@ -868,6 +918,7 @@ struct SpSession::Impl {
     std::optional<SpResult> run_menu(std::optional<std::uint32_t> page) {
         if (!has_level_menu) return std::nullopt;
         if (watch_laser_sound != 0) audio->stop_sfx(std::exchange(watch_laser_sound, 0));
+        if (mounted_laser_sound != 0) audio->stop_sfx(std::exchange(mounted_laser_sound, 0));
         Frontend menu(ctx.assets, level_menu, &ctx.mp_data, &ctx.sp_data);
         PauseInfo info;
         if (mission_sys) {
@@ -898,9 +949,11 @@ struct SpSession::Impl {
                 save_config(config_path(), s.user_config);
             }
         } keep{*this, menu};
-        if (!page) {
+        const bool keypad = page == kPageLockKeypad;
+        const bool backdrop = !page || keypad;
+        if (backdrop) {
             const Player& player = *world->player(0);
-            draw_frame(camera_for_eye_yaw_pitch(player.shaken_eye(), player.yaw, player.view_pitch()), 1.0f);
+            draw_frame(camera_for_eye_yaw_pitch(player.shaken_eye(), player.view_yaw(), player.view_pitch()), 1.0f);
             int w, h;
             window.begin_frame(w, h);
             const GameView view = game_view(config, w, h);
@@ -916,7 +969,7 @@ struct SpSession::Impl {
             SDL_Event e;
             while (SDL_PollEvent(&e)) {
                 if (e.type == SDL_EVENT_QUIT) return SpResult{SpExit::QuitToMenu};
-                if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && !page) {
+                if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && backdrop) {
                     if (e.key.key == SDLK_ESCAPE) {
                         if (!checkpoints_open) return std::nullopt;
                         checkpoints_open = false;
@@ -956,7 +1009,7 @@ struct SpSession::Impl {
             int w, h;
             window.begin_frame(w, h);
             ui.begin(w, h);
-            if (!page) ui.draw_backdrop();
+            if (backdrop) ui.draw_backdrop();
             ui::select_prompts(0, InputContext::Menu);
             menu.draw(ui, text);
             if (checkpoints_open) {
@@ -981,6 +1034,11 @@ struct SpSession::Impl {
             ui.end();
             window.swap();
             SDL_Delay(33);
+        }
+        if (keypad) {
+            if (menu.keypad_entry().size() == 4)
+                mission_sys->objects().submit_keypad(menu.keypad_entry());
+            return std::nullopt;
         }
         const FrontendResult& r = menu.result();
         if (r.action == FrontendResult::Action::Resume) return std::nullopt;
@@ -1057,7 +1115,7 @@ SpResult SpSession::run_interactive() {
 
     const Player& initial_player = *s.world->player(0);
     Vec3 previous_eye = initial_player.shaken_eye();
-    float previous_yaw = initial_player.yaw;
+    float previous_yaw = initial_player.view_yaw();
     float previous_pitch = initial_player.view_pitch();
     bool running = true, captured = false;
     double accumulator = 0;
@@ -1088,7 +1146,7 @@ SpResult SpSession::run_interactive() {
                 }
                 const Player& resumed_player = *s.world->player(0);
                 previous_eye = resumed_player.shaken_eye();
-                previous_yaw = resumed_player.yaw;
+                previous_yaw = resumed_player.view_yaw();
                 previous_pitch = resumed_player.view_pitch();
                 last = SDL_GetTicksNS();
             }
@@ -1097,7 +1155,8 @@ SpResult SpSession::run_interactive() {
         accumulator = std::min(accumulator + double(now - last) * 1e-9, 0.25);
         last = now;
         while (accumulator >= kStep) {
-            PadState pad = s.pad.sample(s.world->settings(0).invert_look);
+            PadState pad = s.pad.sample(s.world->settings(0).invert_look,
+                                        s.world->player(0)->substate == SubState::Wire);
             if (pad.buttons & kPadStart) {
                 if (auto r = s.run_menu(std::nullopt)) {
                     done = *r;
@@ -1107,20 +1166,30 @@ SpResult SpSession::run_interactive() {
                     accumulator = 0;
                     const Player& resumed_player = *s.world->player(0);
                     previous_eye = resumed_player.shaken_eye();
-                    previous_yaw = resumed_player.yaw;
+                    previous_yaw = resumed_player.view_yaw();
                     previous_pitch = resumed_player.view_pitch();
                 }
                 break;
             }
             const Player& previous_player = *s.world->player(0);
             previous_eye = previous_player.shaken_eye();
-            previous_yaw = previous_player.yaw;
+            previous_yaw = previous_player.view_yaw();
             previous_pitch = previous_player.view_pitch();
             if (s.tick_world(pad)) {
                 const Player& resumed = *s.world->player(0);
                 previous_eye = resumed.shaken_eye();
-                previous_yaw = resumed.yaw;
+                previous_yaw = resumed.view_yaw();
                 previous_pitch = resumed.view_pitch();
+            }
+            if (s.mission_sys && s.mission_sys->objects().keypad_open()) {
+                if (auto result = s.run_menu(kPageLockKeypad)) {
+                    done = *result;
+                    finished = true;
+                }
+                s.mission_sys->objects().cancel_keypad();
+                last = SDL_GetTicksNS();
+                accumulator = 0;
+                break;
             }
             accumulator -= kStep;
             if (auto next = s.continuation()) {
@@ -1217,7 +1286,7 @@ SpResult SpSession::run_headless(const SpHeadless& headless) {
     std::printf("%s: %ld frames, pos %.2f,%.2f,%.2f yaw %.3f alive %d npcs %zu %s\n", s.launch.bin.c_str(), ran,
                 p.pos[0], p.pos[1], p.pos[2], p.yaw, int(p.alive()), s.spsys->spawned(), mstate);
     if (!headless.shot.empty()) {
-        s.draw_frame(camera_for_eye_yaw_pitch(p.shaken_eye(), p.yaw, p.view_pitch()), 1.0f);
+        s.draw_frame(camera_for_eye_yaw_pitch(p.shaken_eye(), p.view_yaw(), p.view_pitch()), 1.0f);
         const bool ok = s.window.save_bmp(headless.shot);
         std::printf("shot -> %s\n", ok ? headless.shot.c_str() : SDL_GetError());
         if (!ok) throw std::runtime_error("cannot write shot");

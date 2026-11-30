@@ -548,17 +548,20 @@ struct MpSession::Impl {
             for (const Placement& tank : session->mini_tanks().draw_placements(i))
                 tank_draws.push_back({tank.chunk, tank.model, tank.transform});
             if (!tank_draws.empty()) renderer->draw_objects(cam, r.aspect(), tank_draws);
-            if (weather && weather->active()) weather->draw(cam, renderer->view_projection(cam, r.aspect()));
+            const Mat4 world_projection = renderer->view_projection(cam, r.aspect());
+            if (weather && weather->active()) weather->draw(cam, world_projection);
             // Bots, remote players, then effects and the viewer's own gun.
             if (drone_renderer && bot_match)
-                drone_renderer->draw(cam, r.aspect(), bot_match->drones(), interpolation);
+                drone_renderer->draw(cam, world_projection, bot_match->drones(), interpolation);
             for (int j = 0; j < int(session->arena().settings().slot_count); ++j) {
                 if (j == i || !network_body_visible[std::size_t(j)] || !bodies[std::size_t(j)]) continue;
                 const Player* remote = world->player(j);
                 if (!remote || !remote->alive()) continue;
                 const Player& q = *remote;
                 const auto& anim = bodies[std::size_t(j)]->character();
-                chars->draw(cam, r.aspect(), anim.skin(), anim.palette(), player_model_matrix(q), 0, anim.facial(), {});
+                const Vec3 right = cam.right();
+                chars->draw_projected(world_projection, right, cross(right, cam.forward()), anim.skin(),
+                                      anim.palette(), player_model_matrix(q), 0, anim.facial());
             }
             effects->draw(cam, r.aspect(), *chars,
                           network ? network_projectiles : session->weapons().projectiles(), interpolation);

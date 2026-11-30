@@ -86,6 +86,8 @@ public:
     void resume() { staged_ = false; }
     void pause() { staged_ = true; }
     void set_origin(const Mat4& origin) { origin_ = origin; }
+    void set_repeat(bool repeat) { repeat_ = repeat && end_time_ > 0; }
+    void set_translation_scale(float scale) { translation_scale_ = scale; }
 
     // Script-camera override (`ScriptCam` + `Script_UpdateCamera`): eye and forward when a camera
     // stream is active, with the +32 lens value projected for the original 4:3 view.
@@ -130,6 +132,7 @@ public:
 private:
     struct Stream;
     void fire(const ScriptCommand& cmd, Stream& s);
+    void advance(float frames);
     void interpolate(Stream& s);
     std::array<float, 3> key_pos(std::size_t i) const;
     std::array<float, 4> key_quat(std::size_t i) const;
@@ -178,10 +181,13 @@ private:
         bool camera_live = false;
     };
     std::vector<Stream> streams_;
+    std::vector<float> key_times_;
     float time_ = 0;  // +160
     float end_time_ = 0;
+    float translation_scale_ = 1.0f;
     bool playing_ = false;
     bool staged_ = false;
+    bool repeat_ = false;
     bool detach_entities_ = false;
     Mat4 origin_ = identity();
     unsigned depth_ = 0;

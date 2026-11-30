@@ -230,6 +230,8 @@ public:
     bool grapple_rope_visible(int weapon_id) const;             // Player_GrappleSetRope's show test for the rope model
     // The wire / zip line objects and animation the substates need (World::spawn_player attaches the world's).
     void set_rope_world(const RopeWorld* world) { rope_world_ = world; }
+    bool on_wire() const { return substate == SubState::Wire || substate == SubState::Zipline; }
+    float wire_grip_used() const { return rope_.wire_timer; }
     void set_rope_animator(std::shared_ptr<RopeAnimator> animator) { rope_animator_ = std::move(animator); }
     const CharacterInstance* rope_character() const { return rope_animator_ ? rope_animator_->character() : nullptr; }
     // Player_WeaponNone was applied on grabbing a wire; the weapon code puts the weapon back on release.

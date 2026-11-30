@@ -34,8 +34,28 @@ Mat4 aim_gun_part(Mat4 pose, const Vec3& forward) {
 
 }  // namespace
 
+void MissionSystem::update_vision(World& world, float frames) {
+    if (entry_.base != 0x07000009) return;  // Nightshift carries the glasses from the garage.
+    const Player* bond = world.player(0);
+    if (!bond || !bond->alive() || !bond->enabled() || state_ != State::Playing ||
+        script_camera() || weapons_.guided_projectile(0)) {
+        vision_mode_ = VisionMode::Off;
+        return;
+    }
+    // HUD_MonitorNightSight: normal → NightSight → X-Ray → normal. The
+    // battery drains at one frame per frame and charges three times as fast.
+    if (world.input(0).pressed(kActVision) && vision_charge_ > 0)
+        vision_mode_ = static_cast<VisionMode>((unsigned(vision_mode_) + 1) % 3);
+    if (vision_mode_ == VisionMode::Off) {
+        vision_charge_ = std::min(kVisionMaxCharge, vision_charge_ + 3 * frames);
+    } else {
+        vision_charge_ = std::max(0.0f, vision_charge_ - frames);
+        if (vision_charge_ == 0) vision_mode_ = VisionMode::Off;
+    }
+}
+
 void MissionSystem::update_ceiling_guns(World& world, float frames) {
-    if (level_id_ != 0x0700000a || !character_bank_) return;
+    if ((level_id_ != 0x0700000a && level_id_ != 0x0700000b) || !character_bank_) return;
     const auto& placements = level_.placements();
     const auto& chunks = level_.chunks();
     if (!ceiling_guns_loaded_) {

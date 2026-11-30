@@ -30,8 +30,9 @@ MissionSystem::MissionSystem(Level& level, std::uint32_t level_id, const Mission
         if (o.channel != 0) channels_.set(int(o.channel), o.init != 0);
     }
     objects_->build();
-    if (level_id_ == 0x07000008 && level_.map()) {
+    if ((level_id_ == 0x07000008 || level_id_ == 0x0700000b) && level_.map()) {
         const auto& map = level_.map()->chunk;
+        auto tracks = parse_path_data(map);
         for (const auto& ref : static_path_refs(map)) {
             const auto& obj = map.statics[ref.static_index];
             if (obj.object_class() != 0x2f || obj.param(0) != 0 || ref.aux == 0) continue;
@@ -39,7 +40,6 @@ MissionSystem::MissionSystem(Level& level, std::uint32_t level_id, const Mission
             const auto placed = std::find_if(placements.begin(), placements.end(), [&](const Placement& p) {
                 return p.instance == ref.static_index;
             });
-            auto tracks = parse_path_data(map);
             if (placed == placements.end() || ref.path_index >= tracks.size() ||
                 tracks[ref.path_index].keys.size() < 2) continue;
             EscapeCopter copter{std::size_t(placed - placements.begin()), std::uint16_t(obj.param(6)),
@@ -48,6 +48,8 @@ MissionSystem::MissionSystem(Level& level, std::uint32_t level_id, const Mission
             const int difficulty = sp_ ? sp_->config().difficulty : 2;
             copter.health = copter.max_health = 299.0f * (difficulty == 2 ? 1.5f : difficulty == 3 ? 2.0f : 1.0f);
             copter.pose = placed->transform;
+            const auto& hull = level_.chunks()[placed->chunk].chunk.models[placed->model];
+            copter.hull_model = std::uint32_t(hull.hash);
             escape_copter_ = std::move(copter);
             break;
         }
@@ -192,11 +194,13 @@ MissionSystem::Inventory MissionSystem::ram_save(int slot) const {
     inv.armour = weapons_.armour(slot);
     inv.selected = weapons_.selected_weapon(slot);
     inv.valid = true;
+    inv.laser_tests = objects_->laser_tests();
     return inv;
 }
 
 void MissionSystem::ram_load(World& world, int slot, const Inventory& inv) {
     if (!inv.valid) return;
+    objects_->restore_laser_tests(inv.laser_tests);
     for (const auto& [id, rounds] : inv.weapons) weapons_.give_weapon(slot, id, rounds);
     if (auto* state = weapons_.state(slot)) {
         state->pool.fill(0);
@@ -240,7 +244,7 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
         t.slot = i;
         const Vec3 base = p->pos - Vec3{0, p->stand_height - p->capsule_radius, 0};
         t.capsule = CylinderQuery{base, p->pos + Vec3{0, 0.5f, 0}, p->capsule_radius};
-        if (level_id_ == 0x0700000a && p->substate == SubState::Crouch)
+        if ((level_id_ == 0x0700000a || level_id_ == 0x0700000b) && p->substate == SubState::Crouch)
             t.capsule = CylinderQuery{base, base, p->capsule_radius};
         touchers.push_back(t);
     }
@@ -255,6 +259,7 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
             t.slot = -1;
             t.capsule = CylinderQuery{d->feet() + Vec3{0, t.radius, 0}, d->pos, t.radius};
             t.skin_hash = d->skin_hash;
+            if (d->mv.have_dest && !d->mv.disabled) t.move_target = d->mv.dest;
             touchers.push_back(t);
         }
     }
@@ -273,6 +278,15 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
     // in System::tick, after collision).
     std::vector<SpObjects::ScriptEntity> script_ents;
     for (const auto& p : players_) {
+        // The two garage lifts publish per-instance meshes in update_script_models.
+        // The legacy path makes a solid bounding box of the whole cabin and
+        // deduplicates both lifts by model hash, which pushes riders out.
+        if (level_id_ == 0x07000009 && (p->id() == 0x0600007d || p->id() == 0x0600007e)) continue;
+        // The hatch indicator uses its script anchor; its map models are templates
+        // parked at different positions. Drawing those too puts a duplicate in the hall.
+        if (level_id_ == 0x0700000a && p->id() == 0x06000708) continue;
+        // The bridge and terminal also use their actual mesh collision.
+        if (level_id_ == 0x0700000b && (p->id() == 0x06000037 || p->id() == 0x06000035)) continue;
         for (const auto& e : p->entities()) {
             SpObjects::ScriptEntity se;
             se.hash = e.hash;
@@ -392,7 +406,18 @@ void MissionSystem::update_escape_copter(World& world, const WeaponEvents& event
     if (!escape_copter_ || !character_bank_) return;
     auto& copter = *escape_copter_;
     objects_->hide_placement(copter.placement);
-    if (copter.destroyed || !channels_.on(copter.start)) return;
+    const bool rooftop = level_id_ == 0x0700000b;
+    constexpr std::uint32_t rotor_sound = 0x10b;
+    using SoundAction = CutscenePlayer::SoundAction;
+    const auto rotor = [&](SoundAction action) {
+        const Vec3 position{copter.pose[12], copter.pose[13], copter.pose[14]};
+        sounds_.push_back({{rotor_sound, position, true, action}, SIZE_MAX});
+        copter.rotor_playing = action != SoundAction::End;
+    };
+    if (copter.destroyed || copter.departed || state_ != State::Playing || !channels_.on(copter.start)) {
+        if (copter.rotor_playing) rotor(SoundAction::End);
+        return;
+    }
     if (!copter.flight) copter.flight = play_script(copter.flight_script, true);
     if (!copter.flight) return;
 
@@ -405,7 +430,7 @@ void MissionSystem::update_escape_copter(World& world, const WeaponEvents& event
         const Vec3 origin{transform[12], transform[13], transform[14]};
         const auto hull_impact = [&](const ImpactEvent& impact) {
             return !impact.on_body && impact.placement == hull.handle && impact.weapon >= 0 &&
-                   impact.weapon < WeaponTable::kWeaponCount;
+                   impact.weapon < WeaponTable::kWeaponCount && !(rooftop && impact.weapon == 0x71);
         };
         for (const auto& impact : events.impacts) {
             if (hull_impact(impact))
@@ -433,7 +458,14 @@ void MissionSystem::update_escape_copter(World& world, const WeaponEvents& event
     if (copter.health <= 0) {
         copter.destroyed = true;
         copter.flight->stop();
+        if (copter.rotor_playing) rotor(SoundAction::End);
         if (auto* crash = play_script(copter.crash_script)) crash->set_origin(copter.pose);
+        if (rooftop) {
+            WeaponDef crash = weapons_.table().weapon(0x62);
+            crash.damage = 67.2f;
+            crash.blast_radius = 10.0f;
+            weapons_.explode_at({copter.pose[12], copter.pose[13], copter.pose[14]}, crash, -1, 1.0f, 0x06000052);
+        }
         set_channel(copter.done, 1);
         return;
     }
@@ -447,8 +479,26 @@ void MissionSystem::update_escape_copter(World& world, const WeaponEvents& event
     const Vec3 pos = keys[a].pos * (1 - fraction) + keys[a + 1].pos * fraction;
     copter.pose = quat_trans_to_mat({q[0], q[1], q[2], q[3]}, pos);
     copter.flight->set_origin(copter.pose);
+    if (rooftop) {
+        // Keep the helicopter script staged in the mission scheduler and play only
+        // its authored pose cycle here so the articulated rotors follow the hull.
+        if (copter.flight->time() + timing.mul() >= 239.0f) copter.flight->stage();
+        copter.flight->resume();
+        copter.flight->tick(timing.mul());
+        copter.flight->pause();
+        rotor(copter.rotor_playing ? SoundAction::Move : SoundAction::Start);
+    }
     copter.clock += timing.mul() * float(last) / float(copter.path_duration);
-    if (copter.clock > float(last)) copter.clock = float(std::min(std::size_t(copter.restart_key), last));
+    if (copter.clock > float(last)) {
+        if (rooftop) {
+            // This track takes the aircraft away below roof height and ends offscreen.
+            copter.flight->stop();
+            rotor(SoundAction::End);
+            copter.departed = true;
+            return;
+        }
+        copter.clock = float(std::min(std::size_t(copter.restart_key), last));
+    }
 
     // Copter_Update starts trailing smoke once the aircraft has lost half its health.
     if (copter.health < copter.max_health * .5f) {
@@ -462,17 +512,17 @@ void MissionSystem::update_escape_copter(World& world, const WeaponEvents& event
     const auto* bond = world.player(0);
     if (!bond || !bond->alive() || !bond->enabled()) return;
     const auto& b = copter.pose;
-    const Vec3 aim = bond->eye();
+    const Vec3 aim = bond->eye() - Vec3{0, rooftop ? .4f : 0.f, 0};
     const Vec3 forward{b[8], b[9], b[10]};
-    const Vec3 muzzle = transform_point(b, {0.044f, -2.194f, 9.0f});
+    const Vec3 muzzle = transform_point(b, rooftop ? Vec3{0, -2.1f, .4f} : Vec3{.044f, -2.194f, 9});
     const Vec3 direction = normalised(aim - muzzle);
     const bool in_sight = dot(direction, forward) > 0.5f &&
                           world.collision().line_of_sight(muzzle, aim);
     copter.attack_wait -= timing.mul();
     if (!in_sight) copter.burst_remaining = 0;
     if (in_sight && copter.attack_wait <= 0 && copter.burst_remaining <= 0) {
-        copter.attack_wait = 540;
-        copter.burst_remaining = 300;
+        copter.attack_wait = rooftop ? 300 : 540;
+        copter.burst_remaining = rooftop ? 66 : 300;
         copter.shot_wait = 0;
         music(2, 1);
     }
@@ -480,7 +530,7 @@ void MissionSystem::update_escape_copter(World& world, const WeaponEvents& event
         copter.burst_remaining -= timing.mul();
         copter.shot_wait -= timing.mul();
         if (copter.shot_wait <= 0) {
-            weapons_.fire({-1, muzzle, direction}, 0x61, 0x5df);
+            weapons_.fire({-1, muzzle, direction}, rooftop ? 0x71 : 0x61, 0x5df);
             copter.shot_wait += 6;
         }
     }
@@ -552,10 +602,19 @@ void MissionSystem::update_script_models(World& world, const WeaponEvents& event
             const bool pickup = entity.kind == 0xf0;
             const bool destructible = gondola && entity.kind == 0xe1;
             const bool glass = gondola && entity.kind == 0x20;
-            if (entity.hash == 0 || (entity.kind >= 0xe0 && !pickup && !destructible)) continue;
+            const bool action_trigger = level_id_ == 0x0700000b && script->id() == 0x06000035 &&
+                entity.kind == 0xea && (entity.params[1] & 4) != 0;
+            if (entity.hash == 0 || (entity.kind >= 0xe0 && !pickup && !destructible && !action_trigger)) continue;
             const auto ref = character_bank_->find_model(entity.hash);
             if (!ref || ref->chunk >= chunks.size() || ref->model >= chunks[ref->chunk].chunk.models.size() ||
                 chunks[ref->chunk].entry.hash != character_bank_->chunks()[ref->chunk].entry.hash) continue;
+            if (action_trigger) {
+                const auto& mesh = level_.mesh(ref->chunk, ref->model);
+                const auto center = transform_point(entity.transform, (mesh.bbox_min + mesh.bbox_max) * .5f);
+                const float reach = length(mesh.bbox_max - mesh.bbox_min) * .5f;
+                objects_->add_script_action_trigger(std::uint16_t(entity.params[0]), center, reach);
+                continue;
+            }
             const auto& model = chunks[ref->chunk].chunk.models[ref->model];
             if (!pickup && entity.kind != 0x2f && std::any_of(level_.placements().begin(), level_.placements().end(), [&](const Placement& p) {
                     const auto flags = level_.map()->chunk.statics[p.instance].flags;
@@ -621,7 +680,7 @@ void MissionSystem::update_script_models(World& world, const WeaponEvents& event
             if (added) moving_geometry_->add_model(level_, collider.handle, ref->chunk, rendered_model, entity.transform);
             else move_collider(collider.handle, entity.transform);
             moving_geometry_->set_model_enabled(collider.handle, true);
-            if (escape_copter_ && script.get() == escape_copter_->flight && entity.hash == 0x0200035d)
+            if (escape_copter_ && script.get() == escape_copter_->flight && entity.hash == escape_copter_->hull_model)
                 escape_copter_->hull = EscapeCopter::Hull{collider.handle, script_models_.back()};
         }
     }
@@ -634,11 +693,14 @@ void MissionSystem::update_script_models(World& world, const WeaponEvents& event
         if (!collider.active) moving_geometry_->set_model_enabled(collider.handle, false);
 }
 
-CutscenePlayer* MissionSystem::play_script(std::uint32_t hash, bool stage, const Mat4& origin) {
+CutscenePlayer* MissionSystem::play_script(std::uint32_t hash, bool stage, const Mat4& origin,
+                                          bool repeat, float translation_scale) {
     for (const auto& [h, bin] : scripts_) {
         if (h != hash) continue;
         auto player = std::make_unique<CutscenePlayer>(&bin, hash, this, character_bank_);
         player->set_origin(origin);
+        player->set_repeat(repeat);
+        player->set_translation_scale(translation_scale);
         if (stage) player->stage();
         else {
             player->play(false);
@@ -657,6 +719,15 @@ void MissionSystem::start_ready_scripts(World& world) {
     const Player* bond = world.player(0);
     const bool can_trigger = state_ == State::Playing && bond && bond->alive();
     for (SpObjects::ScriptPlayerAnchor& a : objects_->script_players()) {
+        if (a.garage_lift) {
+            if (!a.staged && can_trigger) a.staged = play_script(a.hash, true, level_.placements()[a.placement].transform);
+            if (!a.staged) continue;
+            if (a.action_requested && can_trigger && a.staged->staged()) {
+                a.action_requested = false;
+                a.staged->resume();
+            }
+            continue;
+        }
         if (a.laser_console) {
             if (!a.staged && can_trigger) a.staged = play_script(a.hash, true, level_.placements()[a.placement].transform);
             if (!a.staged) continue;
@@ -672,6 +743,11 @@ void MissionSystem::start_ready_scripts(World& world) {
         if (a.started) continue;
         const Mat4& origin = level_.placements()[a.placement].transform;
         const bool triggered = channels_.on(a.trigger_channel);
+        // Executive-floor mode-1 scripts can pause before their first cue (Script_EventHandler
+        // event 3). SP_Update resumes them on the channel when flag 1 is set. In particular,
+        // Kiko's warning holds at frame 1 until the terminal files have been retrieved.
+        if (level_id_ == 0x0700000b && a.auto_play && (a.flags & 1) != 0 && a.trigger_channel != 0 &&
+            (!can_trigger || !triggered)) continue;
         if (a.auto_play || (can_trigger && a.action_requested) || ((can_trigger || a.switch_visual) && triggered)) {
             if (a.action_requested && a.latch_on_action) set_channel(a.trigger_channel, 1);
             a.started = true;
@@ -680,7 +756,7 @@ void MissionSystem::start_ready_scripts(World& world) {
             if (a.staged) {
                 a.staged->resume();
                 std::printf("mission nis: %08x (resumed)\n", a.hash);
-            } else scene = play_script(a.hash, false, origin);
+            } else scene = play_script(a.hash, false, origin, a.repeat, a.translation_scale);
             if (scene) scene->inherit_locks(player_disabled_, drones_disabled_);
         } else if (a.preload && !a.staged && can_trigger) {
             a.staged = play_script(a.hash, true, origin);
@@ -718,6 +794,7 @@ void MissionSystem::apply_script_locks(World& world) {
 
 void MissionSystem::tick(World& world, FrameTiming timing) {
     ++frame_;
+    objects_->update_mounted_gun(world, weapons_, timing, state_ == State::Playing && !player_disabled_);
     stats_.frames++;
     // Import drone-side writes (spawner completion, deaths, mission states) before evaluating.
     if (sp_) {
@@ -735,6 +812,13 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
     // Mission_MonitorObjectives (0x182b58): channel 96 is the protected
     // civilian death signal, including Mayhew's authored death channel.
     if (channels_.on(sp::kProtectedCivilianDeathChannel)) fail_mission(0x04000034);
+    if (state_ == State::Playing) {
+        objects_->register_photos(weapons_.events());
+        for (const auto& use : weapons_.events().q_worm_uses) {
+            if (const auto channel = objects_->q_worm_target(use.from, use.to))
+                set_channel(channel, 1);
+        }
+    }
     start_ready_scripts(world);
     if (std::uint32_t movie = objects_->take_movie()) play_script(movie);
     if (std::uint32_t dest = objects_->take_load_level()) {
@@ -746,13 +830,23 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
     }
     const float frames = timing.mul();  // 60 Hz frames this tick (2.0 at 30 Hz)
     for (auto& p : players_) {
-        if (p->playing()) p->tick(frames);
+        const bool garage_lift = level_id_ == 0x07000009 && (p->id() == 0x0600007d || p->id() == 0x0600007e);
+        if (garage_lift && !p->staged()) {
+            // Event 3 in each lift track holds at the garage landing until Action.
+            const float landing = p->time() < 531 ? 531.0f : 1080.0f;
+            p->tick(std::min(frames, landing - p->time()));
+            if (p->time() == 1080) p->stage();
+            else if (p->time() == landing) p->pause();
+        } else if (p->playing()) {
+            p->tick(frames);
+        }
         if (auto handoff = p->take_handoff(); handoff && player_disabled_)
             player_handoff_ = handoff;
     }
     // A scene can set the next anchor's channel on its last frame. Start the
     // follow-up before committing a gameplay handoff or releasing the NPCs.
     start_ready_scripts(world);
+    update_vision(world, frames);
     // Route object + player queues into the hooks/queues.
     for (const SoundRequest& s : objects_->take_sounds()) {
         Vec3 pos{s.pos[0], s.pos[1], s.pos[2]};
@@ -805,7 +899,9 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
 void MissionSystem::monitor_objectives() {
     // `Mission_MonitorObjectives`: every objective's channel feeds the all-set AND; state
     // transitions announce/complete/fail with the original's labels and timings.
-    bool all = !entry_.has_later_objectives;
+    // ST-3's warehouse multiplexer raises channel 100 only after the photo,
+    // C5 destruction, and the exit touchplate beyond the door.
+    bool all = !entry_.has_later_objectives && (level_id_ != 0x0700000d || channels_.on(100));
     for (Objective& o : objectives_) {
         const bool held = o.def.channel != 0 && channels_.on(int(o.def.channel));
         const bool v19 = o.def.inverted() ? !held : held;

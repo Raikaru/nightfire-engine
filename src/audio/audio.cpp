@@ -97,6 +97,7 @@ struct AudioSystem::Impl {
 
     // data
     std::map<int, std::shared_ptr<SoundBank>> banks;
+    std::shared_ptr<SoundBank> fallback_bank;
     std::map<std::pair<int, std::size_t>, std::shared_ptr<const Pcm>> sample_cache;
     std::map<std::uint32_t, std::shared_ptr<const Pcm>> stream_cache;
     // effect state
@@ -645,10 +646,19 @@ void AudioSystem::load_bank_hash(std::uint32_t hash) {
     load_bank(*slot);
 }
 
+void AudioSystem::load_fallback_bank_hash(std::uint32_t hash) {
+    const auto slot = impl_->archive.bank_slot(hash);
+    if (!slot) return;
+    auto bank = std::make_shared<SoundBank>(impl_->archive.load_bank(*slot));
+    std::lock_guard lock(impl_->mutex);
+    impl_->fallback_bank = std::move(bank);
+}
+
 void AudioSystem::unload_all_banks() {
     std::lock_guard lock(impl_->mutex);
     impl_->items.clear();
     impl_->banks.clear();
+    impl_->fallback_bank.reset();
     impl_->sample_cache.clear();
     // SFXResetEnvironment
     impl_->env_target = impl_->env_level = 0;
@@ -693,6 +703,9 @@ SfxHandle AudioSystem::play_sfx(std::uint32_t id, const PlayOptions& options) {
     std::lock_guard lock(impl_->mutex);
     for (auto& [slot, bank] : impl_->banks)
         if (const SfxEntry* e = bank->find(id)) return impl_->start(id, bank, e, nullptr, options);
+    const auto& fallback = impl_->fallback_bank;
+    if (fallback)
+        if (const SfxEntry* e = fallback->find(id)) return impl_->start(id, fallback, e, nullptr, options);
     return 0;
 }
 

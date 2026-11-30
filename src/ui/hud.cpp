@@ -945,8 +945,12 @@ struct Hud::Impl {
         Spr& grain = p.sprites[0];
         grain.s.color = (mode == 1 ? 0x00FF0000u : 0xFFFFFF00u) | std::uint32_t(rand(0x18) + 7);
         if (mode == 1) {
+            // Approximate the GS vision pass without bleaching out the scene or the red tripwire.
+            p.sprites[1].s.color = 0x20903828u;
+            p.sprites[2].s.color = 0x80008020u;
             if (night_toggle++ & 1) grain.s.v = std::int16_t(rand(std::max(1, int(grain.tex_h) - 1)));
         } else {
+            p.sprites[1].s.color = 0x2040a024u;
             grain.s.v = std::int16_t((grain.s.v + 1) & 0x1F);
         }
         Spr& battery = p.sprites[mode == 1 ? 4 : 3];
@@ -1545,7 +1549,9 @@ struct Hud::Impl {
                 if (s.s.layer == kHidden) continue;
                 const bool flash = pane_index == std::size_t(HudPane::Health) && k >= first_flash && k < first_flash + 4;
                 const bool tint = (pane_index == std::size_t(HudPane::RcCar) && k == 0) ||
-                                  (pane_index == std::size_t(HudPane::Redeemer) && k == 1);
+                                  (pane_index == std::size_t(HudPane::Redeemer) && k == 1) ||
+                                  (pane_index == std::size_t(HudPane::NightSight) && k < 3) ||
+                                  (pane_index == std::size_t(HudPane::XRay) && k < 2);
                 const bool widen = flash || tint;
                 items.push_back({&s, widen ? 0.0f : offset_x, 0, widen});
             }

@@ -182,7 +182,8 @@ std::size_t validate_chars(GameFiles& gf, const std::filesystem::path& gamedir) 
             for (std::size_t m = 0; m < bank.chunks()[c].chunk.models.size(); ++m) {
                 const ModelRef ref{c, m};
                 if (!model_envmapped(bank.model(ref))) continue;
-                ++env_models;
+                // Imported chunks are also decoded, but counted only in their source bin.
+                if (c < bank.local_chunk_count()) ++env_models;
                 try {
                     if (is_skinned_gfx(bank.model(ref).gfx)) bank.skinned_mesh(ref);
                     else bank.static_mesh(ref);

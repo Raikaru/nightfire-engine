@@ -175,10 +175,10 @@ void draw_views(Window& window, LevelRenderer& renderer, const ObjectDrawList& o
         glClearColor(clear[0], clear[1], clear[2], 1);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         renderer.draw(cameras[i], r.aspect(), wireframe);
-        if (weather && weather->active())
-            weather->draw(cameras[i], renderer.view_projection(cameras[i], r.aspect()));
+        const Mat4 world_projection = renderer.view_projection(cameras[i], r.aspect());
+        if (weather && weather->active()) weather->draw(cameras[i], world_projection);
         renderer.draw_objects(cameras[i], r.aspect(), objects.collect(int(i)));
-        if (drones.renderer) drones.renderer->draw(cameras[i], r.aspect(), *drones.system, interpolation);
+        if (drones.renderer) drones.renderer->draw(cameras[i], world_projection, *drones.system, interpolation);
     }
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, width, height);

@@ -22,6 +22,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "assets/bin_archive.hpp"
@@ -275,7 +276,7 @@ struct View {
     float yaw, pitch;
 };
 
-View view_of(const Player& p) { return {p.shaken_eye(), p.yaw, p.view_pitch()}; }   // render: shake rides along
+View view_of(const Player& p) { return {p.shaken_eye(), p.view_yaw(), p.view_pitch()}; }
 
 Camera camera_for(const View& prev, const View& cur, float alpha) {
     auto lerp = [alpha](float a, float b) { return a + (b - a) * alpha; };
@@ -473,8 +474,8 @@ int run(int argc, char** argv) {
     if (mission_ptr)
         for (int i = 0; i < World::kMaxPlayers; ++i)
             if (Player* pl = world.player(i))
-                pl->set_use_handler([mission_ptr](const Player::ActivationProbe& probe) {
-                    return mission_ptr->objects().activate_at(probe.center, probe.radius);
+                pl->set_use_handler([mission_ptr, pl](const Player::ActivationProbe& probe) {
+                    return mission_ptr->objects().activate_at(probe.center, probe.radius, pl->pos);
                 });
     std::optional<WeaponScript> script;
     std::unique_ptr<GameAudio> game_audio;
@@ -498,6 +499,7 @@ int run(int argc, char** argv) {
         return strings ? std::string(strings->label(label)) : std::string();
     };
     for (long i = 0; i < scripted; ++i) {
+        const auto prior_weapon_events = std::exchange(weapons.events(), {});
         PadInputs pads{};
         const ReplayFrame* f = i < long(replay.frames.size()) ? &replay.frames[std::size_t(i)] : nullptr;
         if (f) pads[0] = f->pad;
@@ -506,7 +508,7 @@ int run(int argc, char** argv) {
         if (script) script->apply(i, world, weapons, pads);
         // Cross/use goes through Movement's Player_Activate -> SpObjects::activate_at hook now.
         const FrameTiming timing{f && f->has_rate ? f->rate : float(logic_hz)};
-        if (mission_ptr) mission_ptr->pre_tick(world, std::vector<bool>(4, false), timing);
+        if (mission_ptr) mission_ptr->pre_tick(world, {}, timing, &prior_weapon_events);
         world.tick(pads, timing);
         drone_cli.after_tick(world);
         if (mission_ptr) {
@@ -530,7 +532,6 @@ int run(int argc, char** argv) {
         if (print_events) WeaponScript::dump_events(i, weapons.events());
         effects.consume(weapons.events());
         effects.tick(timing.FRAME_RATE_MUL, weapons.projectiles());
-        weapons.events().clear();
         if (trace) write_trace_line(trace, f ? f->frame : long(world.frame()), world, pads[0]);
     }
     const bool headless = shot.empty() && (trace || script || drone_cli.enabled()) && (!inputs_path.empty() || frames >= 0 || script);
@@ -559,7 +560,15 @@ int run(int argc, char** argv) {
     auto apply_mission_camera = [&](Camera& cam) {
         if (!mission_ptr) return false;
         const auto sc = mission_ptr->script_camera();
-        if (!sc) return false;
+        if (!sc) {
+            const auto gun = mission_ptr->objects().mounted_gun_view();
+            if (!gun) return false;
+            cam.eye = gun->eye;
+            cam.yaw = gun->yaw + kPi;
+            cam.pitch = gun->pitch;
+            cam.fovy = kViewFovY * .5f;
+            return true;
+        }
         cam.eye = {sc->eye[0], sc->eye[1], sc->eye[2]};
         cam.yaw = std::atan2(-sc->forward[0], -sc->forward[2]);
         cam.pitch = std::asin(std::clamp(sc->forward[1], -1.0f, 1.0f));
@@ -579,6 +588,7 @@ int run(int argc, char** argv) {
         std::vector<LevelRenderer::ObjectDraw> objs = effects.take_blast_draws(interpolation);
         if (mission_ptr) {
             for (const auto& d : mission_ptr->draws()) {
+                if (!mission_ptr->object_visible(d)) continue;
                 const Placement& pl = level.placements()[d.placement];
                 LevelRenderer::ObjectDraw o;
                 o.chunk = pl.chunk;
@@ -593,7 +603,18 @@ int run(int argc, char** argv) {
         const auto rockets = effects.projectile_draws(weapons.projectiles(), interpolation);
         objs.insert(objs.end(), rockets.begin(), rockets.end());
         if (!objs.empty()) renderer.draw_objects(wc, aspect, objs);
-        if (drone_renderer) drone_renderer->draw(wc, aspect, *drone_cli.system(), interpolation);
+        const Mat4 world_projection = renderer.view_projection(wc, aspect);
+        if (drone_renderer) drone_renderer->draw(wc, world_projection, *drone_cli.system(), interpolation);
+        if (player.on_wire()) {
+            if (const auto* actor = player.rope_character()) {
+                const float s = std::sin(player.yaw), c = std::cos(player.yaw);
+                const Mat4 transform{c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0,
+                                     player.pos[0], player.pos[1], player.pos[2], 1};
+                const Vec3 right = wc.right();
+                chars.draw_projected(world_projection, right, cross(right, wc.forward()), actor->skin(),
+                                     actor->palette(), transform, 0, actor->facial());
+            }
+        }
         effects.draw(wc, aspect, chars, weapons.projectiles(), interpolation);
         // Weapon layer (Player_SetWeaponAnimObj / Player_MuzzleFlash): drawn last, after the Z buffer
         // is cleared, camera-attached.
@@ -605,7 +626,7 @@ int run(int argc, char** argv) {
             vm.muzzle_flash =
                 previous_viewmodel.muzzle_flash + (vm.muzzle_flash - previous_viewmodel.muzzle_flash) * interpolation;
         }
-        if (vm.visible && vm.skin && vm.anim) {
+        if (player.vehicle().kind != VehicleKind::Gun && vm.visible && vm.skin && vm.anim) {
             const Vec3 muzzle =
                 weapon_view.draw(wc, aspect, vm, weapons.table().weapon(vm.weapon), effects.lighting_at(wc.eye, 2.0f),
                                  &world.collision());
@@ -670,6 +691,8 @@ int run(int argc, char** argv) {
             // Cross/use goes through Movement's Player_Activate -> SpObjects::activate_at hook now.
             if (drone_renderer && drone_cli.system()) drone_renderer->capture_previous(*drone_cli.system());
             previous_viewmodel = weapons.viewmodel(0);
+            const auto prior_weapon_events = std::exchange(weapons.events(), {});
+            if (mission_ptr) mission_ptr->pre_tick(world, {}, timing, &prior_weapon_events);
             world.tick(pads, timing);
             drone_cli.after_tick(world);
             if (mission_ptr) {
@@ -694,7 +717,6 @@ int run(int argc, char** argv) {
             if (game_audio) game_audio->frame(player, weapons.events(), timing);
             effects.consume(weapons.events());
             effects.tick(timing.FRAME_RATE_MUL, weapons.projectiles());
-            weapons.events().clear();
             if (trace) write_trace_line(trace, long(world.frame()), world, pads[0]);
             accumulator -= kStep;
         }

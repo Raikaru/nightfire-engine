@@ -27,6 +27,8 @@ float payload_f32(const std::vector<std::uint8_t>& p, std::size_t o) {
 
 CutscenePlayer::CutscenePlayer(const CutsceneBin* bin, std::uint32_t id, Host* host, const CharacterBank* bank)
     : bin_(bin), id_(id), host_(host), bank_(bank), end_time_(float(bin->d)) {
+    key_times_.reserve(key_count());
+    for (std::size_t i = 0; i < key_count(); ++i) key_times_.push_back(key_time(i));
     for (const CutsceneScript& s : bin->scripts) {
         Stream st;
         st.cmds = decode_stream(s);
@@ -119,9 +121,11 @@ void CutscenePlayer::cue_sound(Stream& stream, SoundAction action) {
     cue.stream = std::uint16_t(&stream - streams_.data());
     cue.action = action;
     if (action != SoundAction::End && stream.sound_source >= 0) {
-        const Stream& source = streams_[std::size_t(stream.sound_source)];
+        const auto index = std::size_t(stream.sound_source);
+        const Stream& source = streams_[index];
         cue.positional = true;
-        cue.pos = source.epos;
+        const Mat4 pose = mul(origin_, entity_transform(index));
+        cue.pos = {pose[12], pose[13], pose[14]};
         cue.actor = actor_pose(source);
         if (cue.actor.skin != 0) cue.actor.frame += source.time - source.entity_start;
     }
@@ -188,15 +192,12 @@ void CutscenePlayer::interpolate(Stream& s) {
             s.fov = std::clamp(key_aux(begin) * (4.0f / 3.0f), 0.1f, 2.5f);
         }
         if (s.has_entity) {
-            s.epos = key_pos(begin);
+            s.epos = key_pos(begin) * translation_scale_;
             s.equat = key_quat(begin);
         }
         return;
     }
-    std::vector<float> times;
-    times.reserve(n);
-    for (std::size_t k = 0; k < n; ++k) times.push_back(key_time(k));
-    const SplineSegment seg = spline_segment(times, s.time, begin, end);
+    const SplineSegment seg = spline_segment(key_times_, s.time, begin, end);
     const auto pa = key_pos(std::size_t(seg.i1)), pb = key_pos(std::size_t(seg.i2));
     const auto qa = key_quat(std::size_t(seg.i1)), qb = key_quat(std::size_t(seg.i2));
     const auto q = slerp_acc(qa, qb, seg.f);
@@ -220,7 +221,7 @@ void CutscenePlayer::interpolate(Stream& s) {
         s.fov = std::clamp(fov * (4.0f / 3.0f), 0.1f, 2.5f);
     }
     if (s.has_entity) {
-        s.epos = p;
+        s.epos = p * translation_scale_;
         s.equat = q;
     }
 }
@@ -430,6 +431,24 @@ void CutscenePlayer::fire(const ScriptCommand& cmd, Stream& s) {
 
 void CutscenePlayer::tick(float frames) {
     if (!playing_ || staged_) return;
+    if (!repeat_) {
+        advance(frames);
+        if (time_ >= end_time_ && (depth_ != 0 || locks_player_ || locks_drones_ || time_ >= end_time_ + 60)) stop();
+        return;
+    }
+    // Script_StreamEnd rewinds each repeating stream at the sequence boundary. Consume
+    // the boundary frame before resetting so the last EntityEnd/SoundEnd still fire.
+    while (frames >= end_time_ - time_) {
+        const float remaining = end_time_ - time_;
+        advance(remaining);
+        for (Stream& s : streams_) cue_sound(s, SoundAction::End);
+        play(false);
+        frames -= remaining;
+    }
+    advance(frames);
+}
+
+void CutscenePlayer::advance(float frames) {
     time_ += frames;
     for (Stream& s : streams_) {
         if (s.done) continue;
@@ -457,7 +476,7 @@ void CutscenePlayer::tick(float frames) {
             fire(cmd, s);
             ++s.cursor;
         }
-        if (!s.done && !s.detached_entity) interpolate(s);
+        if (!s.done && !s.detached_entity && (s.has_entity || s.has_camera)) interpolate(s);
         if (s.subscript) {
             s.subscript->set_origin(mul(origin_, entity_transform(std::size_t(&s - streams_.data()))));
             s.subscript->tick(frames);
@@ -472,13 +491,10 @@ void CutscenePlayer::tick(float frames) {
     for (Stream& s : streams_) {
         if (!s.done && s.sound_source >= 0) cue_sound(s, SoundAction::Move);
     }
-    // Child scripts repeat while the parent stream is active. Restart at the authored
-    // duration so EntityEnd doesn't leave looping props hidden during the top-level grace period.
-    if (time_ >= end_time_ && (depth_ != 0 || locks_player_ || locks_drones_ || time_ >= end_time_ + 60)) stop();
 }
 
 void CutscenePlayer::finish(float frames) {
-    if (staged_ || !playing_ || !(frames > 0)) return;
+    if (staged_ || repeat_ || !playing_ || !(frames > 0)) return;
     // Replay command order at the ordinary step size. Large jumps would run an entire
     // stream before its neighbors and can change switch reads and handoff markers.
     const auto keep_cleanup = [&] {

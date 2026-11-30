@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "assets/menu_file.hpp"
@@ -174,6 +175,7 @@ public:
     std::vector<ui::MenuSound> take_sounds();
 
     void set_pause_info(PauseInfo info);
+    std::string_view keypad_entry() const;
     void set_dossier(DossierInfo info);
     PlayerOptions& player_options();
     void set_mission_results(MissionResults results);

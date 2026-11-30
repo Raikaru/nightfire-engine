@@ -197,6 +197,36 @@ void WeaponSystem::fire(const Shooter& shooter, int weapon_id, int sound_overrid
     if (effect) sound(effect, shooter.origin, true, -1, exclude);
 }
 
+void WeaponSystem::fire_mounted_laser(const World& world, int slot, const Vec3& muzzle, const Vec3& target) {
+    constexpr int laser = 103;
+    const auto& def = table_.weapon(laser);
+    const auto victims = collect_victims(world);
+    const SegmentHit hit = trace_segment(world, muzzle, target, slot, victims);
+    events_.player_shots.push_back(slot);
+    events_.beams.push_back({muzzle, hit.world || hit.victim >= 0 ? hit.point : target, true});
+    if (!hit.world && hit.victim < 0) return;
+    Projectile ray;
+    ray.weapon = laser;
+    ray.owner = slot;
+    const Vec3 direction = normalized(target - muzzle);
+    bullet_hit(ray, hit, def, direction);
+    if (!hit.world) return;
+    // GunImp_Update propagates a small splash at its world ray hit. It does
+    // not create the large explosion visuals used by launched explosives.
+    for (const auto& victim : victims) {
+        const float distance = length(victim.blast_ref - hit.point);
+        if (distance >= 4.0f) continue;
+        HitInfo splash;
+        splash.damage = 5.0f * (1.0f - distance / 4.0f);
+        splash.type = DamageType::Bullet;
+        splash.attacker = slot;
+        splash.weapon = laser;
+        splash.point = hit.point;
+        splash.part = bodypart::kNone;
+        hurt_victim(victim.id, victim.target, splash);
+    }
+}
+
 void WeaponSystem::explode(const Vec3& position, int weapon_id, int attacker) {
     explode_at(position, table_.weapon(weapon_id), attacker);
 }

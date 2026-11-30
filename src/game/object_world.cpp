@@ -9,7 +9,7 @@ namespace nf {
 
 namespace {
 
-constexpr std::array<std::uint32_t, 3> kSolidClasses = {0x22, 0x3A, 0x3E};   // Ladder_Create, Grapple_Create, Wire_Create
+constexpr std::array<std::uint32_t, 3> kSolidClasses = {0x22, 0x3A, kClassWire};   // Ladder_Create, Grapple_Create, Wire_Create
 constexpr std::array<std::uint32_t, 1> kZoneClasses = {0xFA};                // ThirdIcon_Create
 
 

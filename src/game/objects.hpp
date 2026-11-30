@@ -20,6 +20,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 #include "assets/nav_data.hpp"
@@ -31,6 +32,8 @@ namespace nf {
 class Player;
 class CutscenePlayer;
 class WeaponSystem;
+class World;
+struct FrameTiming;
 enum class DamageType : std::uint8_t;
 struct WeaponEvents;
 struct SoundEvent;
@@ -53,6 +56,7 @@ enum class ObjectKind : std::uint32_t {
     FuseBox = 49,        // `FuseBox_Create` / `FuseBox_Update`: use -> channel (needs fuse [INFERENCE])
     Hint = 51,           // `Hint_Create` / `Hint_Update`: channel -> hint text + sound
     GunTurret = 52,      // `GunImp_Create` / `GunImp_Update`: aimed turret
+    QWormComputer = 53,  // `PCQWorm_Update`: gadget hit -> installation channel
     GrapplePoint = 58,   //-physics anchor only (Movement); recorded for validate
     DynamicProp = 59,    // `DynamicObject_Create` / `DynamicObject_Update`: path-animated prop
     WireAnchor = 62,     // physics anchor only (Movement); recorded for validate
@@ -79,7 +83,7 @@ enum class ObjectKind : std::uint32_t {
     MoviePlayer = 244,   // `Trigger_MoviePlayer`: touch -> play cutscene
     SoundTrigger = 249,  // `SoundTrigger_Create` / `SoundTrigger_Update`: channel -> sound
     MusicTrigger = 251,  // `MusicTrigger_Create` / `MusicTrigger_Update`: channel -> Music_Event
-    CamSubject = 253,    // `CamSubject_Create`: script-camera look-at anchor
+    CamSubject = 253,    // `CamSubject_Create`: photographable mission target
     Mine = 254,          // `Mine_Create` / `Mine_Update`: proximity explosive
 };
 
@@ -109,6 +113,7 @@ struct DoorObject {
     std::size_t placement = 0;
     std::uint16_t unlock_channel = 0;
     std::uint16_t lock_channel = 0;
+    bool lock_requires_signal = false;
     std::uint16_t group = 0;
     std::uint16_t open_sound = 0, close_sound = 0, locked_sound = 0;
     std::uint16_t open_signal = 0, cut_signal = 0; // signal-operated track / laser lock
@@ -124,6 +129,7 @@ struct DoorObject {
     bool spline = false;     // framelist eval mode (`+112 & 1` from param 4: spline vs keyframe)
     std::uint16_t path_index = 0;  // spline path when !swing
     bool has_path = false;
+    bool swings_both_ways = false;  // the middle key is closed, either end is open
     bool auto_door = false;  // opens on proximity (`obj+244 & 2`, data: p0 = 2)
     bool hold_open = false;  // Door_Update flags 0x20 skips the idle close timer
     std::uint16_t flags = 0;        // param 0 (door mode bits)
@@ -154,6 +160,14 @@ public:
 
     SpObjects(Level& level, std::uint32_t level_id, sp::SwitchChannels& channels, int difficulty = 2);
 
+    struct LaserTestState {
+        float office_remaining = 0;
+        float executive_remaining = 0;
+        float handover_remaining = 0;
+    };
+    const LaserTestState& laser_tests() const { return laser_tests_; }
+    void restore_laser_tests(const LaserTestState& state);
+
     // Build from the map statics (classes above; everything else is ignored here).
     void build();
 
@@ -167,6 +181,7 @@ public:
         int slot = -1;  // player slot for use-presses and hurt, -1 = drone
         std::optional<CylinderQuery> capsule;
         std::uint32_t skin_hash = 0; // actor identity for authored touch filters
+        std::optional<Vec3> move_target;  // next NPC route segment, used to operate doors
     };
     // `hurt(slot, damage, type, from)`: damage sink (players), null = ignore.
     using HurtSink = std::function<void(int, float, DamageType, const std::array<float, 3>&)>;
@@ -183,6 +198,7 @@ public:
         bool hide = false;                  // broken/removed: skip the static draw
         std::size_t model = SIZE_MAX;
         Vec3 tint{1, 1, 1};
+        bool night_sight_only = false;
     };
     struct ThirdCamAnchor {  // `ThirdCam_Create` (231): script-camera anchor by id
         std::size_t placement = 0;
@@ -191,7 +207,9 @@ public:
     struct ScriptPlayerAnchor {  // `SP_CreateScriptPlayer` (217): cutscene hook
         std::size_t placement = 0;
         std::uint32_t hash = 0;
-        bool auto_play = false;  // param 2 == 1: play at level start
+        bool auto_play = false;
+        bool repeat = false;
+        float translation_scale = 1.0f;
         std::uint16_t trigger_channel = 0;  // param 6: play on rising edge
         bool preload = false;  // param 2: load and pose before the trigger
         std::uint16_t flags = 0;  // param 5: bit 4 enables the Action button
@@ -201,6 +219,7 @@ public:
         bool latch_on_action = false;  // One-shot ScriptPlayer writes its switch channel when used.
         bool switch_visual = false;  // Switch_Create attaches a staged script to the wall switch.
         bool laser_console = false;
+        bool garage_lift = false;
     };
     // One live script entity (`Script_CreateEntity`): model hash + interpolated key pose.
     // Entity hashes name models (`SP_SetPosRot` drives the object); poses are key offsets
@@ -219,6 +238,7 @@ public:
     };
     const std::vector<DrawOverride>& draws() const { return draws_; }
     void add_weapon_drop(const Placement& model, int weapon, int rounds);
+    void register_photos(const WeaponEvents& events);
     void update_weapon_drops(const std::vector<Toucher>& touchers, float dt_frames, WeaponSystem& weapons,
                              const CollisionWorld& world, const CollisionWorld* moving);
     void append_weapon_drops(std::vector<Placement>& models) const;
@@ -236,7 +256,17 @@ public:
     bool transient_channel(int channel) const { return transient_channels_[std::size_t(channel)]; }
     // Use-action entry for Movement's `Player_Activate` probe (Cross): toggles the nearest
     // door / switch / lock / monitor / fusebox in the sphere, true when something took it.
-    bool activate_at(const Vec3& center, float radius);
+    bool activate_at(const Vec3& center, float radius, std::optional<Vec3> actor_pos = std::nullopt);
+    struct MountedGunView { Vec3 eye; float yaw, pitch, heat; };
+    std::optional<MountedGunView> mounted_gun_view() const;
+    void update_mounted_gun(World& world, WeaponSystem& weapons, FrameTiming timing, bool allowed);
+    void add_script_action_trigger(std::uint16_t channel, const Vec3& center, float reach);
+    bool keypad_open() const { return active_keypad_.has_value(); }
+    void cancel_keypad() { active_keypad_.reset(); }
+    bool submit_keypad(std::string_view code);
+    std::string decryptor_display() const;
+    std::optional<std::string> take_keypad_hint();
+    std::uint16_t q_worm_target(const Vec3& from, const Vec3& to) const;
     std::uint16_t alarm_switch_near(const Vec3& point) const;
     // Music events (`MusicTrigger_Update`: id with value 2) for the music hook.
     std::vector<std::uint32_t> take_music();
@@ -283,10 +313,22 @@ public:
         std::size_t damaged_model = SIZE_MAX;
         std::size_t damaged_placement = SIZE_MAX;  // disabled reference for a separately placed wreck
         bool precise_hits = false;
+        bool mounted_laser_gate = false;
+        float laser_scorch = 0;
     };
     const std::vector<Breakable>& breakables() const { return breakables_; }
 
 private:
+    void add_mounted_gun(std::size_t placement, std::uint16_t weapon);
+    bool request_mounted_gun(const Vec3& center, const Vec3& actor_pos, float radius);
+    struct MountedGun {
+        std::size_t placement, barrel;
+        Mat4 base, pose;
+        float yaw = 0, pitch = 0, heat = 0, cooldown = 0;
+        bool overheated = false;
+    };
+    std::vector<MountedGun> mounted_guns_;
+    std::optional<std::size_t> mounted_gun_, requested_mounted_gun_;
     struct LaserTrip {
         std::size_t placement;
         std::uint16_t output, disable;
@@ -361,7 +403,8 @@ private:
     std::array<float, 3> placement_pos(std::size_t placement) const;
     void object_bounds(std::size_t placement, std::array<float, 3>& mn, std::array<float, 3>& mx) const;
     bool touch_test(std::size_t placement, const Toucher& t) const;
-    bool use_door(DoorObject& d);  // `Door_Activate` toggle/deny for one use edge
+    bool use_door(DoorObject& d, const Vec3& from);  // `Door_Activate` toggle/deny for one use edge
+    void set_door_target(DoorObject& door, bool open, const Vec3& from);
     void smash(Breakable& b);
     bool use_switch(Switch& sw);   // switch toggle / lock-out set for one use edge
     void tick_switches(const std::vector<Toucher>& touchers, const std::vector<bool>& use_pressed);
@@ -375,9 +418,37 @@ private:
     sp::SwitchChannels& channels_;
     CollisionWorld trigger_volumes_;
     std::vector<TriggerObject> triggers_;
+    struct PhotoSubject { std::size_t placement; std::uint16_t channel; };
+    std::vector<PhotoSubject> photo_subjects_;
+    struct ScriptActionTrigger { std::uint16_t channel; Vec3 center; float reach; };
+    std::vector<ScriptActionTrigger> script_action_triggers_;
     std::vector<LaserTrip> laser_trips_;
+    struct QWormComputer {
+        std::size_t placement;
+        std::uint16_t install_channel;
+    };
+    std::vector<QWormComputer> q_worm_computers_;
+    struct Keypad {
+        std::size_t placement;
+        std::uint16_t unlock_channel, code_index;
+        Mat4 pose;
+        Vec3 face;
+        float progress = 0, aim_grace = 0;
+        int digits = 0;
+    };
+    std::vector<Keypad> keypads_;
+    std::array<std::array<char, 4>, 51> keypad_codes_{};
+    struct CodeReader { std::size_t placement; std::uint16_t code_index; };
+    std::vector<CodeReader> code_readers_;
+    std::optional<std::size_t> active_keypad_, decryptor_target_;
+    Vec3 keypad_actor_{};
+    std::optional<std::string> keypad_hint_;
+    void unlock_keypad(const Keypad& pad, const Vec3& from);
+    void update_keypads(const WeaponEvents& weapons, float frames);
+    bool door_locked(const DoorObject& door) const;
     std::array<bool, 256> transient_channels_{};
-    float laser_test_remaining_ = 0;
+    LaserTestState laser_tests_;
+    void update_laser_tests(float frames);
     std::vector<DoorObject> doors_;
     std::vector<Breakable> breakables_;
     std::vector<Sensor> sensors_;

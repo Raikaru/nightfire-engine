@@ -90,6 +90,7 @@ public:
     // --- sound banks (SFXLoadSoundBank / SFXReset) ----------------------------------------------
     void load_bank(int slot);
     void load_bank_hash(std::uint32_t hash);  // the number the game passes to SFXLoadSoundBank
+    void load_fallback_bank_hash(std::uint32_t hash); // used for missing effects after a map transition
     void unload_all_banks();                  // SFXReset: also stops every effect
     // Sound_Ready: SFXReset, then load the level's bank (SoundArchive::level_bank_hash). Returns false for
     // levels without one. Level 0x07000048 alternates its bank on every call, as the original does.

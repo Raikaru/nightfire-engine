@@ -227,11 +227,8 @@ std::size_t validate_sp(GameFiles& files, const std::filesystem::path& gamedir) 
             std::size_t template_npcs = 0;
             for (const sp::PlacedNpc& n : data.npcs) {
                 all_skins.insert(n.spec.skin);
-                // Missing skins are warnings, not failures: the shipped data contains placeholder-skinned
-                // placements (0x5000090 polySurface1 / 0x50000b1 polySurface2, present in sibling levels'
-                // banks but absent from 0700000c/07000014) and the engine spawns those drones skinless with
-                // the AI fully active (DroneSystem::spawn leaves character null; locomotion falls back to the
-                // AnimInfo forward step). Failing here would demand assets the disc never shipped.
+                // A placement can reference a skin outside the loaded banks. Report it while still
+                // validating the AI, which runs without a CharacterInstance in that case.
                 if (bank && !bank->skin(n.spec.skin)) {
                     std::printf("  WARN %s: NPC skin 0x%x does not resolve in the level's character bank\n", f.name.c_str(),
                                 n.spec.skin);

@@ -58,9 +58,10 @@ public:
         for (const auto& dp : sys.drones()) previous_.push_back({dp.get(), dp->pos, dp->yaw});
     }
 
-    void draw(const Camera& cam, float aspect, const DroneSystem& sys, float alpha = 1.0f,
+    void draw(const Camera& cam, const Mat4& view_projection, const DroneSystem& sys, float alpha = 1.0f,
               const std::function<CharacterLighting(const Vec3&)>& lighting = {}) {
         alpha = std::clamp(alpha, 0.0f, 1.0f);
+        const Vec3 right = cam.right(), up = cross(right, cam.forward());
         for (const auto& dp : sys.drones()) {
             const Drone& d = *dp;
             if (!d.character || d.hidden) continue;
@@ -78,9 +79,10 @@ public:
                 if (d.character->skin().find_datum(datum))
                     sword = CharacterAttachment{0x02000312, d.character->datum_world(datum)};
             }
-            chars_.draw(cam, aspect, d.character->skin(), d.character->palette(), model, 0, d.character->facial(),
-                        light, 0, weapon ? weapon->model_hash : 0u, weapon ? weapon->transform : Mat4{}, false,
-                        sword ? std::span<const CharacterAttachment>(&*sword, 1) : std::span<const CharacterAttachment>{});
+            chars_.draw_projected(view_projection, right, up, d.character->skin(), d.character->palette(),
+                                  model, 0, d.character->facial(), light, 0, weapon ? weapon->model_hash : 0u,
+                                  weapon ? weapon->transform : Mat4{}, false,
+                                  sword ? std::span<const CharacterAttachment>(&*sword, 1) : std::span<const CharacterAttachment>{});
         }
     }
 

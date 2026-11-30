@@ -43,6 +43,12 @@ unsigned WeaponEffects::upload(std::uint32_t hash) {
 void WeaponEffects::consume(const WeaponEvents& events) {
     beams_ = events.beams;
     for (const ImpactEvent& i : events.impacts) {
+        if (i.weapon == 103 && !i.on_body) {
+            if (puffs_.size() < 256)
+                puffs_.push_back({i.point + i.normal * .08f, i.normal * .025f, .18f, .008f, 0, 10,
+                                  {1.0f, .6f, .25f, .7f}, table_.surface(i.surface).spark_gfx, true});
+            continue;
+        }
         if (i.weapon >= 0 && i.weapon < WeaponTable::kWeaponCount &&
             (table_.weapon(i.weapon).flags2 & wf2::kLaserBeam) != 0) {
             if (!i.on_body && puffs_.size() < 256)
@@ -374,8 +380,15 @@ void WeaponEffects::draw(const Camera& cam, float aspect, CharacterRenderer& cha
         const Vec3 centre = (beam.from + beam.to) * .5f;
         const Vec3 side = cross(span, centre - cam.eye);
         const float width = length(side);
-        quads_.draw(vp, centre, width > .001f ? side * (1.0f / width) : r, span * (1.0f / size),
-                    .018f, size, {1.0f, .12f, .025f, .85f});
+        const Vec3 right = width > .001f ? side * (1.0f / width) : r;
+        const Vec3 axis = span * (1.0f / size);
+        if (beam.mounted) {
+            // The mounted weapon's lazer_Big texture has a blue-white core.
+            quads_.draw(vp, centre, right, axis, .38f, size, {.45f, .8f, 1.0f, .37f});
+            quads_.draw(vp, centre, right, axis, .09f, size, {.83f, .96f, 1.0f, .88f});
+        } else {
+            quads_.draw(vp, centre, right, axis, .018f, size, {1.0f, .12f, .025f, .85f});
+        }
     }
     for (const Projectile& b : projectiles) {
         const WeaponDef& def = table_.weapon(b.weapon);

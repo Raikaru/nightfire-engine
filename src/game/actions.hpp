@@ -30,6 +30,7 @@ enum Action : int {
     kActLookPitch = 5,   // pitch stick (Player_Aiming, unzoomed branch)
     kActJump = 7,        // Player_HandleJump
     kActCrouch = 8,
+    kActVision = 13,     // Select in the default layout: HUD_MonitorNightSight
     kActUse = 14,        // Cross: Player_Activate (doors, creep walls) / reload
     kActPause = 30,      // Player_Update opens the pause menu
     kActionCount = 40,

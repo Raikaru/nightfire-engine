@@ -195,6 +195,7 @@ public:
 
     const std::vector<ChunkFile>& chunks() const { return chunks_; }
     std::size_t animation_bins() const { return bins_.size() - 1; }
+    std::size_t local_chunk_count() const { return chunks_.size() - shared_meshes_.size(); }
     const std::map<std::uint16_t, Skeleton>& skeletons() const { return skeletons_; }
     const std::map<std::uint32_t, SkinDef>& skins() const { return skins_; }
     const std::map<std::uint32_t, AnimSeq>& sequences() const { return seqs_; }
@@ -239,7 +240,10 @@ public:
     const GfxMesh& static_mesh(ModelRef r);
 
 private:
+    friend std::unique_ptr<CharacterBank> open_character_bank(GameFiles&, const std::string&);
+    void add_shared_skin(Bytes source, std::uint32_t skin_hash, std::uint32_t model_chunk);
     std::vector<std::vector<std::uint8_t>> bins_;   // world bin first; entries below point into these
+    std::vector<std::vector<std::uint8_t>> shared_meshes_;  // backing storage for appended chunks
     std::vector<ChunkFile> chunks_;
     std::map<std::uint16_t, Skeleton> skeletons_;
     std::map<std::uint32_t, SkinDef> skins_;

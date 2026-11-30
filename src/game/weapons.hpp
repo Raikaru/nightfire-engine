@@ -63,9 +63,23 @@ struct WeaponEvents {
     std::vector<ImpactEvent> impacts;
     std::vector<ExplosionEvent> explosions;
     std::vector<int> player_shots;
-    struct Beam { Vec3 from, to; };
+    struct Beam { Vec3 from, to; bool mounted = false; };
     std::vector<Beam> beams;
-    void clear() { sounds.clear(); impacts.clear(); explosions.clear(); player_shots.clear(); beams.clear(); }
+    std::vector<Beam> photos;
+    struct QWormUse { Vec3 from, to; };
+    std::vector<QWormUse> q_worm_uses;
+    struct DecryptorUse { Vec3 from, to; int weapon; };
+    std::vector<DecryptorUse> decryptor_uses;
+    void clear() {
+        sounds.clear();
+        impacts.clear();
+        explosions.clear();
+        player_shots.clear();
+        beams.clear();
+        photos.clear();
+        q_worm_uses.clear();
+        decryptor_uses.clear();
+    }
 };
 
 // Per-player weapon state (BLData weapon fields + obj220 weapon bytes + the weapon anim object).
@@ -192,6 +206,7 @@ public:
     using LagCompProvider = std::function<LagCompVolumes(int shooter)>;
     void set_lag_comp_provider(LagCompProvider provider) { lag_comp_provider_ = std::move(provider); }
     void fire(const Shooter& shooter, int weapon_id, int sound_override = 0);
+    void fire_mounted_laser(const World& world, int slot, const Vec3& muzzle, const Vec3& target);
     // Explode_Create at `position` with the weapon's radius and damage.
     void explode(const Vec3& position, int weapon_id, int attacker);
     // Same, with an explicit def (map mines author their own radius/damage per placement).

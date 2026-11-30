@@ -97,6 +97,7 @@ struct Model {
 // StaticInstance::flags low 16 bits: 0x8000 = world cel (built by parsemap_block_map_data_static);
 // otherwise the object class dispatched by parsemap_create_dynamic_objects.
 constexpr std::uint32_t kClassSky = 0x2A;  // View_AddSkyObj; params 0 slot, 1 flash, 2/3 timers, 4 layer
+constexpr std::uint32_t kClassWire = 0x3E; // Wire_Create
 constexpr std::uint32_t kClassDestroyable = 0xE1;  // Destroy_Create
 // Object classes (parsemap_create_dynamic_objects) whose Create handlers build gameplay, trigger,
 // volume, light or weather state and never attach the placement's marker mesh to a draw list, so the

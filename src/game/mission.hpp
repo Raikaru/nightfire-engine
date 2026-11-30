@@ -59,6 +59,12 @@ public:
 
     // Result of the mission state machine (`Mission_Update` InternalState).
     enum class State { Playing, Succeeded, Failed, Done };
+    enum class VisionMode : std::uint8_t { Off, NightSight, XRay };
+    VisionMode vision_mode() const { return vision_mode_; }
+    float vision_charge() const { return vision_charge_; }
+    bool object_visible(const SpObjects::DrawOverride& draw) const {
+        return !draw.night_sight_only || vision_mode_ == VisionMode::NightSight;
+    }
 
     MissionSystem(Level& level, std::uint32_t level_id, const MissionEntry& entry, WeaponSystem& weapons,
                   sp::SpSystem* sp = nullptr);
@@ -144,6 +150,7 @@ public:
         float armour = 0;
         int selected = 1;
         bool valid = false;
+        SpObjects::LaserTestState laser_tests{};
     };
     void apply_loadout(int slot);
     Inventory ram_save(int slot) const;
@@ -185,13 +192,15 @@ public:
 private:
     void monitor_objectives();
     void update_state(FrameTiming timing);
-    CutscenePlayer* play_script(std::uint32_t hash, bool stage = false, const Mat4& origin = identity());
+    CutscenePlayer* play_script(std::uint32_t hash, bool stage = false, const Mat4& origin = identity(),
+                                bool repeat = false, float translation_scale = 1.0f);
     void start_ready_scripts(World& world);
     void apply_script_locks(World& world);
     void finish_cutscene(World& world, CutscenePlayer& scene, FrameTiming timing);
     void update_moving_geometry(World& world);
     void update_script_models(World& world, const WeaponEvents& events);
     void update_ceiling_guns(World& world, float frames);
+    void update_vision(World& world, float frames);
     void drop_drone_weapon(drone::Drone& drone);
     void update_escape_copter(World& world, const WeaponEvents& events, FrameTiming timing);
 
@@ -209,6 +218,9 @@ private:
     };
     std::vector<Objective> objectives_;
     State state_ = State::Playing;
+    static constexpr float kVisionMaxCharge = 1800.0f;
+    VisionMode vision_mode_ = VisionMode::Off;
+    float vision_charge_ = kVisionMaxCharge;
     std::uint32_t fail_label_ = 0;
     std::uint32_t pending_level_ = 0;
     Inventory carried_inventory_;
@@ -259,6 +271,7 @@ private:
         std::uint32_t flight_script, crash_script;
         PathTrack path;
         CutscenePlayer* flight = nullptr;
+        std::uint32_t hull_model = 0;
         struct Hull {
             std::size_t handle;
             Placement model;
@@ -267,7 +280,7 @@ private:
         float clock = 0, health = 0, max_health = 0, smoke_wait = 0;
         float attack_wait = 240, burst_remaining = 0, shot_wait = 0;
         Mat4 pose = identity();
-        bool destroyed = false;
+        bool destroyed = false, departed = false, rotor_playing = false;
     };
     std::optional<EscapeCopter> escape_copter_;
     std::optional<Vec3> copter_smoke_;

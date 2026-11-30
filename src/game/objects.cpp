@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 #include "assets/nav_data.hpp"
 #include "assets/anim.hpp"
@@ -10,6 +11,7 @@
 #include "game/damage.hpp"
 #include "game/player.hpp"
 #include "game/player_basis.hpp"
+#include "game/script_player.hpp"
 #include "game/sp_common.hpp"  // SwitchChannels
 #include "game/weapons.hpp"
 
@@ -37,13 +39,15 @@ float dist2(const std::array<float, 3>& a, const std::array<float, 3>& b) {
 
 // Volume classes for the touch tests (model collision at the static transform; exits
 // (232) and movies (244) carry authored box volumes like the other triggers).
-constexpr std::uint16_t kLaserTestSwitch = 0x3b;
-constexpr std::uint16_t kLaserDisable = 0x37;
-constexpr std::uint32_t kLaserConsoleScript = 0x06000664;
+constexpr std::uint16_t kOfficeLaserTest = 0x37;
+constexpr std::uint16_t kExecutiveLaserTest = 0x3b;
+constexpr std::uint32_t kOfficeLaserConsoleScript = 0x06000667;
+constexpr std::uint32_t kExecutiveLaserConsoleScript = 0x06000664;
 constexpr float kLaserTestDuration = 4 * 60 * FrameTiming::kReferenceHz;
+constexpr float kLaserHandoverDelay = 8 * FrameTiming::kReferenceHz;
 
-constexpr std::uint32_t kVolumeClasses[] = {32, 40, 41, 46, 48, 49, 51, 217, 219, 220, 225,
-                                            226, 228, 232, 234, 235, 240, 244, 249, 251, 254};
+constexpr std::uint32_t kVolumeClasses[] = {32, 40, 41, 46, 48, 49, 51, 52, 53, 217, 219, 220, 225,
+                                            226, 228, 232, 234, 235, 240, 244, 249, 251, 253, 254};
 bool is_volume_class(std::uint32_t cls) {
     for (std::uint32_t c : kVolumeClasses)
         if (c == cls) return true;
@@ -76,6 +80,18 @@ std::array<float, 3> SpObjects::placement_pos(std::size_t placement) const {
 void SpObjects::build() {
     const MapChunk* map = level_.map() ? &level_.map()->chunk : nullptr;
     if (!map) return;
+    const bool tower_keypads = level_id_ == 0x0700000a || level_id_ == 0x0700000b;
+    if (tower_keypads) {
+        // Locks_Init builds four-digit codes from a mission seed. Keep the
+        // code stream separate from the simulation's shared RNG.
+        GameRng codes(game_rng().seed_x(), game_rng().seed_y());
+        for (auto& code : keypad_codes_)
+            for (char& digit : code) digit = char('0' + codes.random() % 9);
+    }
+    if (level_id_ >= 0x07000009 && level_id_ <= 0x0700000b) {
+        transient_channels_[kOfficeLaserTest] = true;
+        transient_channels_[kExecutiveLaserTest] = true;
+    }
     for (std::size_t i = 0; i < level_.placements().size(); ++i) {
         const Placement& p = level_.placements()[i];
         if (p.instance >= map->statics.size()) continue;
@@ -95,6 +111,8 @@ void SpObjects::build() {
             d.group = uparam16(s, 1);
             d.unlock_channel = uparam16(s, 2);
             d.lock_channel = uparam16(s, 3);
+            // Nightshift uses Door_IsLocked's active-unlock channel polarity.
+            d.lock_requires_signal = level_id_ >= 0x07000009 && level_id_ <= 0x0700000b && d.lock_channel != 0;
             d.open_sound = uparam16(s, 5);
             d.close_sound = uparam16(s, 6);
             d.locked_sound = uparam16(s, 7);
@@ -115,7 +133,7 @@ void SpObjects::build() {
         case 220:
         case 234:
         case 235: {  // Trigger_Create / TouchOnce(→1) / Touch(→2)
-            if (level_id_ == 0x0700000a && cls == 235 && uparam(s, 7) == 1 && uparam16(s, 0) != 0 && uparam16(s, 0) < 256) {
+            if ((level_id_ == 0x0700000a || level_id_ == 0x0700000b) && cls == 235 && uparam(s, 7) == 1 && uparam16(s, 0) != 0 && uparam16(s, 0) < 256) {
                 laser_trips_.push_back({i, uparam16(s, 0), uparam16(s, 6), {}, 0});
                 transient_channels_[uparam16(s, 0)] = true;
                 break;
@@ -135,6 +153,8 @@ void SpObjects::build() {
                 t.disable_channel = uparam16(s, cls == 234 ? 7 : 6);
                 t.gate_channel = 0;
             }
+            if (level_id_ == 0x0700000b && t.out_channel == 53 && (t.touch_mask & 4))
+                t.gate_channel = 79;
             triggers_.push_back(t);
             break;
         }
@@ -145,6 +165,14 @@ void SpObjects::build() {
             t.level_id = uparam(s, 0);  // destination bin hash (verified: all placed exits)
             t.out_channel = uparam(s, 1);
             for (int k = 0; k < 8; ++k) t.inputs[std::size_t(k)] = uparam16(s, 2 + k);
+            // The balcony threshold credits the last office objective and arms
+            // the next floor's opening objectives, which all wait for channel 75.
+            if (level_id_ == 0x0700000a && t.level_id == 0x0700000b && t.inputs[1] == 0)
+                t.inputs[1] = 75;
+            // Crossing the TR-2 exit closes this chapter and activates ST-3's
+            // first objective in the next map.
+            if (level_id_ == 0x0700000c && t.level_id == 0x0700000d && t.inputs[1] == 0)
+                t.inputs[1] = 35;
             t.gate_channel = uparam16(s, 10);
             triggers_.push_back(t);
             break;
@@ -185,11 +213,7 @@ void SpObjects::build() {
                 anchor.trigger_channel = sw.channel;
                 anchor.preload = true;
                 anchor.switch_visual = true;
-                anchor.laser_console = level_id_ == 0x0700000a && script == kLaserConsoleScript;
-                if (anchor.laser_console) {
-                    transient_channels_[kLaserTestSwitch] = true;
-                    transient_channels_[kLaserDisable] = true;
-                }
+                anchor.laser_console = script == kOfficeLaserConsoleScript || script == kExecutiveLaserConsoleScript;
             }
             break;
         }
@@ -231,6 +255,12 @@ void SpObjects::build() {
             b.gate = uparam16(s, 1);
             b.out_channel = uparam16(s, 0);
             b.sound = uparam(s, 4);
+            if (level_id_ == 0x0700000d && b.gate == 31 && b.out_channel == 31) {
+                // C5's panels share their break signal. GunImp rounds hurt the door
+                // through Destroy_CollisionHandler before Destroy_Update sees channel 31.
+                b.mounted_laser_gate = true;
+                b.sound = 0; // p4 filters impact classes; the destruction has its own explosion cue.
+            }
             b.center = placement_pos(i);
             const auto& models = level_.chunks()[p.chunk].chunk.models;
             b.precise_hits = !models[p.model].collision.empty();
@@ -282,7 +312,11 @@ void SpObjects::build() {
             searchlights_.push_back(light);
             break;
         }
-        case 224: {  // Copter / GunImp / Shooter / Creature: scripted shooters
+        case 52: {  // GunImp_Create: the ST-3 laser installation
+            add_mounted_gun(i, uparam16(s, 1));
+            break;
+        }
+        case 224: {  // Creature: scripted shooter
             Turret t;
             t.placement = i;
             t.kind = cls;
@@ -315,7 +349,27 @@ void SpObjects::build() {
             volumes_.push_back(v);
             break;
         }
+        case 53: {  // PCQWorm_Create: p1 is the output and p3 enables gadget hits.
+            const auto channel = uparam16(s, 1);
+            if (channel != 0 && channel < 256 && uparam(s, 3) != 0)
+                q_worm_computers_.push_back({i, channel});
+            const auto code = uparam16(s, 0);
+            if (tower_keypads && code > 0 && code < keypad_codes_.size() && uparam(s, 3) == 0)
+                code_readers_.push_back({i, code});
+            break;
+        }
         case 46:  // Lock_Create: p0 = lock type, p1 = key, p5 = unlocked channel
+            if (tower_keypads && uparam(s, 0) == 0 && uparam16(s, 5) != 0 &&
+                uparam16(s, 1) < keypad_codes_.size()) {
+                // Lock_Create applies the inverse of the editor rotation.
+                // Use the same matrix for rendering, Action and gadget hits.
+                StaticInstance fixture = s;
+                for (std::size_t axis = 0; axis < 3; ++axis) fixture.quat[axis] = -fixture.quat[axis];
+                const Mat4 pose = instance_transform(fixture);
+                const Vec3 face = transform_point(pose, {0, 0, .04f});
+                keypads_.push_back({i, uparam16(s, 5), uparam16(s, 1), pose, face});
+                break;
+            }
             if (uparam(s, 0) == 1) {
                 DoorObject bolt;
                 bolt.placement = i;
@@ -375,19 +429,29 @@ void SpObjects::build() {
             thirdcams_.push_back({i, uparam(s, 0)});
             break;
         }
-        case 253: {  // CamSubject_Create: look-at anchor (recorded for the camera)
+        case 253: {  // CamSubject_Create: photograph writes p0.
             thirdcams_.push_back({i, 0xFFFFFFFF});
+            const auto channel = uparam16(s, 0);
+            if (channel > 0 && channel < 256) photo_subjects_.push_back({i, channel});
             break;
         }
-        case 217: {  // SP_CreateScriptPlayer: hash = p0, auto = (p2 == 1), trigger = p6
+        case 217: {  // SP_CreateScriptPlayer: hash = p0, mode = p2, trigger = p6
             ScriptPlayerAnchor sp;
             sp.placement = i;
             sp.hash = uparam(s, 0);
-            sp.auto_play = uparam(s, 2) == 1;
-            sp.preload = uparam(s, 2) == 0x40;
+            const auto mode = uparam(s, 2);
+            sp.garage_lift = level_id_ == 0x07000009 && (sp.hash == 0x0600007d || sp.hash == 0x0600007e);
+            sp.preload = mode == 0x40;
             sp.trigger_channel = uparam16(s, 6);
             sp.flags = uparam16(s, 5);
-            sp.latch_on_action = sp.preload && uparam(s, 4) != 0 && (sp.flags & 5) == 4;
+            // SP_LoadScript immediately starts an autonomous mode-8 anchor with the loop bit.
+            sp.repeat = mode == 8 && sp.flags == 0 && sp.trigger_channel == 0;
+            sp.auto_play = mode == 1 || sp.repeat;
+            const auto scale = uparam(s, 10);
+            if (sp.repeat && scale != 0) sp.translation_scale = float(scale) * 0.01f;
+            // SP_Update state 1 writes the switch on Action. Param 4 controls
+            // what happens after playback, including whether the script can run again.
+            sp.latch_on_action = sp.preload && sp.trigger_channel != 0 && (sp.flags & 5) == 4;
             script_players_.push_back(sp);
             break;
         }
@@ -421,6 +485,13 @@ void SpObjects::build() {
             break;
         }
     }
+    for (auto& anchor : script_players_) {
+        // SP_CreateScriptPlayer mode 1 still waits for its switch when attached to a Q-Worm PC.
+        if (std::any_of(q_worm_computers_.begin(), q_worm_computers_.end(), [&](const QWormComputer& pc) {
+                return anchor.trigger_channel == pc.install_channel;
+            }))
+            anchor.auto_play = false;
+    }
     // Breakable bounds for the damage tests.
     // Door spline tracks (`static_path_refs` by static index; swing otherwise).
     const std::vector<PathTrack> tracks = parse_path_data(*map);
@@ -438,6 +509,10 @@ void SpObjects::build() {
                 d.path = tracks[ref.path_index].keys;
                 d.has_path = true;
                 d.swing = false;
+                // Door_SetupSwing starts manual hinges at the midpoint. Nightshift's
+                // three keys describe two open sides with the closed pose between them.
+                d.swings_both_ways = level_id_ >= 0x07000009 && level_id_ <= 0x0700000b &&
+                    !d.signal_driven && d.flags == 0 && d.path.size() == 3;
                 if (d.signal_driven) d.rate = 1.0f / (ref.aux == 0 ? 75.0f : float(ref.aux));
             }
         }
@@ -618,7 +693,8 @@ void SpObjects::door_pose(DoorObject& d, std::array<float, 16>& out) const {
     // Framelist doors (`Door_Interp`): linear (`KeyFrame_Interp`) or spline (`Spline_Interp`)
     // over the path keys by open progress; rotation slerps (`Quat_Slerp_Acc`).
     const std::size_t n = d.path.size();
-    const float fi = std::clamp(d.progress, 0.0f, 1.0f) * float(n - 1);
+    const float opening = d.swings_both_ways ? .5f + d.progress * d.direction * .5f : d.progress;
+    const float fi = std::clamp(opening, 0.0f, 1.0f) * float(n - 1);
     const std::size_t i = std::min(n - 2, std::size_t(fi));
     const float f = fi - float(i);
     const PathKey& a = d.path[i];
@@ -804,21 +880,39 @@ void SpObjects::update_script_entities(const std::vector<ScriptEntity>& ents) {
     }
 }
 
-bool SpObjects::use_door(DoorObject& d) {
+bool SpObjects::door_locked(const DoorObject& d) const {
+    return d.lock_channel != 0 && channels_.on(d.lock_channel) != d.lock_requires_signal;
+}
+
+void SpObjects::set_door_target(DoorObject& door, bool open, const Vec3& from) {
+    if (open && door.swings_both_ways && door.progress == 0) {
+        const Vec3 local_center = (door.local_mn + door.local_mx) * .5f;
+        const auto center_at = [&](const PathKey& key) {
+            const auto& q = key.quat;
+            return transform_point(quat_trans_to_mat({q[0], q[1], q[2], q[3]}, key.pos), local_center);
+        };
+        const Vec3 closed = center_at(door.path[1]);
+        const Vec3 sweep = center_at(door.path.back()) - center_at(door.path.front());
+        door.direction = dot(sweep, from - closed) > 0 ? -1.0f : 1.0f;
+    }
+    door.opening = open;
+}
+
+bool SpObjects::use_door(DoorObject& d, const Vec3& from) {
     if (d.signal_driven) {
         if (!d.action_opens || d.opening) return false;
         channels_.set(d.open_signal, true);
         return true;
     }
     const auto center = placement_pos(d.placement);
-    if (d.lock_channel != 0 && channels_.on(int(d.lock_channel))) {
+    if (door_locked(d)) {
         texts_.push_back({0x02000003, 180, 1});
         if (d.locked_sound != 0) sounds_.push_back({d.locked_sound, center, true});
         d.locked_shown = true;
         return true;
     }
     d.locked_shown = false;
-    d.opening = !d.opening;  // `Door_Activate` toggles
+    set_door_target(d, !d.opening, from);
     return true;
 }
 
@@ -841,12 +935,29 @@ bool SpObjects::use_switch(Switch& sw) {
     const std::uint32_t cls = s ? s->object_class() : 0;
     if (cls == 41) {  // `Switch_Activate`: use toggles the channel (gated)
         if (sw.gate != 0 && channels_.on(int(sw.gate))) return false;
-        if (level_id_ == 0x0700000a && sw.channel == kLaserTestSwitch) {
-            const bool start = laser_test_remaining_ <= 0;
-            laser_test_remaining_ = start ? kLaserTestDuration : 0;
-            channels_.set(kLaserTestSwitch, start);
-            channels_.set(kLaserDisable, start);
+        if (level_id_ == 0x0700000b && sw.channel == 9) {
+            channels_.set(sw.channel, true);
+        } else if (level_id_ == 0x07000009 && sw.channel == kOfficeLaserTest) {
+            const bool start = !channels_.on(sw.channel);
+            laser_tests_.office_remaining = start ? kLaserTestDuration : 0;
+            channels_.set(sw.channel, start);
             sounds_.push_back({start ? 0x2a2u : 0x2a4u, {}, false});
+        } else if (level_id_ == 0x0700000a && sw.channel == kExecutiveLaserTest) {
+            const bool start = !channels_.on(sw.channel);
+            channels_.set(sw.channel, start);
+            if (!start) {
+                laser_tests_.executive_remaining = laser_tests_.handover_remaining = 0;
+                sounds_.push_back({0x431, {}, false});
+            } else if (channels_.on(kOfficeLaserTest)) {
+                // SSys_Monitor cancels the earlier test before starting the next countdown.
+                laser_tests_.office_remaining = 0;
+                channels_.set(kOfficeLaserTest, false);
+                laser_tests_.handover_remaining = kLaserHandoverDelay;
+                sounds_.push_back({0x2a4, {}, false});
+            } else {
+                laser_tests_.executive_remaining = kLaserTestDuration;
+                sounds_.push_back({0x438, {}, false});
+            }
         } else {
             channels_.set(int(sw.channel), !channels_.on(int(sw.channel)));
         }
@@ -860,7 +971,8 @@ bool SpObjects::use_switch(Switch& sw) {
     return false;
 }
 
-bool SpObjects::activate_at(const Vec3& center, float radius) {
+bool SpObjects::activate_at(const Vec3& center, float radius, std::optional<Vec3> actor_pos) {
+    if (mounted_gun_ || request_mounted_gun(center, actor_pos.value_or(center), radius)) return true;
     // The probe tests against object volumes (`Collide_SphereIntersect` radius 1.0), not centers.
     const std::array<float, 3> c{center[0], center[1], center[2]};
     auto dist_to = [&](std::size_t placement) {
@@ -875,11 +987,67 @@ bool SpObjects::activate_at(const Vec3& center, float radius) {
         }
         return d2;
     };
+    std::optional<std::size_t> closest_keypad;
+    float keypad_distance = radius * radius;
+    for (std::size_t i = 0; i < keypads_.size(); ++i) {
+        const auto& pad = keypads_[i];
+        const float dd = dist2(center, pad.face);
+        if (channels_.on(pad.unlock_channel) || dd >= keypad_distance) continue;
+        if (actor_pos && dot(*actor_pos - pad.face, Vec3{pad.pose[8], pad.pose[9], pad.pose[10]}) < -.05f)
+            continue;
+        closest_keypad = i;
+        keypad_distance = dd;
+    }
+    if (closest_keypad) {
+        active_keypad_ = closest_keypad;
+        keypad_actor_ = actor_pos.value_or(center);
+        return true;
+    }
+    for (const auto& reader : code_readers_) {
+        if (dist_to(reader.placement) != 0) continue;
+        const auto& code = keypad_codes_[reader.code_index];
+        keypad_hint_ = std::string(code.data(), code.size());
+        return true;
+    }
+    for (const auto& target : script_action_triggers_) {
+        const float reach = radius + target.reach;
+        if (channels_.on(target.channel) || dist2(center, target.center) > reach * reach) continue;
+        channels_.set(target.channel, true);
+        return true;
+    }
+    for (auto& trigger : triggers_) {
+        if ((trigger.type != 1 && trigger.type != 2) || !(trigger.touch_mask & 4) ||
+            trigger.out_channel == 0 || trigger.once_fired || channels_.on(trigger.disable_channel) ||
+            (trigger.gate_channel != 0 && !channels_.on(trigger.gate_channel)) || dist_to(trigger.placement) != 0)
+            continue;
+        if (trigger.type == 1) trigger.once_fired = true;
+        channels_.set(int(trigger.out_channel), true);
+        return true;
+    }
+    if (level_id_ == 0x0700000b) {
+        for (auto& sw : switches_) {
+            if (sw.channel == 9 && dist2(center, placement_pos(sw.placement)) < radius * radius)
+                return use_switch(sw);
+        }
+    }
     DoorObject* best_door = nullptr;
     float best_d = radius * radius;
     for (DoorObject& d : doors_) {
         if (d.signal_driven && (!d.action_opens || d.opening)) continue;
-        const float dd = dist_to(d.placement);
+        float dd = dist_to(d.placement);
+        if (d.swings_both_ways && d.has_local) {
+            Mat4 pose;
+            door_pose(d, pose);
+            const Vec3 delta = center - Vec3{pose[12], pose[13], pose[14]};
+            const Vec3 local{dot(delta, Vec3{pose[0], pose[1], pose[2]}),
+                             dot(delta, Vec3{pose[4], pose[5], pose[6]}),
+                             dot(delta, Vec3{pose[8], pose[9], pose[10]})};
+            // Pick the visible door leaf instead of the editor placement AABB.
+            Vec3 nearest;
+            for (std::size_t k = 0; k < 3; ++k)
+                nearest[k] = std::clamp(local[k], d.local_mn[k], d.local_mx[k]);
+            dd = dist2(local, nearest);
+        }
         if (dd < best_d) {
             best_d = dd;
             best_door = &d;
@@ -888,6 +1056,19 @@ bool SpObjects::activate_at(const Vec3& center, float radius) {
     ScriptPlayerAnchor* best_script = nullptr;
     for (ScriptPlayerAnchor& script : script_players_) {
         if (script.started || script.action_requested || (script.flags & 4) == 0) continue;
+        if (script.garage_lift) {
+            if (!script.staged || !script.staged->staged()) continue;
+            for (const auto& part : script.staged->entities()) {
+                if (part.hash != 0x020006b2 && part.hash != 0x020006b3) continue;
+                const Vec3 button{part.transform[12], part.transform[13], part.transform[14]};
+                const float dd = dist2(center, button);
+                if (dd < best_d) {
+                    best_d = dd;
+                    best_script = &script;
+                }
+            }
+            continue;
+        }
         if ((script.flags & 1) != 0 && script.trigger_channel != 0 && !channels_.on(script.trigger_channel))
             continue;
         const float dd = dist_to(script.placement);
@@ -900,7 +1081,7 @@ bool SpObjects::activate_at(const Vec3& center, float radius) {
         best_script->action_requested = true;
         return true;
     }
-    if (best_door) return use_door(*best_door);
+    if (best_door) return use_door(*best_door, actor_pos.value_or(center));
     Switch* best_sw = nullptr;
     best_d = radius * radius;
     for (Switch& sw : switches_) {
@@ -916,6 +1097,165 @@ bool SpObjects::activate_at(const Vec3& center, float radius) {
     if (best_sw) return use_switch(*best_sw);
     return false;
 }
+void SpObjects::add_script_action_trigger(std::uint16_t channel, const Vec3& center, float reach) {
+    if (channel == 0 || channel >= 256 || std::any_of(script_action_triggers_.begin(), script_action_triggers_.end(),
+            [channel](const ScriptActionTrigger& target) { return target.channel == channel; })) return;
+    script_action_triggers_.push_back({channel, center, reach});
+}
+
+void SpObjects::unlock_keypad(const Keypad& pad, const Vec3& from) {
+    channels_.set(pad.unlock_channel, true);
+    sounds_.push_back({0x5da, pad.face, false});
+    // Lock_Unlock opens the associated door from Bond's side.
+    for (auto& door : doors_) {
+        if (door.lock_requires_signal && door.lock_channel == pad.unlock_channel)
+            set_door_target(door, true, from);
+    }
+}
+
+bool SpObjects::submit_keypad(std::string_view code) {
+    const auto selection = std::exchange(active_keypad_, std::nullopt);
+    if (!selection) return false;
+    const auto& pad = keypads_[*selection];
+    const auto& expected = keypad_codes_[pad.code_index];
+    if (code != std::string_view(expected.data(), expected.size())) return false;
+    unlock_keypad(pad, keypad_actor_);
+    return true;
+}
+
+std::string SpObjects::decryptor_display() const {
+    if (!decryptor_target_) return {};
+    const auto& pad = keypads_[*decryptor_target_];
+    std::string display(4, '*');
+    std::copy_n(keypad_codes_[pad.code_index].begin(), pad.digits, display.begin());
+    if (pad.digits < int(display.size()))
+        display[pad.digits] = char('0' + int(pad.progress / 4) % 10);
+    return display;
+}
+
+std::optional<std::string> SpObjects::take_keypad_hint() {
+    return std::exchange(keypad_hint_, std::nullopt);
+}
+
+void SpObjects::restore_laser_tests(const LaserTestState& state) {
+    if (level_id_ < 0x07000009 || level_id_ > 0x0700000b) return;
+    laser_tests_ = state;
+    if (level_id_ == 0x0700000b) laser_tests_.office_remaining = 0;
+    channels_.set(kOfficeLaserTest, laser_tests_.office_remaining > 0);
+    channels_.set(kExecutiveLaserTest, laser_tests_.executive_remaining > 0 ||
+                                        laser_tests_.handover_remaining > 0);
+}
+
+void SpObjects::update_laser_tests(float frames) {
+    auto tick_test = [&](float& remaining, std::uint16_t channel, std::uint32_t completion_sound) {
+        if (remaining <= 0) return;
+        constexpr std::array<std::pair<float, std::uint32_t>, 4> announcements{{
+            {180, 0x295}, {120, 0x296}, {60, 0x297}, {10, 0x298},
+        }};
+        const float next = std::max(0.0f, remaining - frames);
+        for (const auto& [seconds, sound] : announcements) {
+            const float threshold = seconds * FrameTiming::kReferenceHz;
+            if (remaining > threshold && next <= threshold) sounds_.push_back({sound, {}, false});
+        }
+        remaining = next;
+        if (remaining == 0) {
+            channels_.set(channel, false);
+            sounds_.push_back({completion_sound, {}, false});
+        }
+    };
+    tick_test(laser_tests_.office_remaining, kOfficeLaserTest, 0x2a3);
+    tick_test(laser_tests_.executive_remaining, kExecutiveLaserTest, 0x43d);
+    if (laser_tests_.handover_remaining > 0) {
+        laser_tests_.handover_remaining = std::max(0.0f, laser_tests_.handover_remaining - frames);
+        if (laser_tests_.handover_remaining == 0) {
+            laser_tests_.executive_remaining = kLaserTestDuration;
+            sounds_.push_back({0x438, {}, false});
+        }
+    }
+}
+
+void SpObjects::update_keypads(const WeaponEvents& weapons, float frames) {
+    decryptor_target_.reset();
+    for (std::size_t i = 0; i < keypads_.size(); ++i) {
+        auto& pad = keypads_[i];
+        const auto& placed = level_.placements()[pad.placement];
+        if (!channels_.on(pad.unlock_channel)) {
+            const WeaponEvents::DecryptorUse* aimed = nullptr;
+            const Vec3 normal{pad.pose[8], pad.pose[9], pad.pose[10]};
+            const Vec3 right{pad.pose[0], pad.pose[1], pad.pose[2]};
+            const Vec3 up{pad.pose[4], pad.pose[5], pad.pose[6]};
+            for (const auto& shot : weapons.decryptor_uses) {
+                const Vec3 ray = shot.to - shot.from;
+                const float span = length(ray);
+                if (span < 1e-4f) continue;
+                const Vec3 direction = ray * (1.0f / span);
+                const float approach = -dot(normal, direction);
+                const float front = dot(normal, shot.from - pad.face);
+                if (approach < .05f || front <= 0) continue;
+                const float distance = front / approach;
+                // Target the faceplate instead of its individual collision triangles.
+                // The trace is clipped to obstructions, with a small tolerance for
+                // the wall immediately behind the keypad.
+                if (distance > span + .045f) continue;
+                const Vec3 offset = shot.from + direction * distance - pad.face;
+                if (std::abs(dot(offset, right)) > .14f || std::abs(dot(offset, up)) > .16f) continue;
+                aimed = &shot;
+                break;
+            }
+            if (aimed) {
+                decryptor_target_ = i;
+                pad.aim_grace = .25f * FrameTiming::kReferenceHz;
+                pad.progress += float(aimed->weapon == 87 ? 3 : 1) * frames;
+                if (pad.progress > 40.0f * float(4 - pad.digits)) {
+                    ++pad.digits;
+                    if (pad.digits == 4) unlock_keypad(pad, aimed->from);
+                    else sounds_.push_back({0x5db, pad.face, false});
+                    pad.progress = 5;
+                }
+            } else if (pad.aim_grace > 0) {
+                // Brief reticle slips pause the scan rather than eating work.
+                pad.aim_grace -= frames;
+            } else {
+                pad.progress = std::max(0.0f, pad.progress - 4.0f * frames);
+                if (pad.progress == 0) pad.digits = 0;
+            }
+        }
+        std::size_t unlocked_model = SIZE_MAX;
+        if (channels_.on(pad.unlock_channel)) {
+            const auto& models = level_.chunks()[placed.chunk].chunk.models;
+            const auto open = std::find_if(models.begin(), models.end(), [](const Model& model) {
+                return model.hash == 0x02000378;
+            });
+            if (open != models.end()) unlocked_model = std::size_t(open - models.begin());
+        }
+        hides_.push_back(pad.placement);
+        draws_.push_back({.placement = pad.placement, .transform = pad.pose, .model = unlocked_model});
+    }
+}
+
+void SpObjects::register_photos(const WeaponEvents& events) {
+    if (photo_subjects_.empty()) return;
+    for (const auto& photo : events.photos) {
+        for (const auto& hit : trigger_volumes_.ray_hits(photo.from, photo.to, pick::kIgnoreGhost)) {
+            const auto subject = std::find_if(photo_subjects_.begin(), photo_subjects_.end(),
+                [&](const PhotoSubject& target) { return target.placement == hit.placement; });
+            if (subject == photo_subjects_.end()) continue;
+            channels_.set(subject->channel, true);
+        }
+    }
+}
+
+std::uint16_t SpObjects::q_worm_target(const Vec3& from, const Vec3& to) const {
+    if (q_worm_computers_.empty()) return 0;
+    for (const auto& hit : trigger_volumes_.ray_hits(from, to, pick::kIgnoreGhost)) {
+        const auto pc = std::find_if(q_worm_computers_.begin(), q_worm_computers_.end(),
+                                     [&](const QWormComputer& target) { return target.placement == hit.placement; });
+        if (pc != q_worm_computers_.end())
+            return channels_.on(pc->install_channel) ? 0 : pc->install_channel;
+    }
+    return 0;
+}
+
 std::size_t SpObjects::door_count() const { return doors_.size(); }
 
 bool SpObjects::any_door_open() const {
@@ -1022,29 +1362,15 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
         }
         return false;
     };
-    if (laser_test_remaining_ > 0) {
-        constexpr std::array<std::pair<float, std::uint32_t>, 5> announcements{{
-            {180, 0x29c}, {120, 0x29d}, {60, 0x29e}, {10, 0x29f}, {0, 0x2a3},
-        }};
-        const float next = std::max(0.0f, laser_test_remaining_ - dt_frames);
-        for (const auto& [seconds, sound] : announcements) {
-            const float threshold = seconds * FrameTiming::kReferenceHz;
-            if (laser_test_remaining_ > threshold && next <= threshold)
-                sounds_.push_back({sound, {}, false});
-        }
-        laser_test_remaining_ = next;
-        if (next == 0) {
-            channels_.set(kLaserTestSwitch, false);
-            channels_.set(kLaserDisable, false);
-        }
-    }
+    update_laser_tests(dt_frames);
     for (LaserTrip& beam : laser_trips_) {
         channels_.set(beam.output, false);
         const bool active = !channels_.on(beam.disable);
         trigger_volumes_.set_model_enabled(beam.placement, active);
-        if (!active) {
-            hides_.push_back(beam.placement);
-        } else if (beam.duration > 0) {
+        hides_.push_back(beam.placement);
+        if (!active) continue;
+        Mat4 pose = level_.placements()[beam.placement].transform;
+        if (beam.duration > 0) {
             const auto last = beam.path.size() - 1;
             const float key = beam.phase / beam.duration * float(last);
             beam.phase = std::fmod(beam.phase + dt_frames, beam.duration);
@@ -1055,10 +1381,11 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
             const Vec3 pos = spline_eval3d(beam.path[index > 0 ? index - 1 : 0].pos, a.pos, b.pos,
                                            beam.path[std::min(index + 2, last)].pos, t);
             const auto q = slerp_acc(a.quat, b.quat, t);
-            const Mat4 pose = quat_trans_to_mat({q[0], q[1], q[2], q[3]}, pos);
+            pose = quat_trans_to_mat({q[0], q[1], q[2], q[3]}, pos);
             trigger_volumes_.move_model(beam.placement, pose);
-            draws_.push_back({beam.placement, pose});
         }
+        draws_.push_back({.placement = beam.placement, .transform = pose,
+                          .tint = {3.5f, 1, 1}, .night_sight_only = true});
     }
     std::vector<bool> touched_meshes(trigger_meshes_.size());
     bool has_capsule = false;
@@ -1080,6 +1407,7 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
         }
         return false;
     };
+    update_keypads(weapon_events, dt_frames);
     // ---- doors (`Door_Update`) ----
     for (DoorObject& d : doors_) {
         const auto center = placement_pos(d.placement);
@@ -1128,7 +1456,35 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
                 d.lock_heat = std::max(0.0f, d.lock_heat - 2.0f * dt_frames);
             }
         } else if (d.rate > 0) {
-            if (d.locked_shown) {  // frozen by the denied path; the unlock channel releases it
+            if (d.swings_both_ways && d.has_local && !door_locked(d)) {
+                const auto& closed = d.path[1];
+                const auto& q = closed.quat;
+                const Mat4 m = quat_trans_to_mat({q[0], q[1], q[2], q[3]}, closed.pos);
+                const Vec3 side{m[0], m[1], m[2]}, norm{m[8], m[9], m[10]};
+                for (const Toucher& actor : touchers) {
+                    if (!actor.move_target || std::abs(actor.pos[1] - center[1]) > 1.65f) continue;
+                    const Vec3 from = actor.pos - closed.pos;
+                    const Vec3 segment = *actor.move_target - actor.pos;
+                    const float depth = dot(from, norm), step = dot(segment, norm);
+                    if (std::abs(step) < 1e-5f) continue;
+                    const float t = -depth / step;
+                    if (t < 0 || t > 1 || std::hypot(segment[0] * t, segment[2] * t) > 2.0f) continue;
+                    const float crossing = dot(from + segment * t, side);
+                    if (crossing < d.local_mn[0] - actor.radius || crossing > d.local_mx[0] + actor.radius) continue;
+                    set_door_target(d, true, actor.pos);
+                    break;
+                }
+            }
+            if (d.lock_requires_signal) {
+                if (door_locked(d)) d.opening = false;
+                else {
+                    d.locked_shown = false;
+                    // Both secure-room leaves are linked to the card reader and
+                    // share a channel even though their authored origins are zero.
+                    if (d.auto_door && (near || d.group == 1)) d.opening = true;
+                }
+                if (use_near(d.placement, 2.5f)) use_door(d, center);
+            } else if (d.locked_shown) {  // frozen by the denied path; the unlock channel releases it
                 if (d.unlock_channel != 0 && channels_.on(int(d.unlock_channel))) {
                     d.locked_shown = false;
                     d.opening = true;
@@ -1150,7 +1506,7 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
                     d.locked_shown = false;
                     d.opening = true;
                 }
-                if (use_near(d.placement, 2.5f)) use_door(d);
+                if (use_near(d.placement, 2.5f)) use_door(d, center);
             }
             const bool was_open = d.progress > 0.02f;
             d.progress = std::clamp(d.progress + (d.opening ? d.rate * dt_frames : -d.rate * dt_frames), 0.0f, 1.0f);
@@ -1158,8 +1514,10 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
             if (is_open && !was_open && d.open_sound != 0) sounds_.push_back({d.open_sound, center, true});
             if (!is_open && was_open && d.close_sound != 0) sounds_.push_back({d.close_sound, center, true});
             if (is_open && !near) {
-                d.idle_frames += 1.0f;  // auto-close after ~6 s clear (`Door_Update` 6*FRAME_RATE_INT)
-                if (d.auto_door && !d.hold_open && d.idle_frames > 180.0f) d.opening = false;
+                d.idle_frames += dt_frames;
+                // Door_Update checks the six-second timer even for a manual hinge.
+                if ((d.auto_door || d.swings_both_ways) && !d.hold_open &&
+                    d.idle_frames > 6 * FrameTiming::kReferenceHz) d.opening = false;
             } else {
                 d.idle_frames = 0;
             }
@@ -1288,7 +1646,7 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
             if (!signalled && (!touch || (cond != 0 && !trigger_meshes_[t.placement]))) break;
             const std::uint16_t need = t.out_channel;  // editor param 1 (blocker A)
             if (need != 0 && !channels_.on(int(need))) {
-                texts_.push_back({0x0200021, 180, 1});  // "you can't leave yet"
+                texts_.push_back({0x02000021, 180, 1});  // "you can't leave yet"
                 t.cooldown = 90;
                 break;
             }
@@ -1364,6 +1722,9 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
             break;
         }
     }
+    // Tower C's Trigger_Calc starts the roof scene once the two files
+    // objectives are complete and Bond uses the west stairwell door.
+    if (level_id_ == 0x0700000b && channels_.on(52)) channels_.set(45, true);
     tick_switches(touchers, use_pressed);
     for (MusicTrigger& trigger : music_triggers_) {
         if (trigger.retired) continue;
@@ -1563,7 +1924,26 @@ void SpObjects::tick_damage(const std::vector<Toucher>& touchers, const WeaponEv
     for (Breakable& b : breakables_) {
         if (b.broken) continue;
         if (b.gate != 0) {  // Destroy: smash when the gate channel is set
-            if (channels_.on(int(b.gate))) smash(b);
+            if (channels_.on(int(b.gate))) {
+                smash(b);
+            } else if (b.mounted_laser_gate && weapons) {
+                constexpr int laser = 103;
+                b.laser_scorch = std::max(0.0f, b.laser_scorch - dt_frames / 127.0f);
+                for (const auto& hit : weapon_events.impacts) {
+                    if (hit.on_body || hit.weapon != laser || hit.placement != b.placement) continue;
+                    b.hp -= weapons->table().weapon(laser).damage;
+                    // The retail collision handler subtracts a laser hit's damage
+                    // from the green and blue channels and restores them on intervening ticks.
+                    b.laser_scorch = std::min(1.0f, b.laser_scorch + weapons->table().weapon(laser).damage / 127.0f);
+                    if (b.hp >= 0) continue;
+                    smash(b);
+                    auto blast = weapons->table().weapon(laser);
+                    blast.blast_radius = b.radius * 3.0f;
+                    blast.damage = 10.0f;
+                    weapons->explode_at(b.center, blast, hit.shooter);
+                    break;
+                }
+            }
             continue;
         }
         for (const ImpactEvent& im : weapon_events.impacts) {
@@ -1580,7 +1960,15 @@ void SpObjects::tick_damage(const std::vector<Toucher>& touchers, const WeaponEv
     }
     for (const Breakable& b : breakables_) {
         if (b.damaged_placement != SIZE_MAX) hides_.push_back(b.damaged_placement);
-        if (!b.broken) continue;
+        if (!b.broken) {
+            if (b.laser_scorch > 0) {
+                hides_.push_back(b.placement);
+                const float tint = 1.0f - b.laser_scorch;
+                draws_.push_back({.placement = b.placement, .transform = level_.placements()[b.placement].transform,
+                                  .tint = {1.0f + b.laser_scorch, tint, tint}});
+            }
+            continue;
+        }
         hides_.push_back(b.placement);
         if (b.damaged_model != SIZE_MAX)
             draws_.push_back({b.placement, level_.placements()[b.placement].transform, false, b.damaged_model});

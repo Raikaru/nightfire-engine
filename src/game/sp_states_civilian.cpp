@@ -30,28 +30,54 @@ bool nightshift_alarm_guard(const Drone& d) {
     return level >= 0x07000009 && level <= 0x0700000b && d.has_beh(0x56);
 }
 
-bool approach_office_patrol(Drone& d) {
+bool approach_tower_patrol(Drone& d) {
     if (!d.nav || d.nav->has_ai_path()) return false;
     const auto& nav = d.nav->network();
-    const std::string name = "Patrol Path " + std::to_string(sx(d).spec.key4);
-    const auto& paths = nav.paths();
-    const auto path = std::find_if(paths.begin(), paths.end(), [&](const NavPath& p) {
-        return (p.flags & pathflag::kPatrol) && p.name == name;
-    });
-    if (path == paths.end()) return false;
     const CelPos feet{d.nav_pos(), nav.find_cel(d.nav_pos())};
+    const bool garage = d.sys->config().level_id == 0x07000009;
+    const std::string name = "Patrol Path " + std::to_string(sx(d).spec.key4);
+    const NavPath* path = nullptr;
+    float nearest = std::numeric_limits<float>::infinity();
+    for (const auto& candidate : nav.paths()) {
+        if (!(candidate.flags & pathflag::kPatrol)) continue;
+        if (!garage) {
+            if (candidate.name == name) path = &candidate;
+            continue;
+        }
+        // The garage patrols are placed by their start nodes; group numbers
+        // are shared between some guards on different loops.
+        for (const auto& node : candidate.nodes) {
+            const Vec3 delta = node.pos - sx(d).spec.pos;
+            const float distance = dot(delta, delta);
+            if (distance >= nearest) continue;
+            nearest = distance;
+            path = &candidate;
+        }
+    }
+    if (!path) return false;
     if (d.nav->assign_ai_path(feet.pos, feet.cel, pathflag::kPatrol, path->index)) return false;
 
     const NavNode* entry = nullptr;
+    const NavNode* closest = nullptr;
+    float closest_distance = std::numeric_limits<float>::infinity();
     float distance = std::numeric_limits<float>::infinity();
     for (const NavNode& node : path->nodes) {
         const Vec3 delta = node.pos - feet.pos;
         const float dist = dot(delta, delta);
+        if (dist < closest_distance) {
+            closest_distance = dist;
+            closest = &node;
+        }
         if (dist >= distance || node.cel != feet.cel || nav.move_test(feet, {node.pos, node.cel}) != 1) continue;
         distance = dist;
         entry = &node;
     }
-    if (!entry) return false;
+    if (!entry) {
+        if (!garage || !closest) return false;
+        move_to_goal_position(d, closest->pos, .3f);
+        if (d.mv.have_dest) anim_call(d, 0, kWalk);
+        return d.mv.have_dest;
+    }
     // MoveTest already validated this short link within the current room.
     // The normal goal mover would stop two metres short of the patrol node.
     d.mv.dest = entry->pos;
@@ -367,8 +393,9 @@ int state_civilian(Drone& d, const Msg& m) {
             }
             return 1;
         }
-        if (d.sys->config().level_id == 0x0700000a && nightshift_alarm_guard(d) &&
-            approach_office_patrol(d)) return 1;
+        const auto level = d.sys->config().level_id;
+        if ((level == 0x07000009 || level == 0x0700000a) && nightshift_alarm_guard(d) &&
+            approach_tower_patrol(d)) return 1;
         update_patrol_route(d);
         return 1;
     }

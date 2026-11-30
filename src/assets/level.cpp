@@ -14,6 +14,17 @@ std::vector<std::uint8_t> read_level_bin(GameFiles& files, std::string& name) {
 }
 
 std::array<float, 16> instance_transform(const StaticInstance& s) {
+    if (s.flags == kClassWire) {
+        // Wire_Create negates roll and passes a null quaternion. Rebuild the
+        // control matrix with View_RotTransMatrix so its X axis follows the wire.
+        const float cx = std::cos(s.euler[0]), sx = std::sin(s.euler[0]);
+        const float cy = std::cos(s.euler[1]), sy = std::sin(s.euler[1]);
+        const float cz = std::cos(-s.euler[2]), sz = std::sin(-s.euler[2]);
+        return {cy * cz, sz, -sy * cz, 0,
+                sx * sy - cx * cy * sz, cx * cz, sx * cy + cx * sy * sz, 0,
+                cx * sy + sx * cy * sz, -sx * cz, cx * cy - sx * sy * sz, 0,
+                s.position[0], s.position[1], s.position[2], 1};
+    }
     auto [x, y, z, w] = s.quat;
     // Rotation from unit quaternion, then scale columns, then translate.
     std::array<float, 9> r = {

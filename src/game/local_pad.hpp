@@ -54,15 +54,17 @@ public:
         return s;
     }
 
-    PadState sample(bool invert_mouse_y = false) {
+    PadState sample(bool invert_mouse_y = false, bool wire_shimmy = false) {
         PadState raw;
         const InputBindings& bindings = input_bindings();
         if (keyboard_) {
             const bool* k = SDL_GetKeyboardState(nullptr);
             auto axis = [](bool neg, bool pos) { return std::uint8_t(neg == pos ? 0x80 : neg ? 0x00 : 0xFF); };
             raw.ly = axis(k[SDL_SCANCODE_W] || k[SDL_SCANCODE_UP], k[SDL_SCANCODE_S] || k[SDL_SCANCODE_DOWN]);
-            raw.rx = axis(k[SDL_SCANCODE_A], k[SDL_SCANCODE_D]);
-            raw.lx = axis(k[SDL_SCANCODE_LEFT], k[SDL_SCANCODE_RIGHT]);
+            const bool left = k[SDL_SCANCODE_LEFT], right = k[SDL_SCANCODE_RIGHT];
+            raw.rx = axis(k[SDL_SCANCODE_A] || (wire_shimmy && left),
+                          k[SDL_SCANCODE_D] || (wire_shimmy && right));
+            if (!wire_shimmy) raw.lx = axis(left, right);
             raw.ry = axis(k[SDL_SCANCODE_PAGEUP], k[SDL_SCANCODE_PAGEDOWN]);
             const SDL_MouseButtonFlags mouse = captured_ ? SDL_GetMouseState(nullptr, nullptr) : 0;
             raw.buttons |= bindings.keyboard_buttons(InputContext::OnFoot, k, mouse, wheel_);

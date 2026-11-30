@@ -1488,6 +1488,35 @@ std::uint32_t CharacterInstance::datum_entity(std::int32_t id) const {
     return it == datum_slots_.end() ? 0 : it->second.entity;
 }
 
+void CharacterBank::add_shared_skin(Bytes source, std::uint32_t skin_hash, std::uint32_t model_chunk) {
+    if (skin(skin_hash)) return;
+    const auto entries = parse_bin_archive(source);
+    const auto find = [&](std::uint32_t hash) {
+        return std::find_if(entries.begin(), entries.end(), [hash](const BinEntry& entry) { return entry.hash == hash; });
+    };
+    const auto skin_entry = find(skin_hash), mesh_entry = find(model_chunk);
+    if (skin_entry == entries.end() || mesh_entry == entries.end() ||
+        skin_entry->type != EntryType::Anim3 || !is_map_chunk_file(mesh_entry->type)) return;
+    const auto* sk = skeleton(load<std::uint8_t>(skin_entry->data, 20));
+    if (!sk) return;
+    SkinDef skin_def = parse_skin(skin_entry->data, *sk);
+    if (skin_def.hash != skin_hash) return;
+
+    if (std::none_of(chunks_.begin(), chunks_.end(), [model_chunk](const ChunkFile& file) {
+            return file.entry.hash == model_chunk;
+        })) {
+        shared_meshes_.emplace_back(mesh_entry->data.begin(), mesh_entry->data.end());
+        BinEntry owned_mesh = *mesh_entry;
+        owned_mesh.data = Bytes(shared_meshes_.back());
+        const std::size_t index = chunks_.size();
+        chunks_.push_back({owned_mesh, parse_map_chunk(owned_mesh.data)});
+        const auto& models = chunks_.back().chunk.models;
+        for (std::size_t m = 0; m < models.size(); ++m)
+            if (models[m].hash != -1) by_hash_.try_emplace(std::uint32_t(models[m].hash), ModelRef{index, m});
+    }
+    skins_.try_emplace(skin_hash, std::move(skin_def));
+}
+
 std::unique_ptr<CharacterBank> open_character_bank(GameFiles& files, const std::string& world_bin) {
     const GameFile* world = files.find(world_bin);
     if (!world) throw FormatError("no such level .bin: " + world_bin);
@@ -1496,7 +1525,20 @@ std::unique_ptr<CharacterBank> open_character_bank(GameFiles& files, const std::
     if (world_bin.size() > 4)
         for (const char* family : {"07F0", "0780", "0790", "07A0"})
             if (const GameFile* f = files.find(family + world_bin.substr(4))) anims.push_back(files.read(*f));
-    return std::make_unique<CharacterBank>(files.read(*world), std::move(anims));
+    auto bank = std::make_unique<CharacterBank>(files.read(*world), std::move(anims));
+    // These maps reference uniforms stored in the next map's bank. Import only
+    // those skins and meshes to preserve the existing level chunk indices.
+    if (world_bin == "0700000c.bin" && !bank->skin(0x05000090)) {
+        if (const auto* next = files.find("0700000d.bin"))
+            bank->add_shared_skin(files.read(*next), 0x05000090, 0x010001c3);
+    } else if (world_bin == "07000014.bin" && (!bank->skin(0x05000090) || !bank->skin(0x050000b1))) {
+        if (const auto* next = files.find("07000015.bin")) {
+            const auto source = files.read(*next);
+            bank->add_shared_skin(source, 0x05000090, 0x010001c3);
+            bank->add_shared_skin(source, 0x050000b1, 0x010001fe);
+        }
+    }
+    return bank;
 }
 
 }  // namespace nf

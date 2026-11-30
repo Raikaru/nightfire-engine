@@ -44,7 +44,7 @@ void WeaponSystem::fill_hud(int slot, HudState& hud) const {
         hud.health_show = 1.0f;
         hud.player_state = static_cast<std::uint16_t>(pl->substate);
         if (pl->vitals.flash > 0.0f) hud.damage = HudDamage{pl->vitals.pain_dir, pl->vitals.pain_alpha};
-        hud.camera_shot = p->current == 85 && p->muzzle_frames > 0;
+        hud.camera_shot = cur.base == 84 && !events_.photos.empty();
     }
 }
 
