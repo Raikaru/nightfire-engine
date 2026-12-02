@@ -1,3 +1,4 @@
+#include "game/drone_system.hpp"
 #include "game/nfgame_effects.hpp"
 
 #include <algorithm>
@@ -328,9 +329,71 @@ void WeaponEffects::glow(const Vec3& pos, const Vec3& color01, float radius, int
 }
 void WeaponEffects::muzzle_flash(const Vec3& pos, const WeaponDef& def, int player_slot) {
     if (player_slot < 0 || player_slot >= int(muzzle_flash_added_.size())) return;
+    // Called every drawn frame while the flash shows: keep one draw of the variation per shot, and re-draw it
+    // about 30 times a second under sustained fire so automatic weapons flicker.
+    HeldFlash& held = held_flashes_[std::size_t(player_slot)];
+    const auto now = std::chrono::steady_clock::now();
+    const bool reroll = !held.set || now - held.rolled > std::chrono::milliseconds(33);
+    held.pos = pos;
+    held.color = {def.flash_r / 255.0f, def.flash_g / 255.0f, def.flash_b / 255.0f};
+    held.at = now;
+    held.set = true;
+    if (reroll) roll_flash(held);
     if (muzzle_flash_added_[std::size_t(player_slot)]) return;
     muzzle_flash_added_[std::size_t(player_slot)] = true;
     lights_.muzzle(pos, 5.0f, def.flash_r, def.flash_g, def.flash_b);
+}
+std::vector<WorldLight> WeaponEffects::world_lights() const {
+    constexpr float kIntensity = 0.6f;   // vertex-colour units per unit of light colour * brightness
+    constexpr float kFlashRadius = 5.0f, kFlashBrightness = 2.0f;   // Player_MuzzleFlash
+    constexpr std::chrono::duration<float> kFlashHold{0.07f};
+    std::vector<WorldLight> out;
+    for (std::size_t i = map_light_count_; i < lights_.size(); ++i) {
+        const DynamicLight& l = lights_.at(i);
+        if (!l.enabled || l.type == 1) continue;   // type 1 = muzzle flashes, taken from held_flashes_ below
+        const float scale = kIntensity * l.brightness / 255.0f;
+        out.push_back({l.position, l.radius, {l.r * scale, l.g * scale, l.b * scale}});
+    }
+    const auto now = std::chrono::steady_clock::now();
+    auto held = [&](const HeldFlash& f) {
+        const float age = std::chrono::duration<float>(now - f.at) / kFlashHold;
+        if (f.set && age < 1.0f)
+            out.push_back({f.pos, kFlashRadius * f.reach,
+                           Vec3{f.color[0], f.color[1], f.color[2] * f.warmth} *
+                               (kIntensity * kFlashBrightness * f.gain * (1.0f - age))});
+    };
+    for (const HeldFlash& f : held_flashes_) held(f);
+    for (const HeldFlash& f : drone_flashes_) held(f);
+    return out;
+}
+void WeaponEffects::roll_flash(HeldFlash& flash) {
+    std::uniform_real_distribution<float> gain(0.7f, 1.3f), reach(0.88f, 1.12f), warmth(0.9f, 1.0f);
+    flash.gain = gain(flash_rng_);
+    flash.reach = reach(flash_rng_);
+    flash.warmth = warmth(flash_rng_);   // blue scale: a touch warmer or cooler shot to shot
+    flash.rolled = std::chrono::steady_clock::now();
+}
+void WeaponEffects::track_drone_shots(const drone::DroneSystem& drones) {
+    const auto now = std::chrono::steady_clock::now();
+    std::erase_if(drone_flashes_, [&](const HeldFlash& f) { return now - f.at > std::chrono::seconds(1); });
+    for (const auto& dp : drones.drones()) {
+        const drone::Drone& d = *dp;
+        auto [it, fresh] = drone_shots_.try_emplace(&d, d.shots_fired);
+        const bool fired = !fresh && d.shots_fired > it->second;
+        it->second = d.shots_fired;
+        if (!fired || d.hidden || drone_flashes_.size() >= 16) continue;
+        Vec3 color{1.0f, 0.85f, 0.5f};
+        if (d.weapon >= 0 && d.weapon < int(WeaponTable::kWeaponCount)) {
+            const WeaponDef& def = table_.weapon(d.weapon);
+            if (def.flash_r || def.flash_g || def.flash_b)
+                color = {def.flash_r / 255.0f, def.flash_g / 255.0f, def.flash_b / 255.0f};
+        }
+        // d.pos is chest height; the gun is held about half a unit ahead of it.
+        const Vec3 muzzle = d.pos + Vec3{std::sin(d.yaw) * 0.55f, 0.25f, std::cos(d.yaw) * 0.55f};
+        HeldFlash flash{muzzle, color, now, true};
+        roll_flash(flash);
+        drone_flashes_.push_back(flash);
+    }
 }
 CharacterLighting WeaponEffects::lighting_at(const Vec3& pos, float radius) const {
     CharacterLighting out;

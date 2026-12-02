@@ -53,6 +53,12 @@ struct AppConfig {
     bool fullscreen = false;
     bool vsync = true;
     int msaa_samples = 0;           // 0, 2 or 4. Applied when the window is created.
+    bool enhanced_lighting = true;  // PostFx: float scene target, bloom and highlight roll-off (off = the PS2 picture)
+    bool ambient_occlusion = true;  // screen-space contact shadows; needs enhanced_lighting
+    bool dynamic_lights = true;     // muzzle flashes and explosions light the world; needs enhanced_lighting
+    bool surface_detail = true;     // bump and specular from per-texture normal maps; needs enhanced_lighting
+    int lighting_override = -1;     // --lighting original|enhanced for this run only (never saved); -1 = the setting
+    bool use_enhanced_lighting() const { return lighting_override < 0 ? enhanced_lighting : lighting_override != 0; }
     int crosshair_style = 0;        // 0 the game's crosshair, else ui::CrosshairStyle
     bool high_contrast = false;     // HUD text and menu prompts on dark plates with a solid outline
     bool colorblind_teams = false;  // team colours from a colour-blind-safe pair, plus team shapes

@@ -41,6 +41,7 @@
 #include "game/world.hpp"
 #include "render/character_renderer.hpp"
 #include "render/gl.hpp"
+#include "render/post_fx.hpp"
 #include "render/level_renderer.hpp"
 #include "render/weather_renderer.hpp"
 #include "ui/prompts.hpp"
@@ -275,6 +276,7 @@ struct SpSession::Impl {
     std::unique_ptr<WeaponEffects> effects;
     std::unique_ptr<Hud> hud;
     std::unique_ptr<LevelRenderer> renderer;
+    std::unique_ptr<PostFx> postfx;   // enhanced lighting (AppConfig::enhanced_lighting), else null
     std::unique_ptr<WeatherRenderer> weather;
     std::unique_ptr<CharacterRenderer> chars;
     std::unique_ptr<WeaponView> weapon_view;
@@ -450,6 +452,13 @@ struct SpSession::Impl {
 
         renderer = std::make_unique<LevelRenderer>(*level);
         renderer->set_level(level_id);
+        if (user_config.use_enhanced_lighting()) postfx = std::make_unique<PostFx>(window.msaa_samples());
+        {
+            std::vector<WorldLight> radiators;
+            for (const MapLight& l : bank->lights())
+                radiators.push_back({l.position, l.radius, {l.color[0], l.color[1], l.color[2]}});
+            renderer->set_radiators(std::move(radiators));
+        }
         weather = std::make_unique<WeatherRenderer>(*level);
         weather->set_level(level_id);
         chars = std::make_unique<CharacterRenderer>(*bank);
@@ -687,6 +696,7 @@ struct SpSession::Impl {
         poll_mission();
         effects->consume(weapons->events());
         effects->tick(timing.FRAME_RATE_MUL, weapons->projectiles());
+        if (drones) effects->track_drone_shots(*drones);
         audio_frame(previous_pos);
         maybe_give();
         // End of mission: the state machine settles on Done (success shows results, failure the
@@ -911,6 +921,19 @@ struct SpSession::Impl {
         glViewport(0, 0, width, height);
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        renderer->options.hdr = bool(postfx);
+        renderer->options.surface_detail = postfx && user_config.surface_detail;
+        {
+            auto lights = postfx && user_config.dynamic_lights ? effects->world_lights() : std::vector<WorldLight>{};
+            // Tuning aid: NIGHTFIRE_TEST_LIGHT=<radius> holds a muzzle-flash-coloured light just ahead of the camera.
+            if (const char* test = std::getenv("NIGHTFIRE_TEST_LIGHT"); test && postfx)
+                lights.push_back({wc.eye + wc.forward() * 1.0f, float(std::atof(test)), {1.2f, 1.0f, 0.6f}});  // = a muzzle flash at world_lights' intensity
+            renderer->set_lights(std::move(lights));
+        }
+        if (postfx) {
+            postfx->settings.ambient_occlusion = user_config.ambient_occlusion;
+            postfx->begin(width, height);
+        }
         glEnable(GL_SCISSOR_TEST);
         glViewport(gv.x, gl_y, gv.w, gv.h);
         glScissor(gv.x, gl_y, gv.w, gv.h);
@@ -927,6 +950,8 @@ struct SpSession::Impl {
         const Mat4 world_projection = renderer->view_projection(wc, aspect);
         const Vec3 view_right = wc.right(), view_up = cross(view_right, wc.forward());
         renderer->draw(wc, aspect, false);
+        // World only: low-poly characters facet under depth-derived AO, so they are drawn after it.
+        if (postfx) postfx->ambient_occlusion({gv.x, gl_y, gv.w, gv.h}, wc.fovy, renderer->near_plane(), renderer->far_plane());
         if (weather && weather->active()) weather->draw(wc, world_projection);
         if (drone_renderer && drones)
             drone_renderer->draw(wc, world_projection, *drones, interpolation,
@@ -979,6 +1004,7 @@ struct SpSession::Impl {
         }
         if (user_config.sp_debug_collision && drones)
             debug_overlay.draw_collision(*drones, renderer->view_projection(wc, aspect));
+        if (postfx) postfx->end({gv.x, gl_y, gv.w, gv.h});
         glEnable(GL_DEPTH_TEST);
         glDisable(GL_BLEND);
         // HUD overlay (the ui canvas letterboxes over the 3D frame; no clear).

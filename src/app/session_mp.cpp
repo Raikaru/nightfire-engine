@@ -36,6 +36,7 @@
 #include "ui/hud_overlay.hpp"
 #include "ui/mp_feed.hpp"
 #include "ui/prompts.hpp"
+#include "render/post_fx.hpp"
 #include "render/level_renderer.hpp"
 #include "render/weather_renderer.hpp"
 
@@ -125,6 +126,7 @@ struct MpSession::Impl {
     SpriteLibrary fx_sprites;
     std::unique_ptr<WeaponEffects> effects;
     std::unique_ptr<LevelRenderer> renderer;
+    std::unique_ptr<PostFx> postfx;   // enhanced lighting (AppConfig::enhanced_lighting), else null
     std::unique_ptr<WeatherRenderer> weather;
     std::unique_ptr<CharacterRenderer> chars;
     std::unique_ptr<WeaponView> weapon_view;
@@ -243,6 +245,13 @@ struct MpSession::Impl {
 
         renderer = std::make_unique<LevelRenderer>(*level);
         renderer->set_level(level_id);
+        if (user_config.use_enhanced_lighting()) postfx = std::make_unique<PostFx>(window.msaa_samples());
+        {
+            std::vector<WorldLight> radiators;
+            for (const MapLight& l : bank->lights())
+                radiators.push_back({l.position, l.radius, {l.color[0], l.color[1], l.color[2]}});
+            renderer->set_radiators(std::move(radiators));
+        }
         weather = std::make_unique<WeatherRenderer>(*level);
         weather->set_level(level_id);
         chars = std::make_unique<CharacterRenderer>(*bank);
@@ -537,6 +546,13 @@ struct MpSession::Impl {
                 const Vec3& dir = tank_view->direction;
                 cam = {tank_view->eye, std::atan2(-dir[0], -dir[2]), std::asin(std::clamp(dir[1], -1.0f, 1.0f)), kViewFovY};
             }
+            renderer->options.hdr = bool(postfx);
+            renderer->options.surface_detail = postfx && user_config.surface_detail;
+            renderer->set_lights(postfx && user_config.dynamic_lights ? effects->world_lights() : std::vector<WorldLight>{});
+            if (postfx) {  // one pass per view: its HUD below goes straight to the back buffer
+                postfx->settings.ambient_occlusion = user_config.ambient_occlusion;
+                postfx->begin(width, height);
+            }
             glViewport(r.x, gl_y, r.w, r.h);
             glScissor(r.x, gl_y, r.w, r.h);
             const auto clear = renderer->clear_color();
@@ -549,6 +565,8 @@ struct MpSession::Impl {
                 tank_draws.push_back({tank.chunk, tank.model, tank.transform});
             if (!tank_draws.empty()) renderer->draw_objects(cam, r.aspect(), tank_draws);
             const Mat4 world_projection = renderer->view_projection(cam, r.aspect());
+            // World only: low-poly characters facet under depth-derived AO, so they are drawn after it.
+            if (postfx) postfx->ambient_occlusion({r.x, gl_y, r.w, r.h}, cam.fovy, renderer->near_plane(), renderer->far_plane());
             if (weather && weather->active()) weather->draw(cam, world_projection);
             // Bots, remote players, then effects and the viewer's own gun.
             if (drone_renderer && bot_match)
@@ -588,6 +606,7 @@ struct MpSession::Impl {
                                       &world->collision());
                 if (vm.muzzle_flash > 0.0f && muzzle != Vec3{0, 0, 0}) effects->muzzle_flash(muzzle, def, i);
             }
+            if (postfx) postfx->end({r.x, gl_y, r.w, r.h});
             glEnable(GL_DEPTH_TEST);
             glDisable(GL_BLEND);
             // Draw the source-coordinate HUD on a full-window canvas, then clip it to this player's view.
@@ -882,6 +901,7 @@ MpResult MpSession::run_interactive() {
             if (has_audio) s.audio_frame();
             s.effects->consume(s.session->weapons().events());
             s.effects->tick(timing.mul(), s.session->weapons().projectiles());
+            if (s.bot_match) s.effects->track_drone_shots(s.bot_match->drones());
             s.session->weapons().events().clear();
             accumulator -= kStep;
             ++ticks;
@@ -1388,6 +1408,7 @@ MpResult MpSession::run_network_interactive(NetworkSession& network, long frames
             if (has_audio) s.audio_frame();
             s.effects->consume(s.session->weapons().events());
             s.effects->tick(s.timing.mul(), s.session->weapons().projectiles());
+            if (s.bot_match) s.effects->track_drone_shots(s.bot_match->drones());
             s.session->weapons().events().clear();
             accumulator -= kStep;
             ++input_frames;

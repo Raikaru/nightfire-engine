@@ -27,7 +27,12 @@ namespace nf::gl {
     X(PFNGLBLENDCOLORPROC, glBlendColor)                                                              \
     X(PFNGLGENFRAMEBUFFERSPROC, glGenFramebuffers) X(PFNGLDELETEFRAMEBUFFERSPROC, glDeleteFramebuffers) \
     X(PFNGLBINDFRAMEBUFFERPROC, glBindFramebuffer) X(PFNGLCHECKFRAMEBUFFERSTATUSPROC, glCheckFramebufferStatus) \
-    X(PFNGLFRAMEBUFFERTEXTURE2DPROC, glFramebufferTexture2D)
+    X(PFNGLFRAMEBUFFERTEXTURE2DPROC, glFramebufferTexture2D)                                          \
+    X(PFNGLGENRENDERBUFFERSPROC, glGenRenderbuffers) X(PFNGLDELETERENDERBUFFERSPROC, glDeleteRenderbuffers) \
+    X(PFNGLBINDRENDERBUFFERPROC, glBindRenderbuffer)                                                  \
+    X(PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC, glRenderbufferStorageMultisample)                      \
+    X(PFNGLFRAMEBUFFERRENDERBUFFERPROC, glFramebufferRenderbuffer)                                    \
+    X(PFNGLBLITFRAMEBUFFERPROC, glBlitFramebuffer) X(PFNGLUNIFORM2FPROC, glUniform2f)
 
 #define NF_GL_DECLARE(type, name) extern type name;
 NF_GL_FUNCS(NF_GL_DECLARE)

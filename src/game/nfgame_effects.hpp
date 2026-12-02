@@ -5,6 +5,9 @@
 
 #pragma once
 
+#include <random>
+#include <unordered_map>
+#include <chrono>
 #include <array>
 #include <map>
 #include <memory>
@@ -26,12 +29,27 @@
 
 namespace nf {
 
+namespace drone {
+class DroneSystem;
+}
+
 class WeaponEffects {
 public:
     WeaponEffects(const WeaponTable& table, CharacterBank& bank, const SpriteLibrary* sprites);
     ~WeaponEffects();
 
-    void set_map_lights(const std::vector<MapLight>& lights) { lights_.add_map_lights(lights); }
+    void set_map_lights(const std::vector<MapLight>& lights) {
+        lights_.add_map_lights(lights);
+        map_light_count_ = lights_.size();
+    }
+    // Enhanced lighting: the runtime lights (explosions, projectile glows, script lights, muzzle flashes) for
+    // LevelRenderer::set_lights. Map radiators are left out: their light is already baked into the vertex colours.
+    // A muzzle flash lives one logic tick, which ends before the next world draw, so each slot's last flash is
+    // also held here on a wall clock and fades out over kFlashHold.
+    std::vector<WorldLight> world_lights() const;
+    // Enhanced lighting only (the original gives NPC gunfire no light): call once per logic tick; every round a
+    // drone or bot fired since the last call holds a muzzle light in front of it, like the player's.
+    void track_drone_shots(const drone::DroneSystem& drones);
 
     void consume(const WeaponEvents& events);   // CPU only: safe to call in headless scripted loops
     void emit_aircraft_smoke(const Vec3& position);
@@ -98,6 +116,20 @@ public:
     std::vector<WeaponEvents::Beam> beams_;
     std::vector<Puff> puffs_;
     std::array<bool, World::kMaxPlayers> muzzle_flash_added_{};
+    struct HeldFlash {
+        Vec3 pos{}, color{};
+        std::chrono::steady_clock::time_point at{};
+        bool set = false;
+        float gain = 1, reach = 1, warmth = 1;                          // per-shot brightness and radius variation
+        std::chrono::steady_clock::time_point rolled{};     // when gain / reach were last drawn
+    };
+    // Draws a flash's variation. Its own generator: the shared game RNG must stay deterministic for replays.
+    void roll_flash(HeldFlash& flash);
+    std::minstd_rand flash_rng_{0x5EED};
+    std::array<HeldFlash, World::kMaxPlayers> held_flashes_{};
+    std::vector<HeldFlash> drone_flashes_;
+    std::unordered_map<const void*, std::uint32_t> drone_shots_;   // Drone* -> shots_fired last seen
+    std::size_t map_light_count_ = 0;   // map radiators sit first in lights_ and never expire
     std::vector<Blast> blasts_;
     std::unordered_map<std::uint32_t, unsigned> textures_;
     std::unordered_map<std::uint32_t, Palette> model_palettes_;

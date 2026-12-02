@@ -81,7 +81,8 @@ out vec4 o_color;
 void main() {
     vec4 c = texture(u_tex, v_uv);
     if (c.a < 0.25) discard;
-    o_color = vec4(min(c.rgb * v_color, vec3(1.0)), c.a * u_alpha);
+    // No explicit clamp: a fixed-point target clamps before blending, PostFx's float target keeps the range.
+    o_color = vec4(c.rgb * v_color, c.a * u_alpha);
 }
 )";
 

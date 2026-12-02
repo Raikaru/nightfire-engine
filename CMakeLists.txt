@@ -90,6 +90,7 @@ add_library(nf_render STATIC
   src/render/gl.cpp
   src/render/window.cpp
   src/render/level_renderer.cpp
+  src/render/post_fx.cpp
   src/render/weather_renderer.cpp
   src/render/character_renderer.cpp)
 target_link_libraries(nf_render PUBLIC nf_assets SDL3::SDL3-static OpenGL::GL)

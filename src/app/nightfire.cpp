@@ -351,6 +351,7 @@ struct Args {
     long frames = -1;
     int logic_hz = 60;
     std::string shot;
+    int lighting = -1;
     std::string inputs;
     std::string press;
     std::optional<std::uint32_t> first_page;  // start on a menu page, skipping title/movie navigation
@@ -455,6 +456,12 @@ bool parse_args(int argc, char** argv, Args& a) {
         }
         else if (v == "--frames" && i + 1 < argc) a.frames = std::atol(argv[++i]);
         else if (v == "--shot") need(a.shot);
+        else if (v == "--lighting") {  // original | enhanced, this run only
+            std::string mode;
+            need(mode);
+            if (mode != "original" && mode != "enhanced") throw std::runtime_error("--lighting must be original or enhanced");
+            a.lighting = mode == "enhanced";
+        }
         else if (v == "--inputs") need(a.inputs);
         else if (v == "--press") need(a.press);
         else if (v == "--page" && i + 1 < argc)
@@ -549,7 +556,7 @@ std::vector<nf::net::MatchConfig> make_host_rotation(const AppContext& ctx, cons
 void usage(const char* prog) {
     std::fprintf(stderr,
                  "usage: %s [<gamedir>] [--mission level.bin [--difficulty 0|1|2] [--channel CH=VAL]] [--mp MAP_OPTS] "
-                 "[--drive name [--car name]] [--movie hexid] [--logic-hz 30|60] [--frames N] [--shot out.bmp] "
+                 "[--drive name [--car name]] [--movie hexid] [--logic-hz 30|60] [--lighting original|enhanced] [--frames N] [--shot out.bmp] "
                  "[--inputs file] [--press a,b,...] [--page 0x40000002] [--size WIDTHxHEIGHT] [--mute] [--give ID] "
                  "[--prompts ps|xbox|keyboard] [--virtual-pads xbox,ps,...] [--hold pad0:r1,...]\n"
                  "[--local-players 1..4] [--net-sim-loss 0..100] [--net-sim-latency ms] [--net-sim-jitter] joins a network server.\n"
@@ -597,6 +604,7 @@ int run(int argc, char** argv) {
         save_config(config_path(), cfg);
     }
     cfg.logic_hz = args.logic_hz;
+    cfg.lighting_override = args.lighting;
     if (args.password.size() > nf::net::kMaxPasswordBytes)
         throw std::runtime_error("--password is limited to 64 bytes");
     if (args.browse_lan || args.browse_master || !args.direct_lookup.empty()) {

@@ -67,7 +67,7 @@ void main() {
         else if (u_atest == 7) pass = a != u_aref;
         if (!pass) discard;
     }
-    vec3 rgb = clamp(t.rgb * v_color, 0.0, 1.0);
+    vec3 rgb = max(t.rgb * v_color, 0.0);  // upper clamp is the target's (fixed point) or PostFx's (float)
     o_color = vec4(rgb, min(a / 128.0, 1.0));
 }
 )";

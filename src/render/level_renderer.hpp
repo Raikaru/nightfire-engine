@@ -42,7 +42,17 @@ struct RenderOptions {
     bool animate = true;     // advance animated textures with the clock (else frame 0)
     bool fog = true;         // level fog and fog-coloured background
     bool hidden = false;     // also draw models flagged hidden (ModelFlag::kModelHidden)
+    bool surface_detail = false;  // enhanced: bump + specular from per-texture normal maps (see texture())
+    bool hdr = false;        // drawing into PostFx's float target: keep the overbright range instead of clamping
     bool mipmaps = false;    // construction-time: the GS samples with TEX1 = bilinear, no mip chain
+};
+
+// A point light added per pixel to the world (enhanced lighting; see set_lights). `color` is in vertex-colour
+// units: 1.0 at the light's centre leaves a facing surface's texture at full brightness on top of the baked light.
+struct WorldLight {
+    Vec3 position{};
+    float radius = 0;
+    Vec3 color{1, 1, 1};
 };
 
 // Draws a Level's placed models (and optionally their collision meshes as a wireframe) in the order of
@@ -75,11 +85,20 @@ public:
     // doors/panels, spinning rotors, broken or taken objects).
     void set_hidden_placements(std::vector<std::size_t> hide);
     Mat4 view_projection(const Camera& cam, float aspect) const;
+    // Runtime lights (muzzle flashes, explosions, script lights) for the following draws; empty = the
+    // original's baked-only world. The nearest eight to the camera are used.
+    void set_lights(std::vector<WorldLight> lights) { lights_ = std::move(lights); }
+    // The level's map radiators (block 0x26). Their light is baked into the vertex colours already, so with
+    // options.surface_detail they only give the bumps a direction and a highlight near each lamp.
+    void set_radiators(std::vector<WorldLight> radiators) { radiators_ = std::move(radiators); }
+    float near_plane() const { return 0.05f; }
+    float far_plane() const { return far_; }
 
 private:
     // One decoded texture: every animation frame as its own GL texture.
     struct GpuTexture {
         std::vector<GLuint> frames;
+        GLuint normal = 0;   // surface detail map (rgb normal, a gloss); 0 = flat
         std::uint32_t frame_ticks = 1;
         GLuint at(std::uint64_t tick) const { return frames[tick / frame_ticks % frames.size()]; }
     };
@@ -109,12 +128,21 @@ private:
     void draw_items(const std::vector<Item>& items, const Camera& cam, const Mat4& vp, bool fogged);
     void apply_material(const Material& m);
     void set_fog(bool on);
+    void upload_lights(const Camera& cam);
+    void fit_key_direction();
 
     Level& level_;
     std::filesystem::path texture_override_dir_;
     GLuint program_ = 0;
     GLint u_mvp_ = -1, u_atest_ = -1, u_aref_ = -1, u_fog_color_ = -1, u_fog_start_ = -1;
-    GLint u_tint_ = -1;
+    GLint u_tint_ = -1, u_ceiling_ = -1, u_model_ = -1, u_eye_ = -1;
+    GLint u_light_count_ = -1, u_light_pos_ = -1, u_light_col_ = -1;
+    GLint u_bump_ = -1, u_key_ = -1;
+    std::vector<WorldLight> lights_, radiators_;
+    int active_lights_ = 0;
+    float active_bump_ = 0;
+    GLuint flat_normal_ = 0;
+    Vec3 key_direction_{0, 1, 0};
     GpuTexture white_;
     float far_ = 2000.0f;
     std::uint64_t ticks_ = 0;
