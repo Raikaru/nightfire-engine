@@ -53,8 +53,12 @@ struct AppConfig {
     bool fullscreen = false;
     bool vsync = true;
     int msaa_samples = 0;           // 0, 2 or 4. Applied when the window is created.
+    int texture_filtering = 8;      // 0 original (no mipmaps), 1 trilinear, 2..16 anisotropic; applies at level load
+    // --lighting original also restores the original texture filtering, for comparisons with the PS2 picture.
+    int use_texture_filtering() const { return lighting_override == 0 ? 0 : texture_filtering; }
     bool enhanced_lighting = true;  // PostFx: float scene target, bloom and highlight roll-off (off = the PS2 picture)
     bool ambient_occlusion = true;  // screen-space contact shadows; needs enhanced_lighting
+    bool fxaa = true;               // post-process edge smoothing; needs enhanced_lighting
     bool dynamic_lights = true;     // muzzle flashes and explosions light the world; needs enhanced_lighting
     bool surface_detail = true;     // bump and specular from per-texture normal maps; needs enhanced_lighting
     int lighting_override = -1;     // --lighting original|enhanced for this run only (never saved); -1 = the setting

@@ -716,9 +716,7 @@ GLuint SceneRenderer::texture_for(const std::string& shape, const std::vector<co
     glBindTexture(GL_TEXTURE_2D, id);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(img.width * scale), GLsizei(img.height * scale), 0, GL_RGBA,
                  GL_UNSIGNED_BYTE, replacement.empty() ? img.rgba.data() : replacement.data());
-    glGenerateMipmap(GL_TEXTURE_2D);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    filter_bound_texture(true);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
     // The painted horizon meets the lower edge of these sky textures.
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,

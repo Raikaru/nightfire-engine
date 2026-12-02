@@ -450,6 +450,7 @@ struct SpSession::Impl {
         hcfg.frame_rate = timing.FRAME_RATE;
         hud = std::make_unique<Hud>(ctx.assets, ctx.hud_data, hcfg);
 
+        gl::set_texture_filtering(user_config.use_texture_filtering());
         renderer = std::make_unique<LevelRenderer>(*level);
         renderer->set_level(level_id);
         if (user_config.use_enhanced_lighting()) postfx = std::make_unique<PostFx>(window.msaa_samples());
@@ -932,6 +933,8 @@ struct SpSession::Impl {
         }
         if (postfx) {
             postfx->settings.ambient_occlusion = user_config.ambient_occlusion;
+            postfx->settings.fxaa = user_config.fxaa;
+            gl::set_alpha_to_coverage(window.msaa_samples() > 0);
             postfx->begin(width, height);
         }
         glEnable(GL_SCISSOR_TEST);
@@ -1004,6 +1007,7 @@ struct SpSession::Impl {
         }
         if (user_config.sp_debug_collision && drones)
             debug_overlay.draw_collision(*drones, renderer->view_projection(wc, aspect));
+        gl::set_alpha_to_coverage(false);
         if (postfx) postfx->end({gv.x, gl_y, gv.w, gv.h});
         glEnable(GL_DEPTH_TEST);
         glDisable(GL_BLEND);

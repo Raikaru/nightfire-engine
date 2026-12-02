@@ -43,4 +43,19 @@ bool load();
 
 GLuint compile_program(const char* vertex_src, const char* fragment_src);
 
+// Texture filtering for 3D textures created from now on (not in the original): 0 = as the game shipped
+// (the GS's bilinear, no mip chain on the world), 1 = trilinear mipmaps, 2..16 = that plus anisotropic
+// filtering of this degree (clamped to what the driver offers).
+void set_texture_filtering(int level);
+int texture_filtering();
+// Finishes the bound GL_TEXTURE_2D once its level 0 is uploaded: builds the mip chain and sets the min / mag
+// filters per the setting. `always_mipmapped`: the texture gets a mip chain even at level 0 (characters and
+// driving tracks always had one).
+void filter_bound_texture(bool always_mipmapped);
+
+// Alpha-to-coverage for cut-out textures (foliage, fences, hair): set while the 3D scene is drawn into a
+// multisampled target, so their edges get MSAA like polygon edges do. Renderers read it per batch.
+void set_alpha_to_coverage(bool on);
+bool alpha_to_coverage();
+
 }  // namespace nf::gl

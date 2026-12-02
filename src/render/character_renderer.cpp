@@ -77,12 +77,18 @@ in vec2 v_uv;
 in vec3 v_color;
 uniform sampler2D u_tex;
 uniform float u_alpha;      // TweakA (obj+0x106): fades and drone deaths drive it, 0x80 = 1.0
+uniform int u_cutout;       // 1: alpha-to-coverage batch (opaque material drawn into a multisampled target)
 out vec4 o_color;
 void main() {
     vec4 c = texture(u_tex, v_uv);
-    if (c.a < 0.25) discard;
+    float alpha = c.a * u_alpha;
+    if (u_cutout != 0) {
+        // Alpha-to-coverage: the same 0.25 contour, one pixel wide, resolved by MSAA into a smooth edge.
+        alpha = clamp((c.a - 0.25) / max(fwidth(c.a), 0.0001) + 0.5, 0.0, 1.0);
+        if (alpha <= 0.0) discard;
+    } else if (c.a < 0.25) discard;
     // No explicit clamp: a fixed-point target clamps before blending, PostFx's float target keeps the range.
-    o_color = vec4(c.rgb * v_color, c.a * u_alpha);
+    o_color = vec4(c.rgb * v_color, alpha);
 }
 )";
 
@@ -141,6 +147,7 @@ CharacterRenderer::CharacterRenderer(CharacterBank& bank) : bank_(bank) {
     u_directional_count_ = glGetUniformLocation(program_, "u_directional_count");
     u_ground_tint_ = glGetUniformLocation(program_, "u_ground_tint");
     u_alpha_ = glGetUniformLocation(program_, "u_alpha");
+    u_cutout_ = glGetUniformLocation(program_, "u_cutout");
     u_env_ = glGetUniformLocation(program_, "u_env");
     u_cam_right_ = glGetUniformLocation(program_, "u_cam_right");
     u_cam_up_ = glGetUniformLocation(program_, "u_cam_up");
@@ -177,9 +184,7 @@ GLuint CharacterRenderer::texture(std::size_t chunk, std::int32_t index) {
     glBindTexture(GL_TEXTURE_2D, id);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(t.width), GLsizei(t.height), 0, GL_RGBA, GL_UNSIGNED_BYTE,
                  t.rgba.data());
-    glGenerateMipmap(GL_TEXTURE_2D);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    filter_bound_texture(true);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
     textures_[key] = id;
@@ -271,9 +276,16 @@ void CharacterRenderer::draw_mesh(const GpuMesh& mesh, bool fade) {
         } else {
             glDisable(GL_BLEND);
         }
+        // Opaque materials only: a blended one already has soft edges, and coverage would quantise its alpha.
+        const bool cutout = gl::alpha_to_coverage() && !fade && !m.blend.enabled && m.depth_write;
+        glUniform1i(u_cutout_, cutout ? 1 : 0);
+        if (cutout) glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        else glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
         glDepthMask(m.depth_write ? GL_TRUE : GL_FALSE);
         glDrawArrays(GL_TRIANGLES, b.first, b.count);
     }
+    glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    glUniform1i(u_cutout_, 0);
     glDisable(GL_BLEND);
     glDepthMask(GL_TRUE);
 }

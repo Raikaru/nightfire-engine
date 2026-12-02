@@ -23,6 +23,35 @@ bool load() {
 }
 
 namespace {
+int g_texture_filtering = 0;
+bool g_alpha_to_coverage = false;
+}
+
+void set_alpha_to_coverage(bool on) { g_alpha_to_coverage = on; }
+bool alpha_to_coverage() { return g_alpha_to_coverage; }
+
+void set_texture_filtering(int level) { g_texture_filtering = level < 0 ? 0 : level > 16 ? 16 : level; }
+int texture_filtering() { return g_texture_filtering; }
+
+void filter_bound_texture(bool always_mipmapped) {
+    constexpr GLenum kMaxAnisotropy = 0x84FE, kDriverMaxAnisotropy = 0x84FF;   // EXT_texture_filter_anisotropic
+    const bool mips = always_mipmapped || g_texture_filtering >= 1;
+    if (mips) glGenerateMipmap(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mips ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    if (mips && g_texture_filtering >= 2) {
+        static const float driver_max = [] {
+            float value = 0;
+            glGetFloatv(kDriverMaxAnisotropy, &value);
+            if (glGetError() != GL_NO_ERROR) value = 0;   // extension absent: stay trilinear
+            return value;
+        }();
+        if (driver_max >= 2.0f)
+            glTexParameterf(GL_TEXTURE_2D, kMaxAnisotropy, float(g_texture_filtering) < driver_max ? float(g_texture_filtering) : driver_max);
+    }
+}
+
+namespace {
 
 GLuint compile(GLenum type, const char* src) {
     GLuint s = glCreateShader(type);

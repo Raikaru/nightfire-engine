@@ -140,6 +140,7 @@ uniform vec4 u_light_col[12];
 uniform vec3 u_eye;
 uniform int u_atest;
 uniform float u_aref;
+uniform int u_cutout;      // 1: alpha-to-coverage batch, o_color.a is the pixel's edge coverage
 uniform vec3 u_fog_color;
 uniform float u_fog_start;
 uniform float u_ceiling;   // 1.0: the GS clamp; large on a float target (RenderOptions::hdr)
@@ -148,7 +149,13 @@ void main() {
     vec4 t = texture(u_tex, v_uv);
     float texel_alpha = floor(t.a * 127.5 + 0.5);
     float a = min(floor(texel_alpha * v_alpha / 128.0), 255.0);
-    if (u_atest >= 0) {
+    float coverage = -1.0;
+    if (u_cutout != 0) {
+        // The texel alpha's half-opaque contour, one pixel wide: MSAA turns it into a smooth edge.
+        coverage = clamp((texel_alpha - 64.0) / max(fwidth(texel_alpha), 0.001) + 0.5, 0.0, 1.0);
+        if (coverage <= 0.0) discard;
+        coverage *= min(v_alpha / 128.0, 1.0);
+    } else if (u_atest >= 0) {
         bool pass = false;
         if (u_atest == 1) pass = true;
         else if (u_atest == 2) pass = a < u_aref;
@@ -217,7 +224,7 @@ void main() {
     }
     vec3 rgb = clamp(t.rgb * light + highlight * (0.35 + 0.65 * t.rgb), 0.0, u_ceiling);
     if (u_fog_start > 0.0) rgb = mix(u_fog_color, rgb, clamp(u_fog_start / v_depth, 0.0, 1.0));
-    o_color = vec4(rgb, min(a / 128.0, 1.0));
+    o_color = vec4(rgb, coverage >= 0.0 ? coverage : min(a / 128.0, 1.0));
 }
 )";
 
@@ -334,6 +341,7 @@ LevelRenderer::LevelRenderer(Level& level, const RenderOptions& initial) : optio
     u_light_pos_ = glGetUniformLocation(program_, "u_light_pos");
     u_light_col_ = glGetUniformLocation(program_, "u_light_col");
     u_bump_ = glGetUniformLocation(program_, "u_bump");
+    u_cutout_ = glGetUniformLocation(program_, "u_cutout");
     u_key_ = glGetUniformLocation(program_, "u_key");
     glUseProgram(program_);
     glUniform1i(glGetUniformLocation(program_, "u_tex"), 0);
@@ -551,7 +559,8 @@ void LevelRenderer::draw_items(const std::vector<Item>& items, const Camera& cam
     // light shafts are near-invisible additive or translucent planes, and a point light turns the slice of such a
     // plane inside its radius into a bright disc hanging in the air.
     const bool backdrop = !items.empty() && items.front().sky;
-    int lit = -1;
+    int lit = -1, cutout = 0;
+    glUniform1i(u_cutout_, 0);
     const std::uint64_t tick = options.animate ? ticks_ : 0;
     for (const Item& item : items) {
         if (skipped_.count(item.placement) != 0) continue;  // taken over by draw_objects
@@ -582,6 +591,19 @@ void LevelRenderer::draw_items(const std::vector<Item>& items, const Camera& cam
                 glUniform1i(u_light_count_, lit ? active_lights_ : 0);
                 glUniform1f(u_bump_, lit ? active_bump_ : 0.0f);
             }
+            // Cut-outs under MSAA: coverage replaces the blend (see GpuTexture::cutout).
+            const int want_cutout = gl::alpha_to_coverage() && b.texture->cutout && b.material.alpha_test &&
+                                    b.material.depth_write && !see_through;
+            if (want_cutout != cutout) {
+                cutout = want_cutout;
+                glUniform1i(u_cutout_, cutout);
+                if (cutout) glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+                else glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+            }
+            if (cutout) {
+                glDisable(GL_BLEND);
+                bound_material_.reset();   // the next batch must set its blend state again
+            }
             if (lit && active_bump_ > 0.0f) {
                 glActiveTexture(GL_TEXTURE1);
                 glBindTexture(GL_TEXTURE_2D, b.texture->normal ? b.texture->normal : flat_normal_);
@@ -590,6 +612,10 @@ void LevelRenderer::draw_items(const std::vector<Item>& items, const Camera& cam
             glBindTexture(GL_TEXTURE_2D, b.texture->at(tick));
             glDrawArrays(GL_TRIANGLES, b.first, b.count);
         }
+    }
+    if (cutout) {
+        glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        glUniform1i(u_cutout_, 0);
     }
 }
 
@@ -689,6 +715,17 @@ const LevelRenderer::GpuTexture* LevelRenderer::texture(std::size_t chunk, std::
     const auto scale = replacement.empty() ? 1u : 2u;
     GpuTexture& out = textures_[key];
     out.frame_ticks = t.frame_ticks;
+    {
+        // Cut-out: holes plus solid texels with almost nothing in between (stored alpha is min(255, 2a)).
+        std::size_t holes = 0, partial = 0;
+        const std::size_t texels = std::size_t(t.width) * t.height;
+        for (std::size_t i = 0; i < texels; ++i) {
+            const std::uint32_t alpha = t.rgba[i] >> 24;
+            holes += alpha < 16;
+            partial += alpha >= 16 && alpha < 224;
+        }
+        out.cutout = texels > 0 && holes * 200 > texels && partial * 12 < texels;
+    }
     out.frames.resize(t.frames);
     glGenTextures(GLsizei(t.frames), out.frames.data());
     for (std::uint32_t f = 0; f < t.frames; ++f) {
@@ -696,9 +733,7 @@ const LevelRenderer::GpuTexture* LevelRenderer::texture(std::size_t chunk, std::
         const void* pixels = replacement.empty() ? static_cast<const void*>(t.frame_pixels(f)) : replacement.data();
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(t.width * scale), GLsizei(t.height * scale), 0, GL_RGBA,
                      GL_UNSIGNED_BYTE, pixels);
-        if (options.mipmaps) glGenerateMipmap(GL_TEXTURE_2D);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, options.mipmaps ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        filter_bound_texture(options.mipmaps);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
     }
@@ -726,9 +761,7 @@ const LevelRenderer::GpuTexture* LevelRenderer::texture(std::size_t chunk, std::
         glGenTextures(1, &out.normal);
         glBindTexture(GL_TEXTURE_2D, out.normal);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, nw, nh, 0, GL_RGBA, GL_UNSIGNED_BYTE, normal.data());
-        glGenerateMipmap(GL_TEXTURE_2D);   // always: unfiltered bump shimmers at a distance
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        filter_bound_texture(true);   // always mipmapped: unfiltered bump shimmers at a distance
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
     }

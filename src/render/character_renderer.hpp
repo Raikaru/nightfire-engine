@@ -106,7 +106,7 @@ private:
     CharacterBank& bank_;
     GLuint program_ = 0, white_ = 0;
     GLint u_mvp_ = -1, u_world_ = -1, u_bones_ = -1, u_bone_visible_ = -1, u_lights_ = -1, u_tint_ = -1,
-          u_alpha_ = -1, u_env_ = -1;
+          u_alpha_ = -1, u_env_ = -1, u_cutout_ = -1;
     GLint u_cam_right_ = -1, u_cam_up_ = -1;
     std::array<GLint, 2> u_light_pos_{}, u_light_col_{}, u_light_inv_r2_{};
     GLint u_directional_count_ = -1, u_ground_tint_ = -1;

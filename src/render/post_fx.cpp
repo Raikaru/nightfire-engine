@@ -175,6 +175,35 @@ void main() {
 }
 )";
 
+// FXAA (Lottes), the compact console variant: finds the local edge direction from four diagonal lumas and
+// blends along it. Runs on the tone-mapped image, where bright edges no longer dominate the average.
+const char* kFxaa = R"(#version 330 core
+uniform sampler2D u_tex;
+uniform vec2 u_size;
+uniform vec4 u_rect;
+out vec4 o_color;
+vec3 tap(vec2 px) {
+    return texture(u_tex, clamp(px, u_rect.xy + 0.5, u_rect.xy + u_rect.zw - 0.5) / u_size).rgb;
+}
+void main() {
+    const vec3 kLuma = vec3(0.299, 0.587, 0.114);
+    vec2 px = gl_FragCoord.xy;
+    vec3 m = tap(px);
+    float nw = dot(tap(px + vec2(-1.0, 1.0)), kLuma), ne = dot(tap(px + vec2(1.0, 1.0)), kLuma);
+    float sw = dot(tap(px + vec2(-1.0, -1.0)), kLuma), se = dot(tap(px + vec2(1.0, -1.0)), kLuma);
+    float lm = dot(m, kLuma);
+    float lo = min(lm, min(min(nw, ne), min(sw, se))), hi = max(lm, max(max(nw, ne), max(sw, se)));
+    if (hi - lo < max(0.04, hi * 0.125)) { o_color = vec4(m, 1.0); return; }   // flat area: leave texture detail alone
+    vec2 dir = vec2(-((nw + ne) - (sw + se)), (nw + sw) - (ne + se));
+    float reduce = max((nw + ne + sw + se) * 0.03125, 0.0078125);
+    dir = clamp(dir / (min(abs(dir.x), abs(dir.y)) + reduce), -8.0, 8.0);
+    vec3 a = 0.5 * (tap(px + dir * (1.0 / 3.0 - 0.5)) + tap(px + dir * (2.0 / 3.0 - 0.5)));
+    vec3 b = a * 0.5 + 0.25 * (tap(px - dir * 0.5) + tap(px + dir * 0.5));
+    float lb = dot(b, kLuma);
+    o_color = vec4(lb < lo || lb > hi ? a : b, 1.0);
+}
+)";
+
 void set_sampler(GLuint program, const char* name, int unit) {
     glUseProgram(program);
     glUniform1i(glGetUniformLocation(program, name), unit);
@@ -198,6 +227,8 @@ PostFx::PostFx(int msaa_samples) : samples_(std::max(0, msaa_samples)) {
     ao_program_ = compile_program(kVertex, kAo);
     ao_blur_program_ = compile_program(kVertex, kAoBlur);
     ao_apply_ = compile_program(kVertex, kAoApply);
+    fxaa_ = compile_program(kVertex, kFxaa);
+    set_sampler(fxaa_, "u_tex", 0);
     set_sampler(prefilter_, "u_tex", 0);
     set_sampler(down_, "u_tex", 0);
     set_sampler(up_, "u_tex", 0);
@@ -212,7 +243,7 @@ PostFx::PostFx(int msaa_samples) : samples_(std::max(0, msaa_samples)) {
 
 PostFx::~PostFx() {
     release();
-    for (GLuint p : {prefilter_, down_, up_, composite_, ao_program_, ao_blur_program_, ao_apply_}) glDeleteProgram(p);
+    for (GLuint p : {prefilter_, down_, up_, composite_, ao_program_, ao_blur_program_, ao_apply_, fxaa_}) glDeleteProgram(p);
     glDeleteVertexArrays(1, &vao_);
 }
 
@@ -253,6 +284,7 @@ void PostFx::release() {
     drop(depth_copy_);
     drop(ao_);
     drop(ao_blur_);
+    drop(ldr_);
     for (Target& t : bloom_) drop(t);
     bloom_.clear();
 }
@@ -288,6 +320,7 @@ void PostFx::resize(int width, int height) {
     depth_copy_ = make_target(width, height, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT);
     ao_ = make_target(width, height, GL_R8, GL_RED, GL_UNSIGNED_BYTE);
     ao_blur_ = make_target(width, height, GL_R8, GL_RED, GL_UNSIGNED_BYTE);
+    ldr_ = make_target(width, height, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
     for (int w = width / 2, h = height / 2; bloom_.size() < 6 && std::min(w, h) >= 8; w /= 2, h /= 2)
         bloom_.push_back(make_target(w, h, GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT));
 }
@@ -421,7 +454,7 @@ void PostFx::end(const Rect& view) {
         glDisable(GL_BLEND);
     }
 
-    glBindFramebuffer(GL_FRAMEBUFFER, GLuint(output_fbo_));
+    glBindFramebuffer(GL_FRAMEBUFFER, settings.fxaa ? ldr_.fbo : GLuint(output_fbo_));
     glViewport(view.x, view.y, view.w, view.h);
     glUseProgram(composite_);
     glUniform2f(loc(composite_, "u_size"), float(width_), float(height_));
@@ -432,6 +465,15 @@ void PostFx::end(const Rect& view) {
     bind(0, resolve_.texture);
     bind(1, bloom ? bloom_[0].texture : resolve_.texture);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    if (settings.fxaa) {
+        glBindFramebuffer(GL_FRAMEBUFFER, GLuint(output_fbo_));
+        glUseProgram(fxaa_);
+        glUniform2f(loc(fxaa_, "u_size"), float(width_), float(height_));
+        glUniform4f(loc(fxaa_, "u_rect"), float(view.x), float(view.y), float(view.w), float(view.h));
+        bind(0, ldr_.texture);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
 
     bind(1, 0);
     bind(0, 0);

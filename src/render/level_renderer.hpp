@@ -44,7 +44,8 @@ struct RenderOptions {
     bool hidden = false;     // also draw models flagged hidden (ModelFlag::kModelHidden)
     bool surface_detail = false;  // enhanced: bump + specular from per-texture normal maps (see texture())
     bool hdr = false;        // drawing into PostFx's float target: keep the overbright range instead of clamping
-    bool mipmaps = false;    // construction-time: the GS samples with TEX1 = bilinear, no mip chain
+    bool mipmaps = false;    // construction-time: force a mip chain even when gl::texture_filtering() is 0
+                             // (the GS samples with TEX1 = bilinear, no mip chain)
 };
 
 // A point light added per pixel to the world (enhanced lighting; see set_lights). `color` is in vertex-colour
@@ -98,6 +99,7 @@ private:
     // One decoded texture: every animation frame as its own GL texture.
     struct GpuTexture {
         std::vector<GLuint> frames;
+        bool cutout = false; // binary alpha: its edges are antialiased with alpha-to-coverage under MSAA
         GLuint normal = 0;   // surface detail map (rgb normal, a gloss); 0 = flat
         std::uint32_t frame_ticks = 1;
         GLuint at(std::uint64_t tick) const { return frames[tick / frame_ticks % frames.size()]; }
@@ -137,7 +139,7 @@ private:
     GLint u_mvp_ = -1, u_atest_ = -1, u_aref_ = -1, u_fog_color_ = -1, u_fog_start_ = -1;
     GLint u_tint_ = -1, u_ceiling_ = -1, u_model_ = -1, u_eye_ = -1;
     GLint u_light_count_ = -1, u_light_pos_ = -1, u_light_col_ = -1;
-    GLint u_bump_ = -1, u_key_ = -1;
+    GLint u_bump_ = -1, u_key_ = -1, u_cutout_ = -1;
     std::vector<WorldLight> lights_, radiators_;
     int active_lights_ = 0;
     float active_bump_ = 0;

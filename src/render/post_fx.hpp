@@ -14,6 +14,7 @@ namespace nf {
 struct PostFxSettings {
     bool bloom = true;
     bool ambient_occlusion = true;
+    bool fxaa = true;                // post-process edge smoothing after tone mapping (catches what MSAA cannot)
     float exposure = 1.0f;
     float shoulder = 0.9f;           // values above this roll off towards 1.0
     float bloom_threshold = 0.85f;   // the brightest lit surfaces and everything the 8-bit path clipped
@@ -78,11 +79,12 @@ private:
     GLuint resolve_depth_ = 0;               // depth texture of resolve_ when it is the scene target
     Target depth_copy_;                      // depth snapshot the AO pass samples
     Target ao_, ao_blur_;
+    Target ldr_;                             // tone-mapped frame the FXAA pass reads
     std::vector<Target> bloom_;              // half resolution downwards
 
     GLuint vao_ = 0;
     GLuint prefilter_ = 0, down_ = 0, up_ = 0, composite_ = 0, ao_program_ = 0, ao_blur_program_ = 0,
-           ao_apply_ = 0;
+           ao_apply_ = 0, fxaa_ = 0;
 };
 
 }  // namespace nf

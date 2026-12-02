@@ -243,6 +243,7 @@ struct MpSession::Impl {
             overlays.emplace_back();
         }
 
+        gl::set_texture_filtering(user_config.use_texture_filtering());
         renderer = std::make_unique<LevelRenderer>(*level);
         renderer->set_level(level_id);
         if (user_config.use_enhanced_lighting()) postfx = std::make_unique<PostFx>(window.msaa_samples());
@@ -551,6 +552,8 @@ struct MpSession::Impl {
             renderer->set_lights(postfx && user_config.dynamic_lights ? effects->world_lights() : std::vector<WorldLight>{});
             if (postfx) {  // one pass per view: its HUD below goes straight to the back buffer
                 postfx->settings.ambient_occlusion = user_config.ambient_occlusion;
+                postfx->settings.fxaa = user_config.fxaa;
+                gl::set_alpha_to_coverage(window.msaa_samples() > 0);
                 postfx->begin(width, height);
             }
             glViewport(r.x, gl_y, r.w, r.h);
@@ -606,6 +609,7 @@ struct MpSession::Impl {
                                       &world->collision());
                 if (vm.muzzle_flash > 0.0f && muzzle != Vec3{0, 0, 0}) effects->muzzle_flash(muzzle, def, i);
             }
+            gl::set_alpha_to_coverage(false);
             if (postfx) postfx->end({r.x, gl_y, r.w, r.h});
             glEnable(GL_DEPTH_TEST);
             glDisable(GL_BLEND);
