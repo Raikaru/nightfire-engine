@@ -34,8 +34,11 @@ uniform vec4 u_ground_tint;
 uniform vec3 u_cam_right;           // camera right in world space (PS2Viewer view row 0)
 uniform vec3 u_cam_up;              // camera up in world space (view row 1)
 uniform float u_env;                // model box flag: ST from the camera axes, not the vertex UVs
+uniform int u_pixel_lit;            // 1: the lights are evaluated per pixel in the fragment shader instead
 out vec2 v_uv;
 out vec3 v_color;                   // GS RGBAQ / 128: 1.0 = texture unchanged, 255 -> ~2.0
+out vec3 v_world;
+out vec3 v_n;
 void main() {
     int bone0 = int(a_bone.x + 0.5), bone1 = int(a_bone.y + 0.5);
     mat4 m0 = u_bones[bone0], m1 = u_bones[bone1];
@@ -45,6 +48,8 @@ void main() {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         v_uv = a_uv;
         v_color = vec3(0.0);
+        v_world = vec3(0.0);
+        v_n = vec3(0.0);
         return;
     }
     w0 /= weight;
@@ -61,6 +66,12 @@ void main() {
     // Environment-mapped rigid parts build ST from the camera axes that FillMatrixChainRot uploads.
     v_uv = mix(a_uv, vec2(dot(n, u_cam_right), dot(n, u_cam_up)) + 0.5, u_env);
     vec3 colour = mix(u_tint, u_ground_tint.rgb, u_ground_tint.a * clamp(0.5 - 0.5 * n.y, 0.0, 1.0)) * 255.0;
+    v_world = world;
+    v_n = n;
+    if (u_pixel_lit != 0) {
+        v_color = colour / 128.0;   // ambient only: the fragment shader adds the lights and clamps
+        return;
+    }
     for (int i = 0; i < u_lights; ++i) {
         vec3 d = u_light_pos[i] - world;
         float a = max(1.0 / dot(d, d) - u_light_inv_r2[i], 0.0);
@@ -75,7 +86,16 @@ void main() {
 const char* kFragmentShader = R"(#version 330 core
 in vec2 v_uv;
 in vec3 v_color;
+in vec3 v_world;
+in vec3 v_n;
 uniform sampler2D u_tex;
+uniform int u_pixel_lit;
+uniform int u_lights;
+uniform vec3 u_light_pos[2];
+uniform vec3 u_light_col[2];
+uniform float u_light_inv_r2[2];
+uniform int u_directional_count;
+uniform vec3 u_directional_dir[2], u_directional_col[2];
 uniform float u_alpha;      // TweakA (obj+0x106): fades and drone deaths drive it, 0x80 = 1.0
 uniform int u_cutout;       // 1: alpha-to-coverage batch (opaque material drawn into a multisampled target)
 out vec4 o_color;
@@ -88,7 +108,22 @@ void main() {
         if (alpha <= 0.0) discard;
     } else if (c.a < 0.25) discard;
     // No explicit clamp: a fixed-point target clamps before blending, PostFx's float target keeps the range.
-    o_color = vec4(c.rgb * v_color, alpha);
+    vec3 colour = v_color;
+    if (u_pixel_lit != 0) {
+        // The VU1 light equation of the vertex shader, per pixel with a renormalised normal: highlights
+        // no longer slide along the mesh's edges and match the world's per-pixel lights.
+        vec3 n = normalize(v_n) * (127.0 / 128.0);
+        vec3 sum = colour * 128.0;
+        for (int i = 0; i < u_lights; ++i) {
+            vec3 d = u_light_pos[i] - v_world;
+            float a = max(1.0 / dot(d, d) - u_light_inv_r2[i], 0.0);
+            sum += u_light_col[i] * max(a * dot(n, d), 0.0);
+        }
+        for (int i = 0; i < u_directional_count; ++i)
+            sum += u_directional_col[i] * max(dot(n, u_directional_dir[i]), 0.0);
+        colour = min(sum, vec3(255.0)) / 128.0;
+    }
+    o_color = vec4(c.rgb * colour, alpha);
 }
 )";
 
@@ -148,6 +183,7 @@ CharacterRenderer::CharacterRenderer(CharacterBank& bank) : bank_(bank) {
     u_ground_tint_ = glGetUniformLocation(program_, "u_ground_tint");
     u_alpha_ = glGetUniformLocation(program_, "u_alpha");
     u_cutout_ = glGetUniformLocation(program_, "u_cutout");
+    u_pixel_lit_ = glGetUniformLocation(program_, "u_pixel_lit");
     u_env_ = glGetUniformLocation(program_, "u_env");
     u_cam_right_ = glGetUniformLocation(program_, "u_cam_right");
     u_cam_up_ = glGetUniformLocation(program_, "u_cam_up");
@@ -259,6 +295,7 @@ void CharacterRenderer::draw_mesh(const GpuMesh& mesh, bool fade) {
     if (!mesh.vao) return;
     glBindVertexArray(mesh.vao);
     glUniform1f(u_env_, mesh.envmap ? 1.0f : 0.0f);
+    glUniform1i(u_pixel_lit_, gl::enhanced_pass() ? 1 : 0);
     for (const auto& b : mesh.batches) {
         const Material& m = *b.material;
         glBindTexture(GL_TEXTURE_2D, b.texture);

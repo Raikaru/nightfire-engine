@@ -100,6 +100,8 @@ uniform vec4 u_rect;        // view rectangle: x, y, w, h
 uniform vec4 u_proj;        // tan(fovx / 2), tan(fovy / 2), near, far
 uniform float u_radius;
 uniform vec2 u_fade;
+uniform int u_sphere_count;
+uniform vec4 u_spheres[32];   // view space: xyz centre, w radius
 out vec4 o_color;
 float view_z(float d) {
     float n = u_proj.z, f = u_proj.w;
@@ -135,6 +137,16 @@ void main() {
         sum += f * f * f * max(dot(v, n) - bias, 0.0) / (vv + 0.0001);
     }
     float ao = max(0.0, 1.0 - sum * 5.0 / (r2 * r2 * r2 * float(kTaps)));
+    // Character stand-ins: a sphere of radius r at distance l in direction d occludes cos(n, d) * (r / l)^2
+    // of the hemisphere (Quilez), which is a soft blob directly beneath it fading with height.
+    float blocked = 0.0;
+    for (int i = 0; i < u_sphere_count; ++i) {
+        vec3 d = u_spheres[i].xyz - p;
+        float l2 = dot(d, d), r = u_spheres[i].w;
+        if (l2 > 25.0 * r * r) continue;
+        blocked += max(dot(n, d) * inversesqrt(l2), 0.0) * min(r * r / l2, 1.0) * (1.0 - l2 / (25.0 * r * r));
+    }
+    ao *= 1.0 - min(0.8 * blocked, 0.7);
     o_color = vec4(mix(ao, 1.0, smoothstep(u_fade.x, u_fade.y, z)));
 }
 )";
@@ -359,7 +371,8 @@ void PostFx::begin(int width, int height) {
     if (scissor) glEnable(GL_SCISSOR_TEST);
 }
 
-void PostFx::ambient_occlusion(const Rect& view, float fovy, float near_plane, float far_plane) {
+void PostFx::ambient_occlusion(const Rect& view, float fovy, float near_plane, float far_plane,
+                               std::span<const std::array<float, 4>> occluders) {
     if (!settings.ambient_occlusion || !scene_fbo_ || view.w <= 0 || view.h <= 0) return;
     const Saved saved = save_state();
     glDisable(GL_SCISSOR_TEST);
@@ -387,6 +400,9 @@ void PostFx::ambient_occlusion(const Rect& view, float fovy, float near_plane, f
     common(ao_program_);
     glUniform1f(loc(ao_program_, "u_radius"), settings.ao_radius);
     glUniform2f(loc(ao_program_, "u_fade"), settings.ao_fade_start, settings.ao_fade_end);
+    const std::size_t spheres = std::min(occluders.size(), kMaxOccluders);
+    glUniform1i(loc(ao_program_, "u_sphere_count"), int(spheres));
+    if (spheres > 0) glUniform4fv(loc(ao_program_, "u_spheres[0]"), GLsizei(spheres), occluders[0].data());
     bind(0, depth_copy_.texture);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 

@@ -451,6 +451,7 @@ struct SpSession::Impl {
         hud = std::make_unique<Hud>(ctx.assets, ctx.hud_data, hcfg);
 
         gl::set_texture_filtering(user_config.use_texture_filtering());
+        gl::set_texture_mod_dir(user_config.texture_mods ? std::filesystem::path(ctx.gamedir) / "texture-overrides" : std::filesystem::path());
         renderer = std::make_unique<LevelRenderer>(*level);
         renderer->set_level(level_id);
         if (user_config.use_enhanced_lighting()) postfx = std::make_unique<PostFx>(window.msaa_samples());
@@ -459,6 +460,11 @@ struct SpSession::Impl {
             for (const MapLight& l : bank->lights())
                 radiators.push_back({l.position, l.radius, {l.color[0], l.color[1], l.color[2]}});
             renderer->set_radiators(std::move(radiators));
+            // Walls stop muzzle flashes and explosions (see LevelRenderer::light_mask).
+            if (postfx)
+                renderer->set_light_occlusion([this](const Vec3& from, const Vec3& to) {
+                    return world->collision().line_of_sight(from, to, pick::kIgnoreGhost);
+                });
         }
         weather = std::make_unique<WeatherRenderer>(*level);
         weather->set_level(level_id);
@@ -935,6 +941,7 @@ struct SpSession::Impl {
             postfx->settings.ambient_occlusion = user_config.ambient_occlusion;
             postfx->settings.fxaa = user_config.fxaa;
             gl::set_alpha_to_coverage(window.msaa_samples() > 0);
+            gl::set_enhanced_pass(true);
             postfx->begin(width, height);
         }
         glEnable(GL_SCISSOR_TEST);
@@ -954,7 +961,26 @@ struct SpSession::Impl {
         const Vec3 view_right = wc.right(), view_up = cross(view_right, wc.forward());
         renderer->draw(wc, aspect, false);
         // World only: low-poly characters facet under depth-derived AO, so they are drawn after it.
-        if (postfx) postfx->ambient_occlusion({gv.x, gl_y, gv.w, gv.h}, wc.fovy, renderer->near_plane(), renderer->far_plane());
+        if (postfx) {
+            // Characters are drawn after the AO pass; two spheres each (feet, torso) shade the ground under them.
+            std::vector<std::array<float, 4>> occluders;
+            const Mat4 view = wc.view();
+            const auto stand_in = [&](const Vec3& feet) {
+                if (length(feet - wc.eye) > 40.0f || occluders.size() + 2 > PostFx::kMaxOccluders) return;
+                for (const auto& [height, radius] : {std::pair{0.24f, 0.30f}, std::pair{0.95f, 0.46f}}) {
+                    const Vec3 p = transform_point(view, feet + Vec3{0, height, 0});
+                    occluders.push_back({p[0], p[1], p[2], radius});
+                }
+            };
+            if (drone_renderer && drones)
+                for (const auto& dp : drones->drones()) {
+                    if (!dp->character || dp->hidden) continue;
+                    const auto pose = drone_renderer->interpolated_pose(*dp, interpolation);
+                    stand_in(pose.origin - Vec3{0, dp->stand_height, 0});
+                }
+            postfx->ambient_occlusion({gv.x, gl_y, gv.w, gv.h}, wc.fovy, renderer->near_plane(), renderer->far_plane(),
+                                      occluders);
+        }
         if (weather && weather->active()) weather->draw(wc, world_projection);
         if (drone_renderer && drones)
             drone_renderer->draw(wc, world_projection, *drones, interpolation,
@@ -1008,6 +1034,7 @@ struct SpSession::Impl {
         if (user_config.sp_debug_collision && drones)
             debug_overlay.draw_collision(*drones, renderer->view_projection(wc, aspect));
         gl::set_alpha_to_coverage(false);
+        gl::set_enhanced_pass(false);
         if (postfx) postfx->end({gv.x, gl_y, gv.w, gv.h});
         glEnable(GL_DEPTH_TEST);
         glDisable(GL_BLEND);

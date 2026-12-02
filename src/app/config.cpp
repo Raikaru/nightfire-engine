@@ -71,6 +71,7 @@ void set_key(AppConfig& c, const std::string& key, const std::string& value) {
     else if (key == "vsync") c.vsync = b;
     else if (key == "msaa_samples") c.msaa_samples = n == 2 || n == 4 ? n : 0;
     else if (key == "texture_filtering") c.texture_filtering = n <= 0 ? 0 : n == 1 ? 1 : n >= 16 ? 16 : n >= 8 ? 8 : 4;
+    else if (key == "texture_mods") c.texture_mods = b;
     else if (key == "enhanced_lighting") c.enhanced_lighting = b;
     else if (key == "ambient_occlusion") c.ambient_occlusion = b;
     else if (key == "fxaa") c.fxaa = b;
@@ -134,6 +135,7 @@ bool save_config(const std::filesystem::path& path, const AppConfig& c) {
     out << "fullscreen=" << (c.fullscreen ? 1 : 0) << "\nvsync=" << (c.vsync ? 1 : 0) << "\n";
     out << "msaa_samples=" << c.msaa_samples << "\ntexture_filtering=" << c.texture_filtering << "\n";
     out << "enhanced_lighting=" << (c.enhanced_lighting ? 1 : 0) << "\nambient_occlusion=" << (c.ambient_occlusion ? 1 : 0) << "\n";
+    out << "texture_mods=" << (c.texture_mods ? 1 : 0) << "\n";
     out << "fxaa=" << (c.fxaa ? 1 : 0) << "\n";
     out << "dynamic_lights=" << (c.dynamic_lights ? 1 : 0) << "\nsurface_detail=" << (c.surface_detail ? 1 : 0) << "\n";
     out << "crosshair_style=" << c.crosshair_style << "\nhigh_contrast=" << (c.high_contrast ? 1 : 0) << "\n";

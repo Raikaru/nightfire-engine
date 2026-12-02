@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <optional>
 #include <unordered_set>
@@ -92,6 +93,11 @@ public:
     // The level's map radiators (block 0x26). Their light is baked into the vertex colours already, so with
     // options.surface_detail they only give the bumps a direction and a highlight near each lamp.
     void set_radiators(std::vector<WorldLight> radiators) { radiators_ = std::move(radiators); }
+    // Wall test for runtime lights: returns true when nothing solid lies between the two points. Without
+    // one (the default) lights reach everything inside their radius.
+    void set_light_occlusion(std::function<bool(const Vec3&, const Vec3&)> path_clear) {
+        light_path_clear_ = std::move(path_clear);
+    }
     float near_plane() const { return 0.05f; }
     float far_plane() const { return far_; }
 
@@ -117,6 +123,7 @@ private:
         const Placement* placement;
         const Mesh* mesh;
         Vec3 center;               // world-space bounding box centre, alpha sort key
+        Vec3 box_center{}, half{}; // world-space bounding box (light occlusion sampling)
         std::uint32_t slot = 0;    // sky slot (drawing order)
         bool sky = false;
         bool follows_eye = false;  // sky origin is the camera
@@ -131,6 +138,7 @@ private:
     void apply_material(const Material& m);
     void set_fog(bool on);
     void upload_lights(const Camera& cam);
+    int light_mask(const Vec3& centre, const Vec3& half) const;
     void fit_key_direction();
 
     Level& level_;
@@ -139,7 +147,9 @@ private:
     GLint u_mvp_ = -1, u_atest_ = -1, u_aref_ = -1, u_fog_color_ = -1, u_fog_start_ = -1;
     GLint u_tint_ = -1, u_ceiling_ = -1, u_model_ = -1, u_eye_ = -1;
     GLint u_light_count_ = -1, u_light_pos_ = -1, u_light_col_ = -1;
-    GLint u_bump_ = -1, u_key_ = -1, u_cutout_ = -1;
+    GLint u_bump_ = -1, u_key_ = -1, u_cutout_ = -1, u_light_mask_ = -1;
+    std::vector<WorldLight> shadowed_lights_;   // the runtime lights uploaded this draw, in shader slot order
+    std::function<bool(const Vec3&, const Vec3&)> light_path_clear_;
     std::vector<WorldLight> lights_, radiators_;
     int active_lights_ = 0;
     float active_bump_ = 0;

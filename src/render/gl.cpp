@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 
 #include <cstdio>
+#include <cstdlib>
 
 namespace nf::gl {
 
@@ -26,6 +27,25 @@ namespace {
 int g_texture_filtering = 0;
 bool g_alpha_to_coverage = false;
 }
+
+namespace {
+std::filesystem::path g_texture_mod_dir;
+}
+
+void set_texture_mod_dir(const std::filesystem::path& dir) { g_texture_mod_dir = dir; }
+const std::filesystem::path& texture_mod_dir() {
+    static const std::filesystem::path from_env = [] {
+        const char* dir = std::getenv("NIGHTFIRE_TEXTURE_OVERRIDES");
+        return dir && *dir ? std::filesystem::path(dir) : std::filesystem::path();
+    }();
+    return from_env.empty() ? g_texture_mod_dir : from_env;
+}
+
+namespace {
+bool g_enhanced_pass = false;
+}
+void set_enhanced_pass(bool on) { g_enhanced_pass = on; }
+bool enhanced_pass() { return g_enhanced_pass; }
 
 void set_alpha_to_coverage(bool on) { g_alpha_to_coverage = on; }
 bool alpha_to_coverage() { return g_alpha_to_coverage; }

@@ -135,6 +135,7 @@ uniform sampler2D u_nmap;
 uniform float u_bump;       // 0 = surface detail off
 uniform vec4 u_key;
 uniform int u_light_count;
+uniform int u_light_mask;   // bit i clear: light i does not reach this object (a wall is in the way)
 uniform vec4 u_light_pos[12];
 uniform vec4 u_light_col[12];
 uniform vec3 u_eye;
@@ -205,6 +206,7 @@ void main() {
             }
         }
         for (int i = 0; i < u_light_count; ++i) {
+            if (((u_light_mask >> i) & 1) == 0) continue;
             vec3 d = u_light_pos[i].xyz - v_world;
             float d2 = dot(d, d), r = u_light_pos[i].w;
             float falloff = clamp(1.0 - d2 / (r * r), 0.0, 1.0);
@@ -289,6 +291,14 @@ Mat4 rotation_x(float angle) {
     return {1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, 0, 0, 1};
 }
 
+// Half extents of a model-space box (half sizes `h`) after `m`, as a world axis-aligned box.
+Vec3 world_half_extent(const Mat4& m, const Vec3& h) {
+    Vec3 out{};
+    for (int row = 0; row < 3; ++row)
+        out[row] = std::fabs(m[row]) * h[0] + std::fabs(m[4 + row]) * h[1] + std::fabs(m[8 + row]) * h[2];
+    return out;
+}
+
 constexpr std::uint32_t kSpaceLevel = 0x0700001B;   // the level whose sky rotates (View_DrawSky)
 constexpr double kStarRotationPerTick = 1.0 / 1440; // radians per 60 Hz tick (2 sky draws per 30 Hz frame)
 
@@ -326,7 +336,7 @@ Mat4 Camera::view() const {
 }
 
 LevelRenderer::LevelRenderer(Level& level, const RenderOptions& initial) : options(initial), level_(level) {
-    if (const char* dir = std::getenv("NIGHTFIRE_TEXTURE_OVERRIDES"); dir && *dir) texture_override_dir_ = dir;
+    texture_override_dir_ = gl::texture_mod_dir();
     program_ = compile_program(kVertexShader, kFragmentShader);
     u_mvp_ = glGetUniformLocation(program_, "u_mvp");
     u_tint_ = glGetUniformLocation(program_, "u_tint");
@@ -342,6 +352,7 @@ LevelRenderer::LevelRenderer(Level& level, const RenderOptions& initial) : optio
     u_light_col_ = glGetUniformLocation(program_, "u_light_col");
     u_bump_ = glGetUniformLocation(program_, "u_bump");
     u_cutout_ = glGetUniformLocation(program_, "u_cutout");
+    u_light_mask_ = glGetUniformLocation(program_, "u_light_mask");
     u_key_ = glGetUniformLocation(program_, "u_key");
     glUseProgram(program_);
     glUniform1i(glGetUniformLocation(program_, "u_tex"), 0);
@@ -410,6 +421,8 @@ void LevelRenderer::classify_placements() {
         for (int k = 0; k < 3; ++k) lo[k] = gfx.bbox_min[k], hi[k] = gfx.bbox_max[k];
         Vec3 mid = transform_point(p.transform, (lo + hi) * 0.5f);
         Item item{&p, &mesh, mid};
+        item.box_center = mid;
+        item.half = world_half_extent(p.transform, (hi - lo) * 0.5f);
         reach = std::max(reach, length(mid) + length(hi - lo));
 
         if (inst.object_class() == kClassSky) {
@@ -514,6 +527,38 @@ void LevelRenderer::apply_material(const Material& m) {
     glUniform1f(u_aref_, float(m.alpha_ref));
 }
 
+// Which of the runtime lights reach an object, as the shader's bit mask (radiator bits are always set). A light
+// reaches it when the path to any of 15 points spread through its bounding box is clear: rooms are separate
+// objects, so a flash no longer lights the room on the far side of a wall. Large boxes are sampled inside
+// (their geometry is the shell), small props just outside their faces (their geometry is solid).
+int LevelRenderer::light_mask(const Vec3& centre, const Vec3& half) const {
+    int mask = ~0;
+    if (!light_path_clear_) return mask;
+    for (std::size_t i = 0; i < shadowed_lights_.size(); ++i) {
+        const WorldLight& light = shadowed_lights_[i];
+        Vec3 gap{};
+        for (int a = 0; a < 3; ++a) gap[a] = std::max(std::fabs(light.position[a] - centre[a]) - half[a], 0.0f);
+        bool reached = false;
+        if (dot(gap, gap) < light.radius * light.radius) {
+            Vec3 reach{};
+            for (int a = 0; a < 3; ++a) reach[a] = half[a] * (half[a] > 2.0f ? 0.65f : 1.15f) + (half[a] > 2.0f ? 0.0f : 0.1f);
+            reached = light_path_clear_(light.position, centre);
+            for (int k = 0; k < 6 && !reached; ++k) {
+                Vec3 target = centre;
+                target[k / 2] += (k & 1 ? -1.0f : 1.0f) * reach[k / 2];
+                reached = light_path_clear_(light.position, target);
+            }
+            for (int k = 0; k < 8 && !reached; ++k) {
+                const Vec3 target{centre[0] + (k & 1 ? -0.8f : 0.8f) * reach[0], centre[1] + (k & 2 ? -0.8f : 0.8f) * reach[1],
+                                  centre[2] + (k & 4 ? -0.8f : 0.8f) * reach[2]};
+                reached = light_path_clear_(light.position, target);
+            }
+        }
+        if (!reached) mask &= ~(1 << int(i));
+    }
+    return mask;
+}
+
 // Runtime lights first, then the nearest map radiators (detail only), 12 in all, uploaded once per draw call.
 void LevelRenderer::upload_lights(const Camera& cam) {
     constexpr std::size_t kMax = 12;
@@ -540,9 +585,13 @@ void LevelRenderer::upload_lights(const Camera& cam) {
             ++count;
         }
     };
-    add(nearest(lights_, 8), 1.0f);
+    const auto dynamic = nearest(lights_, 8);
+    add(dynamic, 1.0f);
+    shadowed_lights_.clear();
+    for (const WorldLight* l : dynamic) shadowed_lights_.push_back(*l);
     if (bump > 0.0f) add(nearest(radiators_, kMax - count), 0.0f);
     active_lights_ = int(count);
+    glUniform1i(u_light_mask_, ~0);
     glUniform3f(u_eye_, cam.eye[0], cam.eye[1], cam.eye[2]);
     if (active_lights_ > 0) {
         glUniform4fv(u_light_pos_, active_lights_, pos);
@@ -577,6 +626,7 @@ void LevelRenderer::draw_items(const std::vector<Item>& items, const Camera& cam
         Mat4 mvp = mul(vp, model);
         glUniformMatrix4fv(u_mvp_, 1, GL_FALSE, mvp.data());
         glUniformMatrix4fv(u_model_, 1, GL_FALSE, model.data());
+        if (!shadowed_lights_.empty()) glUniform1i(u_light_mask_, item.sky ? ~0 : light_mask(item.box_center, item.half));
         glUniform3f(u_tint_, item.tint[0], item.tint[1], item.tint[2]);
         glBindVertexArray(item.mesh->vao);
         for (const Batch& b : item.mesh->batches) {
@@ -689,7 +739,12 @@ void LevelRenderer::draw_objects(const Camera& cam, float aspect, const std::vec
         const Placement& p = placements[i];
         const Mesh& mesh = gpu_mesh(p.chunk, p.model);
         if (mesh.batches.empty()) continue;
+        const GfxMesh& gfx = level_.mesh(p.chunk, p.model);
+        Vec3 lo, hi;
+        for (int k = 0; k < 3; ++k) lo[k] = gfx.bbox_min[k], hi[k] = gfx.bbox_max[k];
         Item item{&p, &mesh, {p.transform[12], p.transform[13], p.transform[14]}};
+        item.box_center = transform_point(p.transform, (lo + hi) * 0.5f);
+        item.half = world_half_extent(p.transform, (hi - lo) * 0.5f);
         item.tint = objects[i].tint;
         items.push_back(item);
     }

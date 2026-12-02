@@ -444,9 +444,9 @@ void main() {
 SceneRenderer::SceneRenderer(const std::vector<SshFile>& shapes, std::string_view track,
                              const std::filesystem::path& game_dir)
     : level_shapes_(shapes), track_(track) {
-    if (const char* dir = std::getenv("NIGHTFIRE_TEXTURE_OVERRIDES"); dir && *dir)
-        texture_override_dir_ = dir;
-    else if (track == "uw_mis11" && !game_dir.empty())
+    if (!gl::texture_mod_dir().empty())
+        texture_override_dir_ = gl::texture_mod_dir();
+    else if (track == "uw_mis11" && !game_dir.empty())   // tools that never set a mod folder (nfdrive)
         texture_override_dir_ = game_dir / "texture-overrides";
     program_ = compile_program(kVertexShader, kFragmentShader);
     u_mvp_ = glGetUniformLocation(program_, "u_mvp");

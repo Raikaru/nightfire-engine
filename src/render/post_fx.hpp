@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <span>
 #include <vector>
 
 #include "render/gl.hpp"
@@ -47,7 +49,12 @@ public:
     // Screen-space ambient occlusion from the depth drawn so far, multiplied into the scene colour.
     // Call after the world is drawn and before the depth buffer is cleared for the viewmodel.
     // `fovy`/`near_plane`/`far_plane` are those of the projection the view was drawn with.
-    void ambient_occlusion(const Rect& view, float fovy, float near_plane, float far_plane);
+    // `occluders`: spheres in VIEW space (xyz centre, w radius) standing in for characters, which are drawn
+    // after this pass; each darkens the world around it analytically, giving soft contact shadows under feet.
+    // At most kMaxOccluders are used.
+    static constexpr std::size_t kMaxOccluders = 32;
+    void ambient_occlusion(const Rect& view, float fovy, float near_plane, float far_plane,
+                           std::span<const std::array<float, 4>> occluders = {});
     // Resolves, blooms and tone-maps `view` into the framebuffer that was bound at begin(), and rebinds it.
     void end(const Rect& view);
 

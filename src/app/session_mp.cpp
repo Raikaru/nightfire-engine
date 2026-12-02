@@ -244,6 +244,7 @@ struct MpSession::Impl {
         }
 
         gl::set_texture_filtering(user_config.use_texture_filtering());
+        gl::set_texture_mod_dir(user_config.texture_mods ? std::filesystem::path(ctx.gamedir) / "texture-overrides" : std::filesystem::path());
         renderer = std::make_unique<LevelRenderer>(*level);
         renderer->set_level(level_id);
         if (user_config.use_enhanced_lighting()) postfx = std::make_unique<PostFx>(window.msaa_samples());
@@ -252,6 +253,11 @@ struct MpSession::Impl {
             for (const MapLight& l : bank->lights())
                 radiators.push_back({l.position, l.radius, {l.color[0], l.color[1], l.color[2]}});
             renderer->set_radiators(std::move(radiators));
+            // Walls stop muzzle flashes and explosions (see LevelRenderer::light_mask).
+            if (postfx)
+                renderer->set_light_occlusion([this](const Vec3& from, const Vec3& to) {
+                    return world->collision().line_of_sight(from, to, pick::kIgnoreGhost);
+                });
         }
         weather = std::make_unique<WeatherRenderer>(*level);
         weather->set_level(level_id);
@@ -554,6 +560,7 @@ struct MpSession::Impl {
                 postfx->settings.ambient_occlusion = user_config.ambient_occlusion;
                 postfx->settings.fxaa = user_config.fxaa;
                 gl::set_alpha_to_coverage(window.msaa_samples() > 0);
+                gl::set_enhanced_pass(true);
                 postfx->begin(width, height);
             }
             glViewport(r.x, gl_y, r.w, r.h);
@@ -569,7 +576,31 @@ struct MpSession::Impl {
             if (!tank_draws.empty()) renderer->draw_objects(cam, r.aspect(), tank_draws);
             const Mat4 world_projection = renderer->view_projection(cam, r.aspect());
             // World only: low-poly characters facet under depth-derived AO, so they are drawn after it.
-            if (postfx) postfx->ambient_occlusion({r.x, gl_y, r.w, r.h}, cam.fovy, renderer->near_plane(), renderer->far_plane());
+            if (postfx) {
+                // Characters are drawn after the AO pass; two spheres each (feet, torso) shade the ground under them.
+                std::vector<std::array<float, 4>> occluders;
+                const Mat4 view = cam.view();
+                const auto stand_in = [&](const Vec3& feet) {
+                    if (length(feet - cam.eye) > 40.0f || occluders.size() + 2 > PostFx::kMaxOccluders) return;
+                    for (const auto& [height, radius] : {std::pair{0.24f, 0.30f}, std::pair{0.95f, 0.46f}}) {
+                        const Vec3 p = transform_point(view, feet + Vec3{0, height, 0});
+                        occluders.push_back({p[0], p[1], p[2], radius});
+                    }
+                };
+                if (drone_renderer && bot_match)
+                    for (const auto& dp : bot_match->drones().drones()) {
+                        if (!dp->character || dp->hidden) continue;
+                        const auto pose = drone_renderer->interpolated_pose(*dp, interpolation);
+                        stand_in(pose.origin - Vec3{0, dp->stand_height, 0});
+                    }
+                for (int j = 0; j < int(session->arena().settings().slot_count); ++j) {
+                    if (j == i || !network_body_visible[std::size_t(j)] || !bodies[std::size_t(j)]) continue;
+                    const Player* remote = world->player(j);
+                    if (remote && remote->alive()) stand_in(remote->pos - Vec3{0, 1.03f, 0});
+                }
+                postfx->ambient_occlusion({r.x, gl_y, r.w, r.h}, cam.fovy, renderer->near_plane(), renderer->far_plane(),
+                                          occluders);
+            }
             if (weather && weather->active()) weather->draw(cam, world_projection);
             // Bots, remote players, then effects and the viewer's own gun.
             if (drone_renderer && bot_match)
@@ -610,6 +641,7 @@ struct MpSession::Impl {
                 if (vm.muzzle_flash > 0.0f && muzzle != Vec3{0, 0, 0}) effects->muzzle_flash(muzzle, def, i);
             }
             gl::set_alpha_to_coverage(false);
+            gl::set_enhanced_pass(false);
             if (postfx) postfx->end({r.x, gl_y, r.w, r.h});
             glEnable(GL_DEPTH_TEST);
             glDisable(GL_BLEND);

@@ -56,6 +56,7 @@ struct AppConfig {
     int texture_filtering = 8;      // 0 original (no mipmaps), 1 trilinear, 2..16 anisotropic; applies at level load
     // --lighting original also restores the original texture filtering, for comparisons with the PS2 picture.
     int use_texture_filtering() const { return lighting_override == 0 ? 0 : texture_filtering; }
+    bool texture_mods = true;       // load PNGs from <game data>/texture-overrides (README "Texture mods")
     bool enhanced_lighting = true;  // PostFx: float scene target, bloom and highlight roll-off (off = the PS2 picture)
     bool ambient_occlusion = true;  // screen-space contact shadows; needs enhanced_lighting
     bool fxaa = true;               // post-process edge smoothing; needs enhanced_lighting

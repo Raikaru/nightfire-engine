@@ -2,6 +2,8 @@
 
 #include <SDL3/SDL_opengl.h>
 
+#include <filesystem>
+
 namespace nf::gl {
 
 // OpenGL 3.3 core entry points beyond GL 1.1, resolved through SDL after context creation.
@@ -53,9 +55,20 @@ int texture_filtering();
 // driving tracks always had one).
 void filter_bound_texture(bool always_mipmapped);
 
+// Texture mod folder: replacement and material-map PNGs looked up by the level and driving renderers
+// (file naming: README "Texture mods"). The NIGHTFIRE_TEXTURE_OVERRIDES environment variable, when set,
+// always wins; otherwise it is whatever the app set (normally <game data>/texture-overrides), or empty.
+void set_texture_mod_dir(const std::filesystem::path& dir);
+const std::filesystem::path& texture_mod_dir();
+
 // Alpha-to-coverage for cut-out textures (foliage, fences, hair): set while the 3D scene is drawn into a
 // multisampled target, so their edges get MSAA like polygon edges do. Renderers read it per batch.
 void set_alpha_to_coverage(bool on);
 bool alpha_to_coverage();
+
+// True while the 3D scene is drawn through PostFx (enhanced lighting): renderers switch to their
+// per-pixel paths. False reproduces the original's per-vertex results exactly.
+void set_enhanced_pass(bool on);
+bool enhanced_pass();
 
 }  // namespace nf::gl

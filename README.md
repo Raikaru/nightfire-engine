@@ -91,6 +91,22 @@ Windows: `%APPDATA%\Nightfire\nightfire.cfg`; macOS: `~/Library/Application Supp
 
 Formats: `docs/formats.md`.
 
+## Texture mods
+
+PNG files in `<gamedir>/texture-overrides/` replace or extend the disc's textures (Graphics > Texture Mods;
+the `NIGHTFIRE_TEXTURE_OVERRIDES` environment variable points at a different folder). Files are picked up when
+a level loads.
+
+- On-foot levels, by map chunk hash and texture index (`nfdump <gamedir> maps` lists the chunk hashes):
+  - `<hash>-<index>.png`: colour, exactly twice the original width and height.
+  - `<hash>-<index>-n.png`: tangent-space normal map (OpenGL convention, green up), any size. Without one, a
+    normal map is generated from the colour texture.
+  - `<hash>-<index>-s.png`: greyscale specular mask for that normal map, any size.
+- Driving missions, by track and 4-character shape name: `<track>-<shape>.png` (for example
+  `uw_mis11-rw01.png`), two or four times the original size.
+
+Normal and specular maps need Graphics > Lighting: Enhanced and Surface Detail: On.
+
 ## Status
 
 - Loads every level `.bin`: textures (4/8bpp CLUT), PS2 VIF meshes, collision meshes (BVH + quantised

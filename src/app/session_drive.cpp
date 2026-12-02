@@ -340,6 +340,7 @@ struct DriveSessionApp::Impl {
         mission = std::make_unique<driving_app::Mission>(*level, car_name, alpine,
             checkpoint.value_or(driving_app::DrivingCheckpoint::Garage), config.difficulty);
         gl::set_texture_filtering(config.use_texture_filtering());
+        gl::set_texture_mod_dir(config.texture_mods ? std::filesystem::path(ctx.gamedir) / "texture-overrides" : std::filesystem::path());
         renderer = std::make_unique<driving_app::SceneRenderer>(level->shapes(), desc->track, ctx.gamedir);
         renderer->set_fog(level->fog_colour(), level->fog_start(), level->fog_end());
         renderer->set_ambient(level->ambient());
