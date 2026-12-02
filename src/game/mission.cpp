@@ -343,7 +343,7 @@ void MissionSystem::update_moving_geometry(World& world) {
         }
         for (const auto& blocker : objects_->dynamic_blockers()) {
             const auto& p = level_.placements()[blocker.placement];
-            moving_geometry_->add_model(level_, blocker.placement, p.chunk, p.model, p.transform);
+            moving_geometry_->add_model(level_, blocker.placement, p.chunk, p.model, blocker.pose.value_or(p.transform));
         }
     }
     for (const auto& blocker : objects_->dynamic_blockers())

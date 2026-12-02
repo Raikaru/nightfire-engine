@@ -159,6 +159,7 @@ public:
         bool reversible;
         bool visible;
         bool removed = false;
+        std::optional<Mat4> pose;
     };
 
     SpObjects(Level& level, std::uint32_t level_id, sp::SwitchChannels& channels, int difficulty = 2);
@@ -326,6 +327,9 @@ public:
         bool precise_hits = false;
         bool mounted_laser_gate = false;
         float laser_scorch = 0;
+        float signal_frames = 0;
+        float blast_radius = 0;
+        std::uint8_t blast_power = 0;
     };
     const std::vector<Breakable>& breakables() const { return breakables_; }
 
@@ -420,7 +424,7 @@ private:
     bool touch_test(std::size_t placement, const Toucher& t) const;
     bool use_door(DoorObject& d, const Vec3& from);  // `Door_Activate` toggle/deny for one use edge
     void set_door_target(DoorObject& door, bool open, const Vec3& from);
-    void smash(Breakable& b);
+    void smash(Breakable& b, WeaponSystem* weapons = nullptr);
     bool use_switch(Switch& sw);   // switch toggle / lock-out set for one use edge
     void tick_switches(const std::vector<Toucher>& touchers, const std::vector<bool>& use_pressed);
     void tick_damage(const std::vector<Toucher>& touchers, const WeaponEvents& weapon_events, float dt_frames,

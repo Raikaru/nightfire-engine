@@ -40,6 +40,14 @@ float dist2(const std::array<float, 3>& a, const std::array<float, 3>& b) {
 
 // Volume classes for the touch tests (model collision at the static transform; exits
 // (232) and movies (244) carry authored box volumes like the other triggers).
+constexpr std::uint32_t kCountdownBase = 0x07000014;
+constexpr std::uint16_t kControlCenterEntered = 8;
+constexpr std::uint16_t kReturnToCorridor = 12;
+constexpr std::uint16_t kControlCenterSealed = 72;
+constexpr std::uint16_t kControlCenterReleased = 133;
+constexpr std::uint16_t kGeneratorPowerCut = 140;
+constexpr std::uint16_t kGeneratorConsole = 160;
+
 constexpr std::uint16_t kOfficeLaserTest = 0x37;
 constexpr std::uint16_t kExecutiveLaserTest = 0x3b;
 constexpr std::uint32_t kOfficeLaserConsoleScript = 0x06000667;
@@ -105,7 +113,18 @@ void SpObjects::build() {
         switch (cls) {
         case 0x3b: {  // DynamicObject_Create / Update
             const auto show = uparam16(s, 0);
-            dynamic_blockers_.push_back({i, show, uparam16(s, 1), uparam(s, 3) != 0, show == 0});
+            DynamicBlocker blocker{i, show, uparam16(s, 1), uparam(s, 3) != 0, show == 0, false, {}};
+            const auto& model = level_.chunks()[p.chunk].chunk.models[p.model];
+            if (level_id_ == kCountdownBase && model.name.starts_with("CONSOLE_Electricity_")) {
+                // The screen polygons face local -Z. Match the retail console
+                // visible from the Action trigger side for all three states.
+                blocker.pose = p.transform;
+                for (std::size_t axis = 0; axis < 3; ++axis) {
+                    (*blocker.pose)[axis] *= -1;
+                    (*blocker.pose)[8 + axis] *= -1;
+                }
+            }
+            dynamic_blockers_.push_back(blocker);
             break;
         }
         case 219: {  // Door_Create: p0 flags, p1 group, p2 unlock, p3 lock, p5/6/7 sounds
@@ -171,6 +190,12 @@ void SpObjects::build() {
                 t.disable_channel = uparam16(s, cls == 234 ? 7 : 6);
                 t.gate_channel = 0;
             }
+            if (level_id_ == kCountdownBase && t.out_channel == kGeneratorConsole && (t.touch_mask & 4)) {
+                t.type = 1;
+                t.gate_channel = kGeneratorPowerCut;
+            }
+            if (level_id_ == kCountdownBase && t.out_channel == kReturnToCorridor && t.type == 2)
+                transient_channels_[kReturnToCorridor] = true;
             if (level_id_ == 0x0700000b && t.out_channel == 53 && (t.touch_mask & 4))
                 t.gate_channel = 79;
             if (phoenix_office && t.out_channel == 73 && (t.touch_mask & 4))
@@ -294,6 +319,22 @@ void SpObjects::build() {
             b.center = placement_pos(i);
             const auto& models = level_.chunks()[p.chunk].chunk.models;
             b.precise_hits = !models[p.model].collision.empty();
+            // Destroy_Smash starts the blast immediately and only publishes p0
+            // after the countdown in p6. Preserve the generator room's cascade.
+            const auto instance = p.instance;
+            const bool control_center_prop = (instance >= 387 && instance <= 388) ||
+                (instance >= 400 && instance <= 404) || instance == 787 ||
+                (instance >= 826 && instance <= 828) || (instance >= 1009 && instance <= 1011);
+            if (level_id_ == kCountdownBase && control_center_prop) {
+                b.sound = 0;  // p4 is a filter mask for this class.
+                b.signal_frames = float(uparam(s, 6)) * FrameTiming::kReferenceHz;
+                b.blast_radius = float(uparam(s, 5)) * .01f;
+                b.blast_power = std::uint8_t(uparam(s, 2));
+                if (models[p.model].linked_lod >= 0) {
+                    const auto& mesh = level_.mesh(p.chunk, p.model);
+                    b.center = transform_point(p.transform, (mesh.bbox_min + mesh.bbox_max) * .5f);
+                }
+            }
             const auto replacement = models[p.model].linked_lod;
             if (replacement >= 0 && std::size_t(replacement) < models.size() && std::size_t(replacement) != p.model) {
                 b.damaged_model = std::size_t(replacement);
@@ -949,6 +990,9 @@ void SpObjects::update_script_entities(const std::vector<ScriptEntity>& ents) {
 }
 
 bool SpObjects::door_locked(const DoorObject& d) const {
+    if (level_id_ == kCountdownBase && d.lock_channel == kControlCenterReleased)
+        return (channels_.on(kControlCenterEntered) || channels_.on(kControlCenterSealed)) &&
+            !channels_.on(kControlCenterReleased);
     return d.fixed_closed || (d.lock_channel != 0 && channels_.on(d.lock_channel) != d.lock_requires_signal);
 }
 
@@ -1451,10 +1495,20 @@ bool SpObjects::any_door_open() const {
     return false;
 }
 
-void SpObjects::smash(Breakable& b) {
+void SpObjects::smash(Breakable& b, WeaponSystem* weapons) {
     b.broken = true;
-    channels_.set(b.out_channel, true);
+    if (b.signal_frames <= 0) channels_.set(b.out_channel, true);
     if (b.sound != 0 && b.sound != 0xFFFF) sounds_.push_back({b.sound, b.center, true});
+    if (weapons && b.blast_power != 0) {
+        WeaponDef blast;
+        blast.blast_radius = b.blast_radius;
+        blast.damage = float(b.blast_power) * 10.0f;
+        constexpr std::uint32_t kSmallBlast = 0x06000027;
+        constexpr std::uint32_t kElectricalBlast = 0x0600004f;
+        constexpr std::uint32_t kLargeBlast = 0x06000052;
+        const auto script = b.blast_power == 1 ? kSmallBlast : b.blast_power == 2 ? kElectricalBlast : kLargeBlast;
+        weapons->explode_at(b.center, blast, -1, 1.0f, script);
+    }
 }
 
 void SpObjects::break_near(const std::array<float, 3>& pos) {
@@ -1665,7 +1719,13 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
                     break;
                 }
             }
-            if (d.lock_requires_signal) {
+            if (level_id_ == kCountdownBase && d.lock_channel == kControlCenterReleased &&
+                (channels_.on(kControlCenterEntered) || channels_.on(kControlCenterSealed))) {
+                // Kiko seals both leaves. The last generator failure opens the
+                // exit automatically, even if Bond is still across the room.
+                d.opening = !door_locked(d);
+                if (d.opening) d.idle_frames = 0;
+            } else if (d.lock_requires_signal) {
                 if (door_locked(d)) d.opening = false;
                 else {
                     d.locked_shown = false;
@@ -1818,7 +1878,10 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
             const bool ss = t.value != 0 || t.rate != 0;
             bool out = touch;
             if (ss && t.value != 0 && channels_.on(int(t.value))) out = true;
-            if (out && t.out_channel != 0) channels_.set(int(t.out_channel), true);
+            // Bond crosses this plate on the way in, then again on the way out.
+            // The sequenced mux needs a fresh edge after the power feeds are cut.
+            const bool return_plate = level_id_ == kCountdownBase && t.out_channel == kReturnToCorridor;
+            if (t.out_channel != 0 && (out || return_plate)) channels_.set(int(t.out_channel), out);
             if (ss && out && !was && t.rate != 0) {
                 const auto pp = placement_pos(t.placement);
                 sounds_.push_back({std::uint32_t(t.rate), pp, true});
@@ -1934,7 +1997,8 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
             blocker.removed = hide && !blocker.reversible;
             blocker.visible = !hide;
         }
-        if (!blocker.visible) hides_.push_back(blocker.placement);
+        if (!blocker.visible || blocker.pose) hides_.push_back(blocker.placement);
+        if (blocker.visible && blocker.pose) draws_.push_back({blocker.placement, *blocker.pose});
     }
     tick_damage(touchers, weapon_events, dt_frames, weapons, hurt, world, moving);
 }
@@ -2138,10 +2202,16 @@ void SpObjects::tick_damage(const std::vector<Toucher>& touchers, const WeaponEv
     }
     // Breakables from bullets and blasts (`Break_Kill` / `Destroy_Smash` essence).
     for (Breakable& b : breakables_) {
-        if (b.broken) continue;
+        if (b.broken) {
+            if (b.signal_frames > 0) {
+                b.signal_frames -= dt_frames;
+                if (b.signal_frames <= 0) channels_.set(b.out_channel, true);
+            }
+            continue;
+        }
         if (b.gate != 0) {  // Destroy: smash when the gate channel is set
             if (channels_.on(int(b.gate))) {
-                smash(b);
+                smash(b, weapons);
             } else if (b.mounted_laser_gate && weapons) {
                 constexpr int laser = 103;
                 b.laser_scorch = std::max(0.0f, b.laser_scorch - dt_frames / 127.0f);
