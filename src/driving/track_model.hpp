@@ -18,6 +18,8 @@ struct MeshVertex {
     float pos[3];
     float uv[2];
     std::uint32_t rgba;  // vertex colour, 0xFF = 1.0 per channel
+    float sun = 1.0f;    // 0..1 share of surface sunlight reaching it (underwater caustics); 1 = open water
+    float normal[3] = {0, 0, 0};  // smooth shading normal for reflective finishes; zero = use the face normal
 };
 
 enum class VehicleFinish { Matte, Paint, Glass };

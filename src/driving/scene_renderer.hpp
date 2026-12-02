@@ -20,6 +20,11 @@ struct Projectile;
 // Driving world coordinates are +X right, +Y up, +Z forward. Keep that screen
 // orientation while projecting points in front of the camera to negative view Z.
 Mat4 drive_view_matrix(const Vec3& eye, const Vec3& target, const Vec3& up);
+// Shapes that are a level water surface. Waterfalls (wtr1, wtr2, wfsp, ...), spray and glass are not: they stay
+// the authored translucent sheets.
+bool is_water_surface(std::string_view shape);
+// Fills MeshVertex::normal for the mesh's Paint / Glass batches (see the definition).
+void smooth_vehicle_normals(SceneMesh& mesh);
 
 // Draws SceneMesh batches with textures taken from a shape pool (`.ssh` files). Meshes are uploaded once;
 // each draw call supplies its own model-view-projection matrix.
@@ -45,6 +50,13 @@ public:
                          const Vec3& up, std::span<const Vec3> water_lamps = {}) const;
     void set_fog(const Vec3& color, float start, float end);
     void set_guided_camera(bool enabled) const;
+    // Animation clock for surface water (rivers, pools, the sea plane).
+    void set_time(float seconds) const;
+    // Enhanced lighting on: surface water gets its animated, mostly opaque shading (off = the authored sheets).
+    void set_enhanced(bool on);
+    // Underwater sunlight for caustics: `world` carries its share per vertex (MeshVertex::sun); everything
+    // else drawn (the sub, gates, wrecks, mines) uses `object_share`, sampled where the player is.
+    void set_sun_exposure(Handle world, float object_share) { sun_world_ = world, object_sun_ = object_share; }
     // Global diffuse tint (AmbientSky{World} of the level's Lighting tuning).
     void set_ambient(const Vec3& color);
     void set_key_light(const Vec3& direction, const Vec3& colour);
@@ -64,6 +76,7 @@ private:
     struct GpuBatch {
         GLuint vao, vbo, ebo; GLsizei count; GLuint texture;
         bool alpha_test, translucent, fogged, sand, sensor_laser;
+        bool water_surface = false;   // river / pool / sea: drawn with the animated surface-water shading
         int sky_motion = 0;
         VehicleFinish finish = VehicleFinish::Matte;
         Vec3 reflection_normal{};
@@ -83,7 +96,10 @@ private:
     std::array<Handle, 2> projectile_meshes_{};
     std::map<std::pair<const SshFile*, std::size_t>, GLuint> textures_;
     GLuint program_ = 0, white_ = 0;
-    bool lighting_ = false;
+    bool lighting_ = false, enhanced_ = false;
+    std::optional<Handle> sun_world_;
+    float object_sun_ = 1.0f;
+    GLint u_sun_ = -1, u_gloss_ = -1;
     Handle lamp_glow_{};
     GLint u_mvp_ = -1, u_fog_color_ = -1, u_fog_range_ = -1, u_ambient_ = -1, u_fogged_ = -1;
     GLint u_sky_pass_ = -1, u_sky_time_ = -1, u_sky_motion_ = -1, u_island_daylight_ = -1;
@@ -108,7 +124,7 @@ private:
     int reflection_face_ = 6;
     bool reflection_ready_ = false;
     Vec3 reflection_origin_{};
-    GLint u_guided_camera_ = -1;
+    GLint u_guided_camera_ = -1, u_cutout_ = -1, u_surface_water_ = -1, u_time_ = -1;
     Handle underwater_beam_{};
     std::array<TrackLamp, kStreetLampLimit> street_lamps_{};
     std::size_t street_lamp_count_ = 0;

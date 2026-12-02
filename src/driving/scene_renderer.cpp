@@ -3,6 +3,9 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <vector>
+#include <map>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -108,16 +111,22 @@ const char* kVertexShader = R"(#version 330 core
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec2 a_uv;
 layout(location = 2) in vec4 a_rgba;
+layout(location = 3) in float a_sun;
+layout(location = 4) in vec3 a_normal;
 uniform mat4 u_mvp;
 uniform mat4 u_model;
 uniform float u_underlay_near;
 out vec2 v_uv;
+out float v_sun;
+out vec3 v_normal;
 out vec4 v_color;
 out float v_depth;
 out vec3 v_world;
 void main() {
     v_uv = a_uv;
     v_color = a_rgba;
+    v_sun = a_sun;
+    v_normal = mat3(u_model) * a_normal;
     v_world = (u_model * vec4(a_pos, 1.0)).xyz;
     gl_Position = u_mvp * vec4(a_pos, 1.0);
     v_depth = gl_Position.w;
@@ -134,6 +143,10 @@ in vec2 v_uv;
 in vec4 v_color;
 in float v_depth;
 in vec3 v_world;
+in float v_sun;
+in vec3 v_normal;
+uniform float u_sun;          // sunlight share for moving objects (the world carries it per vertex)
+uniform float u_gloss;        // vehicle reflection strength: 1 = the island truck's original finish
 uniform sampler2D u_tex;
 uniform vec3 u_fog_color;
 uniform vec4 u_fog_range;
@@ -170,6 +183,9 @@ uniform bool u_reflection_ready;
 uniform samplerCube u_reflection_cube;
 uniform float u_vehicle_damage;
 uniform vec3 u_glass_normal;
+uniform bool u_cutout;        // alpha-to-coverage batch: o_color.a is the edge coverage
+uniform bool u_surface_water; // river, pool or sea surface batch (see is_water_surface)
+uniform float u_time;         // seconds, for surface water
 uniform int u_searchlight_count;
 uniform vec4 u_searchlight_origins[3]; // xyz origin, w reach
 uniform vec4 u_searchlight_axes[3];    // xyz direction, w far-end radius
@@ -177,6 +193,26 @@ out vec4 o_color;
 vec3 camera_colour(vec3 rgb) {
     if (!u_guided_camera) return rgb;
     return vec3(rgb.r * 1.08 + 0.027, rgb.g * 0.10, rgb.b * 0.14);
+}
+// Underwater caustics. The surface is a sum of travelling sine waves h(p, t); light refracted through it
+// lands at p + D * grad(h), so brightness is 1 / |det(I + D * Hessian(h))|: bright filaments where the
+// mapping folds. Analytic, so it needs no texture and never repeats visibly.
+float caustics(vec2 p, float t) {
+    const int kWaves = 7;
+    const vec3 waves[kWaves] = vec3[kWaves](   // xy: wave vector (rad / m), z: angular speed
+        vec3(0.31, 0.11, 0.9), vec3(-0.17, 0.29, 1.1), vec3(0.09, -0.36, 0.8), vec3(-0.41, -0.23, 1.3),
+        vec3(0.52, 0.47, 1.7), vec3(-0.63, 0.38, 1.9), vec3(0.22, -0.71, 2.2));
+    float hxx = 0.0, hyy = 0.0, hxy = 0.0;
+    for (int i = 0; i < kWaves; ++i) {
+        vec2 k = waves[i].xy;
+        float s = sin(dot(k, p) + waves[i].z * t + float(i) * 1.7) / (0.35 + dot(k, k));   // amplitude ~ 1 / k^2
+        hxx -= k.x * k.x * s;
+        hyy -= k.y * k.y * s;
+        hxy -= k.x * k.y * s;
+    }
+    const float kFocus = 1.9;
+    float det = (1.0 + kFocus * hxx) * (1.0 + kFocus * hyy) - kFocus * kFocus * hxy * hxy;
+    return min(1.0 / (abs(det) + 0.22), 3.5);
 }
 void main() {
     if (u_lamp_glow) {
@@ -233,7 +269,11 @@ void main() {
         o_color = vec4(camera_colour(vec3(1.0, 0.065, 0.04)), clamp(3.5 * t.a * t.r, 0.0, 0.85) * visibility);
         return;
     }
-    if (t.a < u_alpha_ref) discard;
+    float coverage = t.a;
+    if (u_cutout) {
+        coverage = clamp((t.a - u_alpha_ref) / max(fwidth(t.a), 0.0001) + 0.5, 0.0, 1.0);
+        if (coverage <= 0.0) discard;
+    } else if (t.a < u_alpha_ref) discard;
     if (u_searchlight_beam) {
         float across = abs(2.0 * v_uv.x - 1.0);
         float edge = 1.0 - smoothstep(0.10, 0.99, across);
@@ -256,25 +296,22 @@ void main() {
             vec2 surface = v_world.xz - v_world.y * u_key_dir.xz / max(u_key_dir.y, 0.2);
             vec2 projected = vec2(dot(surface, u_water_axis.xy),
                                   dot(surface, vec2(-u_water_axis.y, u_water_axis.x)));
+            // The stock scrolling water textures only jitter the pattern a little so nearby rock and sand
+            // do not shimmer in lockstep.
             vec2 uv0 = projected * u_water_layers[0].xy + u_water_time * u_water_layers[0].zw;
             vec2 uv1 = -projected.yx * u_water_layers[1].xy + u_water_time * u_water_layers[1].zw;
-            float pattern0 = texture(u_water_texture0, uv0).g;
-            float pattern1 = texture(u_water_texture1, uv1).g;
-            // The PS2 advances CausticControl.w by 0.014 per 60 Hz tick.
-            // The broad moving pools in the stock footage are strongest on
-            // sand. Scrolling stock textures break up the interference bands.
-            float phase = u_water_time * (0.014 * 60.0);
-            float wave0 = sin(dot(projected, vec2(0.14, 0.10)) + phase + 0.9 * pattern0);
-            float wave1 = sin(dot(projected, vec2(-0.08, 0.17)) - phase * 0.71 + 0.7 * pattern1);
-            float bands = 0.5 + 0.28 * wave0 + 0.21 * wave1;
-            float pools = smoothstep(0.37, 0.82, bands + 0.16 * (pattern0 - pattern1));
+            vec2 jitter = vec2(texture(u_water_texture0, uv0).g, texture(u_water_texture1, uv1).g) - 0.5;
+            float focus = caustics(projected * 0.55 + jitter * 0.9, u_water_time);
             // Preserve baked surface colours. Only the animated term depends
             // on orientation, with some scattered light left on steep faces.
             vec3 normal = cross(dFdx(v_world), dFdy(v_world));
             float facing = abs(dot(normal, u_key_dir)) * inversesqrt(max(dot(normal, normal), 1e-20));
-            float response = sand ? mix(0.63, 1.0, facing) : mix(0.22, 0.63, facing);
-            float scatter = mix(0.27, 1.0, smoothstep(-185.0, -18.0, v_world.y));
-            lighting += vec3(0.30, 0.40, 0.37) * (pools - 0.40) * response * scatter;
+            float response = sand ? mix(0.55, 1.0, facing) : mix(0.18, 0.75, facing);
+            // Sunlight thins out with depth, and the pattern is lost in the murk at a distance.
+            float scatter = mix(0.30, 1.0, smoothstep(-185.0, -18.0, v_world.y));
+            float clarity = 1.0 - smoothstep(0.45 * u_fog_range.y, 0.95 * u_fog_range.y, length(v_world - u_eye));
+            // Caves and overhangs: no surface light reaches them (baked per vertex, see bake_sun_exposure).
+            lighting += vec3(0.42, 0.56, 0.50) * (focus - 0.85) * (0.42 * response * scatter * clarity * v_sun * u_sun);
         }
         for (int i = 0; i < u_searchlight_count; ++i) {
             vec3 displacement = v_world - u_searchlight_origins[i].xyz;
@@ -339,25 +376,52 @@ void main() {
         }
     }
     vec3 lit = t.rgb * lighting;
+    float alpha = u_cutout ? coverage : t.a;
+    if (u_surface_water) {
+        // Two crossing, drifting layers of the surface's own texture stand in for waves; the authored
+        // alpha would leave the bed (or the terrain under the sea) showing through almost untouched.
+        vec4 swell = texture(u_tex, v_uv + u_time * vec2(-0.011, 0.016));
+        vec4 ripple = texture(u_tex, v_uv * 1.7 + u_time * vec2(0.008, -0.009));
+        vec3 body = (swell.rgb * 0.62 + ripple.rgb * 0.38) * v_color.rgb * lighting;
+        vec3 eye = normalize(u_eye - v_world);
+        vec3 n = normalize(vec3((swell.g - ripple.g) * 0.55, 1.0, (swell.r - ripple.b) * 0.55));
+        float fresnel = pow(1.0 - clamp(dot(eye, n), 0.0, 1.0), 3.0);
+        lit = mix(body * vec3(0.78, 0.90, 0.96), u_fog_color, 0.10 + 0.45 * fresnel);
+        if (dot(u_key_colour, u_key_colour) > 0.0)
+            lit += u_key_colour * (0.55 * pow(max(dot(reflect(-eye, n), normalize(u_key_dir)), 0.0), 90.0));
+        alpha = max(t.a, mix(0.80, 0.97, fresnel));
+    }
     if (u_vehicle_finish != 0) {
         vec3 eye = normalize(u_eye - v_world);
         bool glass = u_vehicle_finish == 2;
-        vec3 n = normalize(glass ? u_glass_normal : cross(dFdx(v_world), dFdy(v_world)));
+        // Under water the surroundings are a bright, even blue: full-strength reflections wash the hull out.
+        float gloss = u_water ? 0.7 * u_gloss : u_gloss;
+        // Island truck panes carry one authored normal each; other cars' glass uses the surface itself.
+        bool pane = glass && dot(u_glass_normal, u_glass_normal) > 0.0;
+        // Smooth normals (smooth_vehicle_normals) make a reflection flow across a panel; the face normal
+        // would give every triangle its own flat patch of sky.
+        bool smooth_normal = dot(v_normal, v_normal) > 0.25;
+        vec3 n = normalize(pane ? u_glass_normal : smooth_normal ? v_normal : cross(dFdx(v_world), dFdy(v_world)));
         n = faceforward(n, -eye, n);
         vec3 mirror = reflect(-eye, n);
         float fresnel = pow(1.0 - clamp(dot(eye, n), 0.0, 1.0), 4.0);
         vec3 reflected = u_reflection_ready
-            ? textureLod(u_reflection_cube, mirror, glass ? 1.2 : 2.7).rgb
+            ? textureLod(u_reflection_cube, mirror, max((glass ? 1.2 : 2.7) - 1.5 * (u_gloss - 1.0), 0.0)).rgb   // glossier = sharper
             : vec3(0.15, 0.19, 0.21);
-        float sun = pow(max(dot(mirror, normalize(u_key_dir)), 0.0), glass ? 42.0 : 22.0);
-        if (glass) {
+        float sun = dot(u_key_colour, u_key_colour) > 0.0
+            ? pow(max(dot(mirror, normalize(u_key_dir)), 0.0), glass ? 42.0 : 22.0) : 0.0;
+        if (glass && !pane) {
+            lit = mix(lit, reflected * vec3(0.82, 0.92, 0.98), min((0.22 + 0.45 * fresnel) * gloss, 0.92));
+            alpha = max(alpha, 0.35 + 0.5 * fresnel);
+        } else if (glass) {
+            alpha = 1.0;
             float cracks = smoothstep(0.53, 0.68, u_vehicle_damage);
             vec3 tint = mix(vec3(0.106, 0.13, 0.106) * lighting, lit, cracks);
-            lit = mix(tint, reflected * vec3(0.82, 0.92, 0.98), (0.30 + 0.35 * fresnel) * (1.0 - 0.55 * cracks));
+            lit = mix(tint, reflected * vec3(0.82, 0.92, 0.98), min((0.30 + 0.35 * fresnel) * gloss, 0.92) * (1.0 - 0.55 * cracks));
         } else {
-            lit += reflected * (0.14 + 0.23 * fresnel);
+            lit += reflected * ((0.14 + 0.23 * fresnel) * gloss);
         }
-        lit += u_key_colour * sun * (glass ? 0.12 : 0.28);
+        lit += u_key_colour * sun * ((glass ? 0.12 : 0.28) * gloss);
     }
     if (u_light_enabled) lit /= 1.0 + max(lit - 0.82, 0.0) * 0.8;
     float distance = u_water ? length(v_world - u_eye) : v_depth;
@@ -371,7 +435,7 @@ void main() {
         if (coverage <= threshold) discard;
     }
     f = mix(1.0, f, u_fogged);
-    o_color = vec4(camera_colour(mix(u_fog_color, lit, f)), u_vehicle_finish == 2 ? 1.0 : t.a);
+    o_color = vec4(camera_colour(mix(u_fog_color, lit, f)), alpha);
 }
 )";
 
@@ -426,6 +490,11 @@ SceneRenderer::SceneRenderer(const std::vector<SshFile>& shapes, std::string_vie
     u_vehicle_damage_ = glGetUniformLocation(program_, "u_vehicle_damage");
     u_glass_normal_ = glGetUniformLocation(program_, "u_glass_normal");
     u_guided_camera_ = glGetUniformLocation(program_, "u_guided_camera");
+    u_cutout_ = glGetUniformLocation(program_, "u_cutout");
+    u_surface_water_ = glGetUniformLocation(program_, "u_surface_water");
+    u_time_ = glGetUniformLocation(program_, "u_time");
+    u_sun_ = glGetUniformLocation(program_, "u_sun");
+    u_gloss_ = glGetUniformLocation(program_, "u_gloss");
     for (std::size_t i = 0; i < u_lamps_.size(); ++i)
         u_lamps_[i] = glGetUniformLocation(program_, ("u_lamps[" + std::to_string(i) + "]").c_str());
     glUseProgram(program_);
@@ -443,6 +512,8 @@ SceneRenderer::SceneRenderer(const std::vector<SshFile>& shapes, std::string_vie
     glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glActiveTexture(GL_TEXTURE0);
     glUniform3f(u_ambient_, 1.0f, 1.0f, 1.0f);
+    glUniform1f(u_sun_, 1.0f);
+    glUniform1f(u_gloss_, 1.0f);
     const std::uint32_t white = 0xFFFFFFFF;
     glGenTextures(1, &white_);
     glBindTexture(GL_TEXTURE_2D, white_);
@@ -725,6 +796,70 @@ GLuint SceneRenderer::texture_for(const std::string& shape, const std::vector<co
     return id;
 }
 
+// Driving meshes have no normals. For every vertex of a Paint / Glass batch: the area-weighted normal of its
+// own triangles, then averaged with the vertices sharing its position (across batches) whose normal lies within
+// the crease angle, so curved panels shade smoothly while real edges (sills, spoilers, shut lines) stay hard.
+// Triangle winding is not consistent in this data, so faces are first turned to point away from the mesh centre.
+void smooth_vehicle_normals(SceneMesh& mesh) {
+    Vec3 centre{};
+    std::size_t count = 0;
+    for (const auto& b : mesh.batches)
+        for (const auto& v : b.vertices) centre += Vec3{v.pos[0], v.pos[1], v.pos[2]}, ++count;
+    if (count == 0) return;
+    centre = centre * (1.0f / float(count));
+    struct Entry { MeshVertex* vertex; Vec3 own; };
+    std::map<std::array<int, 3>, std::vector<Entry>> welded;
+    for (auto& b : mesh.batches) {
+        if (b.finish == VehicleFinish::Matte) continue;
+        std::vector<Vec3> own(b.vertices.size());
+        for (std::size_t i = 0; i + 2 < b.indices.size(); i += 3) {
+            Vec3 p[3];
+            for (int k = 0; k < 3; ++k) {
+                const auto& v = b.vertices[b.indices[i + k]];
+                p[k] = {v.pos[0], v.pos[1], v.pos[2]};
+            }
+            Vec3 face = cross(p[1] - p[0], p[2] - p[0]);   // length = twice the area: the weight
+            if (dot(face, (p[0] + p[1] + p[2]) * (1.0f / 3.0f) - centre) < 0.0f) face = face * -1.0f;
+            for (int k = 0; k < 3; ++k) own[b.indices[i + k]] += face;
+        }
+        for (std::size_t i = 0; i < b.vertices.size(); ++i) {
+            const float len = length(own[i]);
+            if (len < 1e-12f) continue;
+            auto& v = b.vertices[i];
+            const std::array<int, 3> key{int(std::lround(v.pos[0] * 500.0f)), int(std::lround(v.pos[1] * 500.0f)),
+                                         int(std::lround(v.pos[2] * 500.0f))};
+            welded[key].push_back({&v, own[i] * (1.0f / len)});
+        }
+    }
+    constexpr float kCrease = 0.5f;   // cos 60 degrees
+    for (auto& [_, group] : welded)
+        for (const Entry& e : group) {
+            Vec3 sum{};
+            for (const Entry& other : group)
+                if (dot(e.own, other.own) > kCrease) sum += other.own;
+            const float len = length(sum);
+            const Vec3 n = len > 1e-6f ? sum * (1.0f / len) : e.own;
+            for (int k = 0; k < 3; ++k) e.vertex->normal[k] = n[k];
+        }
+}
+
+bool is_water_surface(std::string_view shape) {
+    for (std::string_view name : {"ocn1", "ocn2", "ocn3", "ocnt", "pwtr", "pwt2", "wat1"})
+        if (shape == name) return true;
+    return false;
+}
+
+void SceneRenderer::set_enhanced(bool on) {
+    enhanced_ = on;
+    glUseProgram(program_);
+    glUniform1f(u_gloss_, on ? 1.7f : 1.0f);
+}
+
+void SceneRenderer::set_time(float seconds) const {
+    glUseProgram(program_);
+    glUniform1f(u_time_, seconds);
+}
+
 SceneRenderer::Handle SceneRenderer::upload(const SceneMesh& mesh, const std::vector<const SshFile*>& extra_shapes) {
     GpuMesh gm;
     for (const MeshBatch& b : mesh.batches) {
@@ -744,6 +879,10 @@ SceneRenderer::Handle SceneRenderer::upload(const SceneMesh& mesh, const std::ve
         glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(MeshVertex), reinterpret_cast<void*>(offsetof(MeshVertex, uv)));
         glEnableVertexAttribArray(2);
         glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(MeshVertex), reinterpret_cast<void*>(offsetof(MeshVertex, rgba)));
+        glEnableVertexAttribArray(4);
+        glVertexAttribPointer(4, 3, GL_FLOAT, GL_FALSE, sizeof(MeshVertex), reinterpret_cast<void*>(offsetof(MeshVertex, normal)));
+        glEnableVertexAttribArray(3);
+        glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(MeshVertex), reinterpret_cast<void*>(offsetof(MeshVertex, sun)));
         g.count = GLsizei(b.indices.size());
         g.texture = texture_for(b.shape, extra_shapes);
         g.alpha_test = b.alpha_test;
@@ -754,6 +893,7 @@ SceneRenderer::Handle SceneRenderer::upload(const SceneMesh& mesh, const std::ve
         g.finish = b.finish;
         g.sky_motion = b.shape == "jcld" ? 1 : b.shape == "ocn1" ? 2 : 0;
         g.reflection_normal = b.reflection_normal;
+        g.water_surface = is_water_surface(b.shape) && g.sky_motion == 0;
         if (g.sensor_laser) g.translucent = true;
         gm.batches.push_back(g);
     }
@@ -903,6 +1043,7 @@ void SceneRenderer::draw(Handle h, const Mat4& view_projection, const Mat4& mode
     glUniform1i(u_light_enabled_, world_lighting && lighting_);
     glUniform1f(u_min_view_depth_, min_view_depth);
     glUniform1f(u_underlay_near_, underlay_near);
+    glUniform1f(u_sun_, sun_world_ && h.id == sun_world_->id ? 1.0f : object_sun_);
     const GLint alpha_ref = glGetUniformLocation(program_, "u_alpha_ref");
     glActiveTexture(GL_TEXTURE0);
     glEnable(GL_DEPTH_TEST);
@@ -921,6 +1062,7 @@ void SceneRenderer::draw(Handle h, const Mat4& view_projection, const Mat4& mode
             glUniform1i(u_sensor_laser_, b.sensor_laser);
             glUniform1i(u_sky_motion_, b.sky_motion);
             glUniform1i(u_vehicle_finish_, static_cast<int>(b.finish));
+            glUniform1i(u_surface_water_, enhanced_ && b.water_surface && track_ != "uw_mis11");
             if (b.finish == VehicleFinish::Glass) {
                 const Vec3 n = transform_point(model, b.reflection_normal) - Vec3{model[12], model[13], model[14]};
                 glUniform3f(u_glass_normal_, n[0], n[1], n[2]);
@@ -940,9 +1082,17 @@ void SceneRenderer::draw(Handle h, const Mat4& view_projection, const Mat4& mode
                 glDepthMask(GL_TRUE);
                 glUniform1f(alpha_ref, b.alpha_test ? 0.5f : 0.0f);
             }
+            // Cut-out foliage and fences under MSAA: coverage smooths the 0.5 contour.
+            const bool cutout = gl::alpha_to_coverage() && b.alpha_test && !b.translucent;
+            glUniform1i(u_cutout_, cutout);
+            if (cutout) glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+            else glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
             glDrawElements(GL_TRIANGLES, b.count, GL_UNSIGNED_INT, nullptr);
         }
     }
+    glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    glUniform1i(u_cutout_, 0);
+    glUniform1i(u_surface_water_, 0);
     glDisable(GL_BLEND);
     glDepthMask(GL_TRUE);
 }

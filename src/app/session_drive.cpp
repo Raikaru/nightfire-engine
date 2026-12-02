@@ -4,6 +4,7 @@
 #include "app/movie.hpp"
 #include "app/paris_intro_view.hpp"
 
+#include <unordered_map>
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -30,6 +31,7 @@
 #include "game/drone_render.hpp"
 #include "game/local_pad.hpp"
 #include "game/plr_stats.hpp"
+#include "render/post_fx.hpp"
 #include "render/gl.hpp"
 #include "ui/frontend.hpp"
 #include "ui/hud.hpp"
@@ -197,6 +199,10 @@ struct DriveSessionApp::Impl {
     const driving_app::LevelDesc* desc = nullptr;
     std::unique_ptr<driving_app::Mission> mission;
     std::unique_ptr<driving_app::SceneRenderer> renderer;
+    std::unique_ptr<PostFx> postfx;   // enhanced lighting (AppConfig::enhanced_lighting), else null
+    std::optional<driving_app::SceneRenderer::Handle> sea_plane;   // opaque sea under the island's flight levels
+    float object_sun = 1.0f;          // underwater: smoothed sunlight share at the player (caustics on moving objects)
+    bool vehicle_reflections = false; // the player's car has paint / glass finishes to reflect in
     std::unique_ptr<ParisIntroView> paris_view;
     driving_app::SceneRenderer::Handle track_handle{};
     driving_app::SceneRenderer::Handle sky_handle{}, snow_underlay{};
@@ -345,7 +351,13 @@ struct DriveSessionApp::Impl {
                 std::fprintf(stderr, "%s HUD: %s\n", desc->viv.data(), e.what());
             }
         }
-        track_handle = renderer->upload(level->track());
+        if (config.use_enhanced_lighting() && level->water_lighting()) track_handle = renderer->upload(bake_sun_exposure());
+        else track_handle = renderer->upload(level->track());
+        if (config.use_enhanced_lighting()) {
+            postfx = std::make_unique<PostFx>(window.msaa_samples());
+            renderer->set_enhanced(true);
+            if (desc->viv == "MIS13B" || desc->viv == "MIS13C") build_sea_plane();
+        }
         for (const auto& prop : level->island_finale_meshes())
             island_finale_props.push_back(renderer->upload(prop.mesh));
         if (desc->viv == "MIS13A") {
@@ -392,7 +404,20 @@ struct DriveSessionApp::Impl {
             renderer->set_key_light(level->key_light_direction(), level->key_light_colour());
             renderer->set_water_lighting(*water);
         }
-        body_handle = renderer->upload(s.body_mesh(), {&s.car_shapes()});
+        if (postfx) {
+            // Every player vehicle gets what the island truck was given by hand: reflective paint on its
+            // opaque panels and reflective glass, both fed by the environment cube map.
+            driving_app::SceneMesh body = s.body_mesh();
+            for (auto& batch : body.batches)
+                if (batch.finish == driving_app::VehicleFinish::Matte)
+                    batch.finish = batch.translucent ? driving_app::VehicleFinish::Glass : driving_app::VehicleFinish::Paint;
+            driving_app::smooth_vehicle_normals(body);
+            body_handle = renderer->upload(body, {&s.car_shapes()});
+            vehicle_reflections = true;
+            renderer->set_vehicle_sun(level->key_light_direction(), level->key_light_colour());
+        } else {
+            body_handle = renderer->upload(s.body_mesh(), {&s.car_shapes()});
+        }
         if (s.has_island_launchers()) {
             renderer->set_vehicle_sun(level->key_light_direction(), level->key_light_colour());
             for (std::size_t i = 0; i < 2 * driving_app::DriveSession::kIslandLauncherParts; ++i)
@@ -1414,6 +1439,79 @@ struct DriveSessionApp::Impl {
         text.draw(320, 417, hud.radio_subtitle, subtitle);
     }
 
+    // The island's sea is painted on the sky dome, which has no depth, and its near-shore patches are
+    // translucent, so from the air the terrain below sea level shows as if the water were missing. An opaque
+    // plane just under the authored surface hides it. Sea level, texture, tiling and tint come from the
+    // level's own flat ocean batch.
+    void build_sea_plane() {
+        const driving_app::MeshBatch* source = nullptr;
+        for (const auto& batch : level->track().batches) {
+            if (batch.shape.rfind("ocn", 0) != 0 || batch.vertices.size() < 3) continue;
+            float lo = batch.vertices[0].pos[1], hi = lo;
+            for (const auto& v : batch.vertices) lo = std::min(lo, v.pos[1]), hi = std::max(hi, v.pos[1]);
+            if (hi - lo < 0.3f && (!source || batch.vertices.size() > source->vertices.size())) source = &batch;
+        }
+        if (!source || source->indices.size() < 3) return;
+        const auto& a = source->vertices[source->indices[0]];
+        const auto& b = source->vertices[source->indices[1]];
+        const float span = std::hypot(b.pos[0] - a.pos[0], b.pos[2] - a.pos[2]);
+        const float tiling = span > 1e-3f ? std::hypot(b.uv[0] - a.uv[0], b.uv[1] - a.uv[1]) / span : 0.02f;
+        const float sea = a.pos[1] - 0.2f, reach = 9000.0f;
+        const Vec3 centre = (level->track().min + level->track().max) * 0.5f;
+        driving_app::SceneMesh mesh;
+        auto& plane = mesh.batches.emplace_back();
+        plane.shape = source->shape;
+        constexpr int kCells = 24;   // subdivided so per-vertex fog depth stays accurate across the plane
+        for (int z = 0; z <= kCells; ++z)
+            for (int x = 0; x <= kCells; ++x) {
+                const float px = centre[0] + reach * (2.0f * float(x) / kCells - 1.0f);
+                const float pz = centre[2] + reach * (2.0f * float(z) / kCells - 1.0f);
+                plane.vertices.push_back({{px, sea, pz}, {px * tiling, pz * tiling}, a.rgba | 0xFF000000u});
+            }
+        for (std::uint32_t z = 0; z < kCells; ++z)
+            for (std::uint32_t x = 0; x < kCells; ++x) {
+                const std::uint32_t i = z * (kCells + 1) + x;
+                plane.indices.insert(plane.indices.end(), {i, i + 1, i + kCells + 1, i + 1, i + kCells + 2, i + kCells + 1});
+            }
+        sea_plane = renderer->upload(mesh);
+    }
+
+    // Share of the surface sunlight that reaches `point`: rays towards the key light (one straight, four
+    // slightly spread for a soft edge) tested against the track collision up to the surface.
+    float sun_exposure(const Vec3& point) const {
+        const Vec3 key = driving_app::vnormalized(level->key_light_direction());
+        if (key[1] < 0.05f) return 1.0f;
+        const Vec3 side = driving_app::vnormalized(cross(key, Vec3{0, 0, 1})), across = cross(key, side);
+        const auto& collision = mission->session().collision();
+        int clear = 0;
+        constexpr float kSpread[5][2] = {{0, 0}, {0.14f, 0}, {-0.14f, 0}, {0, 0.14f}, {0, -0.14f}};
+        for (const auto& s : kSpread) {
+            const Vec3 ray = driving_app::vnormalized(key + side * s[0] + across * s[1]);
+            const float reach = std::clamp((8.0f - point[1]) / std::max(ray[1], 0.05f), 2.0f, 700.0f);
+            driving_app::SegmentHit hit;
+            if (!collision.segment_hit(point + ray * 0.45f, point + ray * reach, hit)) ++clear;
+        }
+        return float(clear) / 5.0f;
+    }
+
+    // Deep Descent: caustics come from the surface, so cave ceilings and walls with rock overhead must not
+    // show them. The map has no such flag; this derives it once from the collision mesh, per world vertex.
+    driving_app::SceneMesh bake_sun_exposure() const {
+        driving_app::SceneMesh mesh = level->track();
+        std::unordered_map<std::uint64_t, float> cache;   // vertices are shared between batches
+        for (auto& batch : mesh.batches) {
+            if (batch.translucent) continue;
+            for (auto& v : batch.vertices) {
+                const auto cell = [](float x) { return std::uint64_t(std::int64_t(std::floor(x * 4.0f)) & 0x1FFFFF); };
+                const std::uint64_t key = cell(v.pos[0]) | cell(v.pos[1]) << 21 | cell(v.pos[2]) << 42;
+                auto [it, fresh] = cache.try_emplace(key, 1.0f);
+                if (fresh) it->second = sun_exposure({v.pos[0], v.pos[1], v.pos[2]});
+                v.sun = it->second;
+            }
+        }
+        return mesh;
+    }
+
     void draw_frame() {
         int w, h;
         window.begin_frame(w, h);
@@ -1427,6 +1525,19 @@ struct DriveSessionApp::Impl {
         glViewport(0, 0, w, h);
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        if (postfx) {
+            // Murky water has no crisp contact shadows.
+            postfx->settings.ambient_occlusion = config.ambient_occlusion && !level->water_lighting();
+            postfx->settings.fxaa = config.fxaa;
+            postfx->begin(w, h);
+            gl::set_alpha_to_coverage(window.msaa_samples() > 0);
+        }
+        renderer->set_time(mission->hud().time_s);
+        if (postfx && level->water_lighting()) {
+            // Ease towards the sample so the sub does not flicker at a cave mouth.
+            object_sun += (sun_exposure(mission->session().player_position()) - object_sun) * 0.08f;
+            renderer->set_sun_exposure(track_handle, object_sun);
+        }
         glEnable(GL_SCISSOR_TEST);
         glViewport(gv.x, gl_y, gv.w, gv.h);
         glScissor(gv.x, gl_y, gv.w, gv.h);
@@ -1461,10 +1572,11 @@ struct DriveSessionApp::Impl {
         } else if (level->water_lighting()) {
             renderer->set_water_view(c.eye, mission->hud().time_s, mission->underwater_searchlights());
         }
-        if (!island_launcher_handles.empty())
+        if (!island_launcher_handles.empty() || vehicle_reflections)
             renderer->update_vehicle_reflections(track_handle,
                 level->render_extras().sky.batches.empty() ? std::nullopt : std::optional{sky_handle},
                 mission->session().player_position(), c.eye, mission->hud().damage01);
+        if (sea_plane) renderer->draw(*sea_plane, vp);   // before the track: its translucent shore water blends over it
         renderer->draw(track_handle, vp);
         for (std::size_t i = 0; i < island_finale_props.size(); ++i)
             if (const auto pose = mission->island_finale_prop_pose(i))
@@ -1727,6 +1839,7 @@ struct DriveSessionApp::Impl {
             const Quat yaw{0, std::sin(mine.yaw * 0.5f), 0, std::cos(mine.yaw * 0.5f)};
             renderer->draw(*descent_mine, vp, quat_trans_to_mat(yaw, mine.position));
         }
+        if (postfx) postfx->ambient_occlusion({gv.x, gl_y, gv.w, gv.h}, c.fovy, c.znear, c.zfar);
         renderer->draw_underwater_searchlights(mission->underwater_searchlights(), vp, c.eye);
         if (particles && particle_renderer) {
             Vec3 fwd = c.target - c.eye;
@@ -1791,6 +1904,8 @@ struct DriveSessionApp::Impl {
             nose[14] = -0.78f;
             renderer->draw(body_handle, projection, nose, false);
         }
+        gl::set_alpha_to_coverage(false);
+        if (postfx) postfx->end({gv.x, gl_y, gv.w, gv.h});
         const driving_app::DrivingHud& hud = mission->hud();
         ui.begin(w, h, false);
         ui::select_prompts(0, InputContext::Driving);
