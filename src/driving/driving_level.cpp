@@ -46,7 +46,7 @@ const std::vector<LevelDesc>& driving_levels() {
         {"underwater", "MIS11", "uw_mis11", "vanquishsub"},
         {"jungle1", "MIS13A", "junglea_mis13a", "jungle_truck"},
         {"jungle2", "MIS13B", "jungleb_mis13b", "ultralight"},
-        {"jungle3", "MIS13C", "junglec_mis13c", "ultralightbig"},
+        {"jungle3", "MIS13C", "junglec_mis13c", "fodbase"},
         {"race", "RACE", "snow2a_race", "cobra_player"},
     };
     return levels;
@@ -72,6 +72,16 @@ std::span<const std::size_t> DrivingLevel::inactive_track_instances() const {
     return {};
 }
 
+std::span<const std::size_t> DrivingLevel::inactive_collision_instances() const {
+    // The laser planes use mission triggers for hull contact; torpedoes
+    // traverse the opening and the hull can pass once the grid is disabled.
+    static constexpr std::size_t underwater_laser_planes[] = {
+        kDescentSensorGrids[0].lasers, kDescentSensorGrids[1].lasers,
+    };
+    if (desc_.viv == "MIS11") return underwater_laser_planes;
+    return inactive_track_instances();
+}
+
 DrivingLevel::DrivingLevel(const std::filesystem::path& gamedir, const LevelDesc& desc, std::span<DetachedTrackMesh> detached)
     : desc_(desc), archive_(gamedir / "DRIVING" / (std::string(desc.viv) + ".VIV")) {
     const std::string crp_path = "data\\track\\" + std::string(desc.track) + ".crp";
@@ -79,9 +89,43 @@ DrivingLevel::DrivingLevel(const std::filesystem::path& gamedir, const LevelDesc
     carp_ = std::make_unique<CarpFile>(crp_);
     elf_ = carp_->load_elf();
     const bool paris = desc.viv == "MIS01";
-    track_ = build_track_scene(*carp_, elf_, detached, snow_track() || paris ? &render_extras_ : nullptr,
-                               desc.viv == "MIS4" || paris,
-                               inactive_track_instances());
+    const bool underwater = desc.viv == "MIS11";
+    const bool island_truck = desc.viv == "MIS13A";
+    const bool island_flight = desc.viv == "MIS13B";
+    const bool island_harbor = desc.viv == "MIS13C";
+    const bool island = island_truck || island_flight || island_harbor;
+    if (underwater) {
+        for (std::size_t i = 0; i < kDescentSensorGrids.size(); ++i) {
+            descent_meshes_[i * 2].instance = kDescentSensorGrids[i].lasers;
+            descent_meshes_[i * 2 + 1].instance = kDescentSensorGrids[i].power_box;
+        }
+        for (std::size_t i = 0; i < kDescentGates.size(); ++i)
+            for (std::size_t leaf = 0; leaf < 2; ++leaf)
+                descent_meshes_[2 * (kDescentSensorGrids.size() + i) + leaf].instance = kDescentGates[i].leaves[leaf];
+        for (std::size_t i = 0; i < kDescentWreckParts.size(); ++i)
+            descent_meshes_[2 * (kDescentSensorGrids.size() + kDescentGates.size()) + i].instance =
+                kDescentWreckParts[i].instance;
+        for (std::size_t i = 0; i < kDescentCharges.size(); ++i)
+            descent_meshes_[descent_meshes_.size() - kDescentCharges.size() + i].instance = kDescentCharges[i];
+        detached = descent_meshes_;
+    } else if (island_truck) {
+        for (std::size_t i = 0; i < kIslandGates.size(); ++i)
+            island_meshes_[i].instance = kIslandGates[i];
+        for (std::size_t i = 0; i < kIslandSentinelCount; ++i)
+            island_meshes_[kIslandGates.size() + i].instance = kIslandFirstSentinel + i;
+        for (std::size_t i = 0; i < kIslandCanyonMeshes.size(); ++i)
+            island_meshes_[kIslandGates.size() + kIslandSentinelCount + i].instance = kIslandCanyonMeshes[i];
+        detached = island_meshes_;
+    } else if (island_flight || island_harbor) {
+        const std::span<const std::size_t> instances = island_flight
+            ? std::span<const std::size_t>(kIslandFlightProps) : std::span<const std::size_t>(kIslandHarborProps);
+        for (const auto instance : instances) island_finale_meshes_.push_back({instance, {}});
+        detached = island_finale_meshes_;
+    }
+    const auto draw_lists = underwater || island ? TrackDrawLists::HybridDescriptors
+        : desc.viv == "MIS4" || paris ? TrackDrawLists::LinkedDescriptors : TrackDrawLists::PrimitiveNames;
+    track_ = build_track_scene(*carp_, elf_, detached, snow_track() || paris || underwater || island ? &render_extras_ : nullptr,
+                               draw_lists, inactive_track_instances());
     // The Paris sky placements point at the original sky effects. Fall back to
     // a camera-centered dome sampling the disc's circular sky texture.
     if (paris && render_extras_.sky.batches.empty()) render_extras_.sky = paris_skydome();
@@ -146,9 +190,10 @@ DrivingLevel::DrivingLevel(const std::filesystem::path& gamedir, const LevelDesc
             const float pitch = light.get_float(key + "anglex" + group, -90) * to_rad;
             return Vec3{-std::sin(yaw) * std::cos(pitch), -std::sin(pitch), -std::cos(yaw) * std::cos(pitch)};
         };
-        if (snow_track() || paris) {
+        if (snow_track() || paris || underwater || island_truck) {
             key_light_direction_ = direction("light1", "{world}");
-            key_light_colour_ = colour("light1{world}") * (paris ? 0.12f : 0.25f);
+            key_light_colour_ = colour("light1{world}") *
+                (underwater || island_truck ? 1.0f : paris ? 0.12f : 0.25f);
         }
         if (paris) {
             character_ambient_ = colour("ambientsky{character}", {0.20f, 0.22f, 0.18f, 0});
@@ -160,8 +205,21 @@ DrivingLevel::DrivingLevel(const std::filesystem::path& gamedir, const LevelDesc
             }
         }
     }
+    const std::string fx_path = "data\\tuning\\Render\\FX\\" + std::string(desc.track) + ".tun";
+    if (underwater && has_file(fx_path)) {
+        const Attributes fx = Attributes::parse_flat(read_text(fx_path));
+        auto& water = water_lighting_.emplace();
+        for (std::size_t i = 0; i < water.layers.size(); ++i) {
+            const std::string layer = "{" + std::to_string(i * 2) + "}";
+            water.layers[i] = {fx.get_float("waterscalex" + layer, 0.02f),
+                               fx.get_float("waterscaley" + layer, 0.02f),
+                               fx.get_float("waterscrollu" + layer, 0) * 30.0f,
+                               fx.get_float("waterscrollv" + layer, 0) * 30.0f};
+        }
+        water.sun_yaw = fx.get_float("watersundir", 0) * (std::numbers::pi_v<float> / 180.0f);
+    }
     constexpr std::string_view glare_path = "data\\tuning\\Render\\Glare\\default.tun";
-    if (paris && has_file(glare_path)) {
+    if ((paris || island_truck) && has_file(glare_path)) {
         const Attributes glare = Attributes::parse_flat(read_text(glare_path));
         const auto glare_colour = [&](const std::string& key, const Vec3& fallback) {
             const auto c = glare.get_vec4(key, {255, fallback[0] * 255.0f, fallback[1] * 255.0f, fallback[2] * 255.0f});

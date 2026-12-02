@@ -50,7 +50,6 @@ struct Frontend::Impl : ui::MenuHost {
     PauseInfo pause_info;
     PlayerOptions player_options;    // controller style / Y-inversion (pause CONTROLS tab, P_CNCONTROLS)
     bool quit_confirm = false;       // cGpffff8c5b: the confirm box asks about quitting (else restarting)
-    bool ignore_accept = false;      // cGpffff8c5c
     GameOptions options;             // session options (options/AV/controls/MP-options/screen pages)
     MissionResults mission_results;  // mission results screens (P_NFRESULTS and friends)
     DebriefInfo debrief;             // P_MPDEBRIEFING table

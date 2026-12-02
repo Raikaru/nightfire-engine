@@ -22,6 +22,8 @@ namespace nf::audio { class AudioSystem; }
 
 namespace nf::app {
 
+struct SectionLoad;
+
 struct SpLaunch {
     std::string bin;      // FILES.BIN level name, e.g. "07000001.bin"
     int difficulty = 2;   // GameState+0x28: 1 easy, 2 normal, 3 hard
@@ -34,6 +36,7 @@ struct SpLaunch {
     std::string checkpoint{};
     PlrStats stats{};
     std::uint64_t play_frames = 0;
+    std::shared_ptr<SectionLoad> section_load{};
 };
 
 std::optional<SpLaunch> checkpoint_launch(std::string_view key, int difficulty);
@@ -56,6 +59,7 @@ struct SpResult {
     std::string checkpoint{};
     PlrStats stats{};
     std::uint64_t play_frames = 0;
+    std::shared_ptr<SectionLoad> section_load{};
 };
 
 struct SpHeadless {

@@ -14,6 +14,7 @@ namespace nf::ui {
 namespace {
 
 constexpr std::uint32_t kAllControls = 0xFFFFFFFF;
+constexpr std::uint32_t kSolidFadeSprite = 0x03000042;
 
 }  // namespace
 
@@ -64,8 +65,15 @@ void MenuInput::update(const PadState& pad) {
 }
 
 void MenuInput::clear() {
-    flags_.fill(0);
+    for (int a = 0; a < kCount; ++a)
+        flags_[a] = down_[a] ? menu_action::kHeld : 0;
     hold_.fill(0);
+}
+
+void MenuInput::consume_accept(int status) {
+    using namespace menu_action;
+    flags_[kActAccept - kFirst] &= kHeld;
+    if (status >= 4) flags_[kActStart - kFirst] &= kHeld;
 }
 
 bool MenuInput::raw(int action, unsigned flags) const {
@@ -318,6 +326,14 @@ int MenuManager::dispatch(std::uint32_t type, Control& a, Control* b, std::uint3
 // Page_SendMessage.
 int MenuManager::page_message(Page& page, const Msg& msg) {
     Control* a = msg.ca;
+    if (msg.type == menu_msg::kAccept && msg.b == 0 && a) {
+        // A handler may reveal or select another control before this update ends.
+        if (controller_ >= 0 && controller_ < 4) {
+            inputs_[std::size_t(controller_)].consume_accept(status_);
+        } else {
+            for (auto& input : inputs_) input.consume_accept(status_);
+        }
+    }
     switch (msg.type) {
         case 0x49: case 0x4E: case 0x4F: case 0x51:
             if (a) script_play_default(*a, msg.type);
@@ -627,6 +643,11 @@ void MenuManager::clear_input() {
     for (auto& i : inputs_) i.clear();
 }
 
+void MenuManager::prime_input(const PadInputs& pads) {
+    for (std::size_t i = 0; i < inputs_.size(); ++i) inputs_[i].update(pads[i]);
+    clear_input();
+}
+
 bool MenuManager::act(int action, unsigned flags) const {
     if (controller_ >= 0 && controller_ < 4) return inputs_[std::size_t(controller_)].action(action, flags, status_);
     bool any = false;
@@ -741,6 +762,11 @@ void MenuManager::draw(Renderer& renderer, TextRenderer& text) const {
             text.draw(draw_x, d.y, d.text, st);
         } else {
             Rect dst{d.dst.x * kScaleX, d.dst.y, d.dst.w * kScaleX, d.dst.h};
+            // The solid transition sprite covers the entire active viewport.
+            if (d.hash == kSolidFadeSprite && dst.x == 0 && dst.y == 0 && dst.w == kScreenW && dst.h == kScreenH) {
+                const float width = renderer.canvas_width();
+                dst = {(kScreenW - width) * 0.5f, 0, width, kScreenH};
+            }
             if (top_chrome && dst.w <= 200.0f)
                 dst.x = layout.x(dst.x + (left_anchor ? 0.0f : dst.w),
                                  left_anchor ? HorizontalAnchor::Left : HorizontalAnchor::Right) -

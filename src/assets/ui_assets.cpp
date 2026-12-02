@@ -179,6 +179,16 @@ UiAssets load_ui_assets(const std::filesystem::path& gamedir, GameFiles& files, 
     if (!front) throw FormatError("FILES.BIN has no front end bin " + std::string(kFrontEndBin));
     auto bin = files.read(*front);
     add_level_sprites(ui.sprites, Bytes(bin));
+    if (const auto* loading = files.find("07000500.bin")) {
+        const auto loading_bin = files.read(*loading);
+        for (const auto& entry : parse_bin_archive(loading_bin)) {
+            if (!is_map_chunk_file(entry.type)) continue;
+            auto chunk = parse_map_chunk(entry.data);
+            for (const auto [index, hash] : texture_hashes(chunk))
+                if (hash >= 0x030000d0u && hash <= 0x030000d7u)
+                    ui.sprites.add(hash, std::move(chunk.textures[index]));
+        }
+    }
     add_wide_start_artwork(ui.sprites);
     load_local_font_bakes(ui, gamedir);
     return ui;

@@ -1,7 +1,9 @@
 #include "driving/chase_camera.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 
 #include "assets/reader.hpp"
 
@@ -23,6 +25,53 @@ constexpr float kDashboardVertigoMax = 0.05f;
 constexpr float kTumbleStartLift = 2.0f;
 // Arm of the tumble camera when the previous camera was not a Heli camera (sub_1B3788).
 constexpr Vec3 kTumbleFallbackArm{0.0f, 3.0f, -6.0f};
+
+// Noise::Init / Noise::Noise1 (DRIVING.ELF 0x17BD00 / 0x17C788).
+// Build the fixed gradient and permutation tables independently of gameplay RNG.
+struct ArmNoise {
+    static constexpr unsigned kPermutationMask = 4095;
+    std::array<std::uint16_t, kPermutationMask + 1> permutation{};
+    std::array<float, 257> gradient{};
+
+    ArmNoise() {
+        std::uint32_t seed = 987654321;
+        for (float& value : gradient) {
+            seed *= 123456789;
+            value = float((seed >> 8) & 0xffff) / 32768.0f - 1.0f;
+            seed &= 0xffff;
+        }
+
+        // The six words returned by seeding the original permutation RNG with 12345.
+        std::array<std::uint32_t, 6> shuffle_state{
+            0xf22d3e8f, 0x88315722, 0xc6250d68, 0x0702f4d5, 0x9e356fb6, 0x6fdf6b9d,
+        };
+        for (unsigned i = 0; i <= kPermutationMask; ++i) permutation[i] = std::uint16_t(i);
+        for (int i = kPermutationMask; i >= 0; --i) {
+            std::uint64_t carry = 0;
+            for (int word = 4; word >= 0; --word) {
+                const auto sum = shuffle_state[word] + std::uint64_t(shuffle_state[word + 1]) + carry;
+                shuffle_state[word] = std::uint32_t(sum);
+                carry = sum >> 32;
+            }
+            const unsigned index = shuffle_state[0] & kPermutationMask;
+            for (int word = 5; word >= 0; --word) {
+                if (++shuffle_state[word] != 0) break;
+            }
+            std::swap(permutation[i], permutation[index]);
+        }
+    }
+
+    float sample(float coordinate) const {
+        const float cell_start = std::floor(coordinate);
+        const unsigned cell = static_cast<unsigned>(static_cast<int>(cell_start)) & kPermutationMask;
+        const float frac = coordinate - cell_start;
+        const auto left = permutation[permutation[cell]] & 0xff;
+        const auto right = permutation[permutation[(cell + 1) & kPermutationMask]] & 0xff;
+        const float a = 0.5f * gradient[left] + frac * gradient[left + 1];
+        const float b = 0.5f * gradient[right] + (frac - 1.0f) * gradient[right + 1];
+        return std::lerp(a, b, frac * frac * (3.0f - 2.0f * frac));
+    }
+};
 
 Vec3 normalized(const Vec3& v, const Vec3& fallback) {
     const float l = length(v);
@@ -105,6 +154,7 @@ void ChaseCamera::reset(const CameraTarget& target) {
     dist_ = step_ = pitch_ = rate_ = glance_ = 0;
     tumble_left_ = 0;
     eye_ = anchor_ = anchor_lag_ = offset_ = {0, 0, 0};
+    noise_offset_ = {0, 0, 0};
     target_ = {0, 0, 1};
     up_ = {0, 1, 0};
     cam_x_ = {1, 0, 0};
@@ -157,7 +207,9 @@ void ChaseCamera::cycle_view_back() {  // sub_1BA6B0
 }
 
 void ChaseCamera::set_look_back(bool on) {  // SetCameraLookBack, sub_1BC048
-    if (!cams_[cur_]->look_back) return;
+    // The PS2 input handler sends press/release events. DriveSession supplies
+    // the held state each tick, so only a change should bypass arm damping.
+    if (!cams_[cur_]->look_back || look_back_ == on) return;
     look_back_ = on;
     flags_ |= 2;
 }
@@ -265,6 +317,22 @@ void ChaseCamera::update_heli(const CameraIni::Camera& cam, const Frame& m, cons
         arm_vec[2] = -arm_vec[2];  // view from the front
     else
         arm_vec[2] -= std::min(speed * h.fallback_factor, h.max_fallback);  // pulled back with speed
+
+    // MomentumHeliCam (0x1B2C84): current and depth drive independent smooth
+    // sway of the arm's side and height. FOV still comes from the camera preset.
+    if (h.noise_amount > 0.0f) {
+        static const ArmNoise noise;
+        const float tick = float(camera_ticks_);
+        const float strength = (20.0f - speed) * 0.05f * h.noise_amount;
+        constexpr float kNoiseCellBias = 10000.0f;
+        const Vec3 drift{
+            noise.sample(kNoiseCellBias + (t.position[0] + tick * 0.5f) * h.noise_frequency) * strength,
+            noise.sample(kNoiseCellBias + (t.position[1] + tick * 0.3f) * h.noise_frequency) * strength,
+            0.0f,
+        };
+        noise_offset_ = approach(noise_offset_, drift, h.noise_pace);
+        arm_vec += noise_offset_;
+    }
 
     // Desired eye offset from the anchor.
     Vec3 desired;
@@ -471,6 +539,7 @@ CameraPose ChaseCamera::update(const CameraTarget& t, const RayCaster* rays) {
         default: break;
     }
     flags_ = 0;
+    ++camera_ticks_;
     return pose();
 }
 

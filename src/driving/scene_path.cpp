@@ -54,4 +54,16 @@ Mat4 ScenePath::pose(float frame) const {
     return quat_trans_to_mat(sample_keys(rotations, frame, slerp), position);
 }
 
+Mat4 ScenePath::relative_pose(float frame) const {
+    const Mat4 bind = pose(positions.front().frame);
+    Mat4 inverse = identity();
+    for (int column = 0; column < 3; ++column) {
+        for (int row = 0; row < 3; ++row)
+            inverse[4 * column + row] = bind[4 * row + column];
+        inverse[12 + column] = -(bind[4 * column] * bind[12] + bind[4 * column + 1] * bind[13] +
+                                  bind[4 * column + 2] * bind[14]);
+    }
+    return mul(pose(frame), inverse);
+}
+
 }  // namespace nf::driving

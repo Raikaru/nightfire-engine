@@ -29,10 +29,9 @@ public:
     Submarine(const VehicleParams& params, float top_speed);
 
     void reset(const Vec3& pos, float yaw);
-    // One 60 Hz tick. Depth is positive-down keel clearance: the boat floats toward periscope
-    // depth on its own (buoyancy) and answers dive planes + throttle; the seafloor/ceiling from
-    // the collision mesh clamp it (NO beaching through the floor).
-    void step(const FlightInput& in, const TrackCollision& collision);
+    // One 60 Hz tick. The dive planes change pitch and hold attitude when released.
+    // Route-following AI can use self-centering planes to keep depth corrections stable.
+    void step(const FlightInput& in, const TrackCollision& collision, bool trim_pitch = false);
 
     Vec3 position() const { return pos_; }
     float yaw() const { return yaw_; }
@@ -47,9 +46,10 @@ public:
 
 private:
     float boost_ = 0;
-    float top_speed_ = 20.0f, accel_ = 2.75f;
+    float top_speed_, thrust_response_, brake_accel_;
     Vec3 pos_{};
-    float yaw_ = 0, pitch_ = 0, speed_ = 0, throttle_ = 0;
+    float yaw_ = 0, pitch_ = 0, roll_ = 0, speed_ = 0, throttle_ = 0;
+    float yaw_rate_ = 0, pitch_rate_ = 0;
 };
 
 // Player ultralight (IS_FLYING/NO_WORLD_COLLISIONS equivalent): throttle + pitch + banking turns,

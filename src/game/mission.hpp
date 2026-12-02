@@ -41,9 +41,11 @@ class SpSystem;
 }
 class WeaponSystem;
 struct ImpactEvent;
+struct WeaponEvents;
 class CharacterBank;
 class CharacterInstance;
 class StringTable;
+class RoninVisuals;
 
 class MissionSystem : public System, public CutscenePlayer::Host {
 public:
@@ -142,6 +144,8 @@ public:
     void fail_mission(std::uint32_t label);
     sp::SwitchChannels& channels() { return channels_; }
     SpObjects& objects() { return *objects_; }
+    bool activate_at(const Vec3& center, float radius, const Vec3& actor_pos);
+    bool can_fold_ronin(const Vec3& center, float radius, const Vec3& actor_pos) const;
 
     // Apply the level's start loadout (`Player_InitWeapon`); `carried` restores a RamSave first.
     struct Inventory {
@@ -201,6 +205,7 @@ private:
     void update_script_models(World& world, const WeaponEvents& events);
     void update_shaft_charge(const WeaponEvents& events, float frames);
     void update_ceiling_guns(World& world, float frames);
+    void update_ronins(World& world, const WeaponEvents& events, float frames);
     void update_vision(World& world, float frames);
     void drop_drone_weapon(drone::Drone& drone);
     void update_escape_copter(World& world, const WeaponEvents& events, FrameTiming timing);
@@ -266,6 +271,24 @@ private:
     };
     std::vector<CeilingGun> ceiling_guns_;
     bool ceiling_guns_loaded_ = false;
+    struct RoninGun {
+        enum class State { Deploying, Active, Realigning, Folding, Folded, Collected };
+        Mat4 pose{};
+        std::optional<std::size_t> authored_placement;
+        std::size_t collision_handle = 0;
+        bool collision_ready = false;
+        int owner = -1;
+        State state = State::Active;
+        float frames = 0;
+        float yaw = 0;
+        float pitch = 0;
+        float cooldown = 0;
+        float flash = 0;
+        int shots_left = 200;
+    };
+    std::unique_ptr<RoninVisuals> ronin_visuals_;
+    std::vector<RoninGun> ronins_;
+    std::optional<std::size_t> find_ronin_to_fold(const Vec3& center, float radius, const Vec3& actor_pos) const;
     struct ScriptCollider {
         std::size_t handle;
         bool active = false;

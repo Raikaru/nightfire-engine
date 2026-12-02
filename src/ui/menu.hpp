@@ -56,7 +56,8 @@ constexpr unsigned kHeld = 1, kPressed = 4, kRepeat = 8;
 class MenuInput {
 public:
     void update(const PadState& pad);   // once per 30 Hz frame (Input_Update)
-    void clear();                       // Input_ClearAllActions: a held button counts as newly pressed again
+    void clear();                       // Clear transient actions without rearming held buttons.
+    void consume_accept(int status);
     // Menu_InputAction(any controller, action, flags); `status` is MenuManager_GetStatus (>= 4 for the
     // multiplayer pause menu, which aliases the start and accept actions).
     bool action(int action, unsigned flags, int status = 0) const;
@@ -176,6 +177,7 @@ public:
     std::uint16_t skin_set = 0;        // +0x14 high half
     std::uint16_t skin_comp = 0;       // +0x14 low half
     std::uint8_t state = 0;            // +0x7a: bit 0 hidden, bit 2 idle-hidden
+    bool accepts_confirmation = true; // Tabs can delegate confirmation to the visible list.
     std::uint32_t age = 0;             // +0x24
     std::array<const MenuScript*, 7> slots{};   // +0x7c..
     ScriptRun run;
@@ -247,6 +249,7 @@ public:
 
     void update(const PadInputs& pads);               // MenuManager_Update, 30 Hz (all four controllers)
     void update(const PadState& pad);                 // controller 0 only
+    void prime_input(const PadInputs& pads);          // Sample held buttons without activating the menu.
     void draw(Renderer& renderer, TextRenderer& text) const;
 
     const StringTable& strings() const { return strings_; }

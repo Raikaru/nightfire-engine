@@ -28,6 +28,7 @@ struct RoadHandling {
     float boost_headroom = 0;
     bool wall_slide = false;
     bool require_ground = false;
+    bool soft_launch = false;
 };
 
 // A player/AI car simulated the way PBondCar::ProcessPhysics does (sub_18CEF8 with the tyre model

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "driving/driving_level.hpp"
 #include "render/gl.hpp"
 
 namespace nf::driving {
@@ -39,31 +40,51 @@ in vec4 v_color;
 uniform sampler2D u_tex;
 out vec4 o_color;
 void main() {
-    // Soft sprite lives in the red channel (GL_R8 has no alpha).
-    float a = texture(u_tex, v_uv).r;
-    o_color = vec4(v_color.rgb, v_color.a * a);
+    o_color = v_color * texture(u_tex, v_uv);
 }
 )";
 
 }  // namespace
 
-ParticleRenderer::ParticleRenderer() {
-    using namespace nf::gl;
+ParticleRenderer::ParticleRenderer(DrivingLevel& level) {
+    // Pack the generic soft sprite and the three wake textures into one
+    // texture so the sorted billboards still draw in one batch.
+    constexpr int cell = 64, pitch = 2 * cell;
+    std::array<std::uint32_t, pitch * pitch> atlas{};
+    const auto place = [&](std::size_t kind, const SshMip& source) {
+        if (source.width < 2 || source.height < 2 || source.width > cell || source.height > cell) return;
+        const int x = int(kind % 2) * cell, y = int(kind / 2) * cell;
+        for (std::size_t row = 0; row < source.height; ++row)
+            std::copy_n(source.rgba.begin() + row * source.width, source.width, atlas.begin() + (y + row) * pitch + x);
+        sprite_uvs_[kind] = {(x + 0.5f) / pitch, (y + 0.5f) / pitch,
+                            (x + source.width - 0.5f) / pitch, (y + source.height - 0.5f) / pitch};
+    };
+    SshMip soft{cell, cell, std::vector<std::uint32_t>(cell * cell)};
+    for (int y = 0; y < cell; ++y)
+        for (int x = 0; x < cell; ++x) {
+            const float dx = (float(x) - 31.5f) / 32.0f, dy = (float(y) - 31.5f) / 32.0f;
+            const float d = std::sqrt(dx * dx + dy * dy);
+            const auto alpha = std::uint32_t(std::clamp(1.0f - d, 0.0f, 1.0f) * 255.0f);
+            soft.rgba[y * cell + x] = 0x00ffffffu | alpha << 24;
+        }
+    place(0, soft);
+    std::fill(sprite_uvs_.begin() + 1, sprite_uvs_.end(), sprite_uvs_[0]);
+    constexpr std::string_view path = "data\\render\\partic02.ssh";
+    if (level.desc().viv == "MIS11" && level.has_file(path)) {
+        const auto sprites = parse_ssh(level.read_file(path));
+        constexpr std::array<std::string_view, 3> wake_images{"buba", "smk4", "wtr3"};
+        for (std::size_t i = 0; i < wake_images.size(); ++i)
+            if (const auto shape = sprites.find(wake_images[i]); shape && sprites.images[*shape].sprite)
+                place(i + 1, crop_sprite(sprites, sprites.images[*shape]));
+    }
     program_ = compile_program(kParticleVertex, kParticleFragment);
     u_mvp_ = glGetUniformLocation(program_, "u_mvp");
     glUseProgram(program_);
     glUniform1i(glGetUniformLocation(program_, "u_tex"), 0);
-    // Procedural soft sprite: radial alpha falloff (no data dependency).
-    std::uint8_t sprite[64 * 64];
-    for (int y = 0; y < 64; ++y)
-        for (int x = 0; x < 64; ++x) {
-            const float dx = (float(x) - 31.5f) / 32.0f, dy = (float(y) - 31.5f) / 32.0f;
-            const float d = std::sqrt(dx * dx + dy * dy);
-            sprite[y * 64 + x] = std::uint8_t(std::clamp(1.0f - d, 0.0f, 1.0f) * 255.0f);
-        }
+    glActiveTexture(GL_TEXTURE0);
     glGenTextures(1, &texture_);
     glBindTexture(GL_TEXTURE_2D, texture_);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, 64, 64, 0, GL_RED, GL_UNSIGNED_BYTE, sprite);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, pitch, pitch, 0, GL_RGBA, GL_UNSIGNED_BYTE, atlas.data());
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -77,20 +98,32 @@ ParticleRenderer::~ParticleRenderer() {
     GLuint buffers[1] = {vbo_};
     glDeleteBuffers(1, buffers);
     glDeleteVertexArrays(1, &vao_);
+    glDeleteProgram(program_);
 }
 
 void ParticleRenderer::draw(const ParticleSystem& system, const Mat4& vp, const Vec3& eye, const Vec3& right,
                             const Vec3& up) {
-    (void)eye;
-    const std::vector<ParticleSystem::Sprite> sprites = system.sprites();
+    std::vector<ParticleSystem::Sprite> sprites = system.sprites();
     if (sprites.empty()) return;
+    const Vec3 forward = cross(right, up);
+    std::ranges::sort(sprites, [&](const auto& a, const auto& b) {
+        return dot(a.pos - eye, forward) > dot(b.pos - eye, forward);
+    });
     std::vector<BillboardVertex> verts;
     verts.reserve(sprites.size() * 6);
     for (const ParticleSystem::Sprite& s : sprites) {
         const float h = s.size * 0.5f;
-        const Vec3 corners[4] = {s.pos - right * h - up * h, s.pos + right * h - up * h, s.pos + right * h + up * h,
-                                 s.pos - right * h + up * h};
-        const float uvs[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+        Vec3 width = right * h, height = up * h;
+        const float x = dot(right, s.streak), y = dot(up, s.streak);
+        const float screen_length = std::hypot(x, y);
+        if (screen_length > 0.001f) {
+            width = (right * y - up * x) * (h / screen_length);
+            height = (right * x + up * y) * (h / screen_length + 0.5f);
+        }
+        const Vec3 corners[4] = {s.pos - width - height, s.pos + width - height, s.pos + width + height,
+                                 s.pos - width + height};
+        const auto& uv = sprite_uvs_[std::size_t(s.image)];
+        const float uvs[4][2] = {{uv[0], uv[1]}, {uv[2], uv[1]}, {uv[2], uv[3]}, {uv[0], uv[3]}};
         const int idx[6] = {0, 1, 2, 0, 2, 3};
         for (int k : idx) {
             BillboardVertex v;
@@ -119,6 +152,7 @@ void ParticleRenderer::draw(const ParticleSystem& system, const Mat4& vp, const 
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
     glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDrawArrays(GL_TRIANGLES, 0, GLsizei(verts.size()));
     glDisable(GL_BLEND);
     glDepthMask(GL_TRUE);

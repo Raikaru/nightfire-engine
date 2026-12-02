@@ -1,7 +1,16 @@
 #include "driving/scene_renderer.hpp"
 
+#include <SDL3/SDL.h>
+
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+
+#include "driving/driving_level.hpp"
+#include "driving/car_weapons.hpp"
 
 namespace nf::driving {
 
@@ -20,6 +29,80 @@ Mat4 drive_view_matrix(const Vec3& eye, const Vec3& target, const Vec3& up) {
 using namespace nf::gl;
 
 namespace {
+
+// The driving executable draws flight streaks and does not expose a
+// standalone flight body in the archives. These small silhouettes mark its
+// simulated point while the existing particle path draws the stock-style trails.
+SceneMesh projectile_body(bool torpedo) {
+    constexpr int sides = 10;
+    constexpr float tau = 6.2831853f;
+    const float radius = torpedo ? 0.14f : 0.105f;
+    const float half_length = torpedo ? 0.83f : 0.77f;
+    SceneMesh mesh;
+    auto& body = mesh.batches.emplace_back();
+    constexpr float profile[][2] = {{-1.0f, 0.0f}, {-1.0f, 0.57f}, {-0.86f, 0.89f}, {0.50f, 1.0f},
+                                    {0.83f, 0.79f}, {1.0f, 0.17f}, {1.01f, 0.0f}};
+    for (const auto& ring : profile)
+        for (int i = 0; i < sides; ++i) {
+            const float angle = tau * float(i) / sides;
+            const float x = std::cos(angle), y = std::sin(angle);
+            const auto grey = static_cast<std::uint32_t>(157.0f + 27.0f * y - 15.0f * x);
+            const std::uint32_t color = 0xff000000u | grey | (grey + 10) << 8 | (grey + 9) << 16;
+            body.vertices.push_back({{x * radius * ring[1], y * radius * ring[1], half_length * ring[0]},
+                                     {0, 0}, color});
+        }
+    for (std::uint32_t j = 0; j + 1 < std::size(profile); ++j)
+        for (std::uint32_t i = 0; i < sides; ++i) {
+            const auto a = j * sides + i, b = j * sides + (i + 1) % sides;
+            body.indices.insert(body.indices.end(), {a, b, a + sides, b, b + sides, a + sides});
+        }
+    // Small tail vanes improve the silhouette at an oblique angle.
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        const float angle = tau * float(i) / 4.0f;
+        const float x = std::cos(angle) * radius, y = std::sin(angle) * radius;
+        const auto index = static_cast<std::uint32_t>(body.vertices.size());
+        body.vertices.push_back({{x, y, -half_length * 0.30f}, {0, 0}, 0xff8d9694u});
+        body.vertices.push_back({{x, y, -half_length * 0.93f}, {0, 0}, 0xffa1a8a4u});
+        body.vertices.push_back({{x * 1.8f, y * 1.8f, -half_length * 0.85f}, {0, 0}, 0xffa1a8a4u});
+        body.indices.insert(body.indices.end(), {index, index + 1, index + 2});
+    }
+    return mesh;
+}
+
+std::vector<std::uint32_t> load_track_texture_override(const std::filesystem::path& path, const SshImage& stock,
+                                                       unsigned& scale) {
+    std::error_code error;
+    if (!std::filesystem::exists(path, error)) {
+        if (error) SDL_Log("Driving texture override %s: %s", path.string().c_str(), error.message().c_str());
+        return {};
+    }
+    using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
+    Surface png(SDL_LoadPNG(path.string().c_str()), SDL_DestroySurface);
+    if (!png) {
+        SDL_Log("Driving texture override %s: %s", path.string().c_str(), SDL_GetError());
+        return {};
+    }
+    const unsigned factor = unsigned(png->w) == stock.width * 4 ? 4 : 2;
+    if (unsigned(png->w) != stock.width * factor || unsigned(png->h) != stock.height * factor) {
+        SDL_Log("Driving texture override %s: expected a 2x or 4x replacement for %ux%u",
+                path.string().c_str(), stock.width, stock.height);
+        return {};
+    }
+    Surface rgba(SDL_ConvertSurface(png.get(), SDL_PIXELFORMAT_RGBA32), SDL_DestroySurface);
+    if (!rgba) {
+        SDL_Log("Driving texture override %s: %s", path.string().c_str(), SDL_GetError());
+        return {};
+    }
+    // Driving SSH pixels and the PNG decoder both use a top-row-first layout.
+    const std::size_t width = rgba->w, height = rgba->h;
+    std::vector<std::uint32_t> pixels(width * height);
+    for (std::size_t row = 0; row < height; ++row)
+        std::memcpy(pixels.data() + row * width, static_cast<const std::uint8_t*>(rgba->pixels) + row * rgba->pitch,
+                    width * sizeof(std::uint32_t));
+    scale = factor;
+    SDL_Log("Driving texture override loaded: %s (%dx%d)", path.string().c_str(), rgba->w, rgba->h);
+    return pixels;
+}
 
 const char* kVertexShader = R"(#version 330 core
 layout(location = 0) in vec3 a_pos;
@@ -59,6 +142,10 @@ uniform float u_alpha_ref;
 uniform float u_fogged;
 uniform float u_min_view_depth;
 uniform bool u_light_enabled;
+uniform bool u_sky_pass, u_island_daylight;
+uniform float u_sky_time;
+uniform int u_sky_motion;
+uniform mat4 u_model;
 uniform vec3 u_eye, u_key_dir, u_key_colour;
 uniform int u_lamp_count;
 uniform vec3 u_lamps[12];
@@ -69,11 +156,32 @@ uniform int u_street_lamp_count;
 uniform vec4 u_street_lamps[24];   // xyz: source, w: radius squared
 uniform vec3 u_street_colours[24];
 uniform vec4 u_glare_halo, u_glare_spike; // rgb: additive tint, w: size within the billboard
+uniform bool u_water;
+uniform int u_water_surface; // 0: no caustics, 1: solid surface, 2: sand
+uniform vec4 u_water_layers[2];
+uniform vec3 u_water_axis;
+uniform float u_water_time;
+uniform sampler2D u_water_texture0, u_water_texture1;
+uniform bool u_searchlight_beam;
+uniform bool u_sensor_laser;
+uniform bool u_guided_camera;
+uniform int u_vehicle_finish;
+uniform bool u_reflection_ready;
+uniform samplerCube u_reflection_cube;
+uniform float u_vehicle_damage;
+uniform vec3 u_glass_normal;
+uniform int u_searchlight_count;
+uniform vec4 u_searchlight_origins[3]; // xyz origin, w reach
+uniform vec4 u_searchlight_axes[3];    // xyz direction, w far-end radius
 out vec4 o_color;
+vec3 camera_colour(vec3 rgb) {
+    if (!u_guided_camera) return rgb;
+    return vec3(rgb.r * 1.08 + 0.027, rgb.g * 0.10, rgb.b * 0.14);
+}
 void main() {
     if (u_lamp_glow) {
         vec2 p = v_uv * 2.0 - 1.0;
-        if (u_night) {
+        if (u_night || u_water || u_island_daylight) {
             vec2 hp = p / max(u_glare_halo.w, 0.01);
             vec2 sp = p / max(u_glare_spike.w, 0.01);
             float halo = exp(-4.7 * dot(hp, hp)) * (1.0 - smoothstep(0.66, 1.0, dot(hp, hp)));
@@ -82,8 +190,8 @@ void main() {
             float spike = exp(-60.0 * min(abs(diagonals.x), abs(diagonals.y))) * exp(-4.4 * dot(sp, sp));
             float core = exp(-240.0 * dot(p, p));
             float visibility = 1.0 - smoothstep(68.0, 205.0, v_depth);
-            o_color = vec4(1.0 * u_glare_halo.rgb * halo + u_glare_spike.rgb * (1.7 * spike) +
-                           vec3(1.0, 0.92, 0.69) * core, visibility);
+            o_color = vec4(camera_colour(u_glare_halo.rgb * halo + u_glare_spike.rgb * (1.7 * spike) +
+                                         vec3(1.0, 0.92, 0.69) * core), visibility);
             return;
         }
         float r2 = dot(p, p);
@@ -95,15 +203,103 @@ void main() {
         return;
     }
     if (v_depth < u_min_view_depth) discard;
-    vec4 t = texture(u_tex, v_uv) * v_color;
+    vec2 sample_uv = v_uv;
+    if (u_sky_pass && u_sky_motion == 1) sample_uv += u_sky_time * vec2(0.006, -0.002);
+    if (u_sky_pass && u_sky_motion == 2) {
+        vec2 swell_uv = v_uv + u_sky_time * vec2(-0.011, 0.016);
+        vec2 ripple_uv = v_uv * 1.7 + u_sky_time * vec2(0.008, -0.009);
+        vec4 crest = texture(u_tex, swell_uv, -1.4);
+        vec4 ripple = texture(u_tex, ripple_uv, -1.1);
+        vec3 surface = crest.rgb * 0.70 + ripple.rgb * 0.30;
+        vec3 water = mix(vec3(0.16, 0.20, 0.28), surface, 0.48 + 0.52 * crest.a);
+
+        // Use the stock wave texture's crest mask on two crossing layers.
+        // The rising edges catch the light while the troughs keep their blue.
+        float edge = crest.a - texture(u_tex, swell_uv + vec2(0.004, 0.008), -1.4).a;
+        float peak = 0.72 * crest.a + 0.28 * ripple.a + 0.35 * max(edge, 0.0);
+        float sheen = smoothstep(0.24, 0.46, peak);
+        float glint = smoothstep(0.34, 0.56, peak);
+        vec3 ray = normalize(v_world - u_model[3].xyz);
+        float grazing = 1.0 - smoothstep(0.02, 0.38, abs(ray.y));
+        float sunward = max(0.0, dot(ray.xz, u_key_dir.xz));
+        float reflected = sheen * (0.20 + 0.18 * grazing + 0.12 * sunward) + glint * 0.50;
+        water += vec3(0.75, 0.87, 1.0) * reflected;
+        o_color = vec4(camera_colour(water), 1.0);
+        return;
+    }
+    vec4 t = texture(u_tex, sample_uv) * v_color;
+    if (u_sensor_laser) {
+        float visibility = 1.0 - smoothstep(23.0, 170.0, length(v_world - u_eye));
+        o_color = vec4(camera_colour(vec3(1.0, 0.065, 0.04)), clamp(3.5 * t.a * t.r, 0.0, 0.85) * visibility);
+        return;
+    }
     if (t.a < u_alpha_ref) discard;
-    vec3 lighting = u_ambient;
-    if (u_light_enabled) {
+    if (u_searchlight_beam) {
+        float across = abs(2.0 * v_uv.x - 1.0);
+        float edge = 1.0 - smoothstep(0.10, 0.99, across);
+        float fade = smoothstep(0.0, 0.12, v_uv.y) * (1.0 - smoothstep(0.66, 1.0, v_uv.y));
+        float distance_to_viewer = length(v_world - u_eye);
+        float visibility = 1.0 - smoothstep(30.0, u_fog_range.y, distance_to_viewer);
+        // The stock beam uses the jbsn strip. Its brightness varies along
+        // the sheet, which we retain while letting the water tint the light.
+        float ripple = 0.75 + 0.25 * t.r;
+        o_color = vec4(vec3(0.69, 0.85, 0.83), 0.38 * edge * fade * visibility * ripple);
+        return;
+    }
+    vec3 lighting = u_sky_pass ? vec3(1.0) : u_ambient;
+    if (u_light_enabled && u_water) {
+        bool sand = u_water_surface == 2;
+        float sunlight = sand ? 1.14 : 0.19;
+        lighting = u_ambient * (sand ? 1.08 : 0.86) + u_key_colour * u_key_dir.y * sunlight;
+        if (sand) lighting *= vec3(1.06, 0.96, 1.00);
+        if (u_water_surface != 0) {
+            vec2 surface = v_world.xz - v_world.y * u_key_dir.xz / max(u_key_dir.y, 0.2);
+            vec2 projected = vec2(dot(surface, u_water_axis.xy),
+                                  dot(surface, vec2(-u_water_axis.y, u_water_axis.x)));
+            vec2 uv0 = projected * u_water_layers[0].xy + u_water_time * u_water_layers[0].zw;
+            vec2 uv1 = -projected.yx * u_water_layers[1].xy + u_water_time * u_water_layers[1].zw;
+            float pattern0 = texture(u_water_texture0, uv0).g;
+            float pattern1 = texture(u_water_texture1, uv1).g;
+            // The PS2 advances CausticControl.w by 0.014 per 60 Hz tick.
+            // The broad moving pools in the stock footage are strongest on
+            // sand. Scrolling stock textures break up the interference bands.
+            float phase = u_water_time * (0.014 * 60.0);
+            float wave0 = sin(dot(projected, vec2(0.14, 0.10)) + phase + 0.9 * pattern0);
+            float wave1 = sin(dot(projected, vec2(-0.08, 0.17)) - phase * 0.71 + 0.7 * pattern1);
+            float bands = 0.5 + 0.28 * wave0 + 0.21 * wave1;
+            float pools = smoothstep(0.37, 0.82, bands + 0.16 * (pattern0 - pattern1));
+            // Preserve baked surface colours. Only the animated term depends
+            // on orientation, with some scattered light left on steep faces.
+            vec3 normal = cross(dFdx(v_world), dFdy(v_world));
+            float facing = abs(dot(normal, u_key_dir)) * inversesqrt(max(dot(normal, normal), 1e-20));
+            float response = sand ? mix(0.63, 1.0, facing) : mix(0.22, 0.63, facing);
+            float scatter = mix(0.27, 1.0, smoothstep(-185.0, -18.0, v_world.y));
+            lighting += vec3(0.30, 0.40, 0.37) * (pools - 0.40) * response * scatter;
+        }
+        for (int i = 0; i < u_searchlight_count; ++i) {
+            vec3 displacement = v_world - u_searchlight_origins[i].xyz;
+            vec3 axis = u_searchlight_axes[i].xyz;
+            float axial = dot(displacement, axis);
+            float reach = u_searchlight_origins[i].w;
+            float fraction = axial / reach;
+            float radius = mix(0.16, 1.0, clamp(fraction, 0.0, 1.0)) * u_searchlight_axes[i].w;
+            float radial = length(displacement - axial * axis) / radius;
+            float soft_cone = 1.0 - smoothstep(0.35, 1.0, radial);
+            float range = smoothstep(0.0, 0.16, fraction) * (1.0 - smoothstep(1.0, 1.08, fraction));
+            lighting += vec3(0.28, 0.34, 0.31) * range * soft_cone;
+        }
+    } else if (u_light_enabled) {
         vec3 normal = normalize(cross(dFdx(v_world), dFdy(v_world)));
         if (dot(normal, u_eye - v_world) < 0.0) normal = -normal;
-        lighting = lighting * (u_night ? vec3(0.60, 0.64, 0.73) : vec3(0.87)) +
-                   u_key_colour * max(dot(normal, u_key_dir), 0.0);
-        if (u_night) {
+        if (u_island_daylight) {
+            // Retain the authored vertex bake under the outdoor light. The
+            // directional term also lights vehicle panels and animated props.
+            lighting += u_key_colour * (0.16 + 0.23 * max(dot(normal, u_key_dir), 0.0));
+        } else {
+            lighting = lighting * (u_night ? vec3(0.60, 0.64, 0.73) : vec3(0.87)) +
+                       u_key_colour * max(dot(normal, u_key_dir), 0.0);
+        }
+        if (u_night || u_island_daylight) {
             vec3 spill = vec3(0.0);
             for (int i = 0; i < u_street_lamp_count; ++i) {
                 vec3 offset = u_street_lamps[i].xyz - v_world;
@@ -143,20 +339,60 @@ void main() {
         }
     }
     vec3 lit = t.rgb * lighting;
+    if (u_vehicle_finish != 0) {
+        vec3 eye = normalize(u_eye - v_world);
+        bool glass = u_vehicle_finish == 2;
+        vec3 n = normalize(glass ? u_glass_normal : cross(dFdx(v_world), dFdy(v_world)));
+        n = faceforward(n, -eye, n);
+        vec3 mirror = reflect(-eye, n);
+        float fresnel = pow(1.0 - clamp(dot(eye, n), 0.0, 1.0), 4.0);
+        vec3 reflected = u_reflection_ready
+            ? textureLod(u_reflection_cube, mirror, glass ? 1.2 : 2.7).rgb
+            : vec3(0.15, 0.19, 0.21);
+        float sun = pow(max(dot(mirror, normalize(u_key_dir)), 0.0), glass ? 42.0 : 22.0);
+        if (glass) {
+            float cracks = smoothstep(0.53, 0.68, u_vehicle_damage);
+            vec3 tint = mix(vec3(0.106, 0.13, 0.106) * lighting, lit, cracks);
+            lit = mix(tint, reflected * vec3(0.82, 0.92, 0.98), (0.30 + 0.35 * fresnel) * (1.0 - 0.55 * cracks));
+        } else {
+            lit += reflected * (0.14 + 0.23 * fresnel);
+        }
+        lit += u_key_colour * sun * (glass ? 0.12 : 0.28);
+    }
     if (u_light_enabled) lit /= 1.0 + max(lit - 0.82, 0.0) * 0.8;
-    float f = mix(1.0, clamp((u_fog_range.y - v_depth) / (u_fog_range.y - u_fog_range.x), 0.0, 1.0), u_fogged);
-    o_color = vec4(mix(u_fog_color, lit, f), t.a);
+    float distance = u_water ? length(v_world - u_eye) : v_depth;
+    float f = clamp((u_fog_range.y - distance) / (u_fog_range.y - u_fog_range.x), 0.0, 1.0);
+    if (u_water) f = (exp(1.65 * f) - 1.0) / (exp(1.65) - 1.0);
+    if (u_island_daylight && u_fogged > 0.5 && distance > u_fog_range.y * 0.83) {
+        // Fade distant silhouettes into the sky instead of leaving solid
+        // fog-coloured polygons past the coastal draw distance.
+        float coverage = 1.0 - smoothstep(0.83 * u_fog_range.y, u_fog_range.y, distance);
+        float threshold = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
+        if (coverage <= threshold) discard;
+    }
+    f = mix(1.0, f, u_fogged);
+    o_color = vec4(camera_colour(mix(u_fog_color, lit, f)), u_vehicle_finish == 2 ? 1.0 : t.a);
 }
 )";
 
 }  // namespace
 
-SceneRenderer::SceneRenderer(const std::vector<SshFile>& shapes) : level_shapes_(shapes) {
+SceneRenderer::SceneRenderer(const std::vector<SshFile>& shapes, std::string_view track,
+                             const std::filesystem::path& game_dir)
+    : level_shapes_(shapes), track_(track) {
+    if (const char* dir = std::getenv("NIGHTFIRE_TEXTURE_OVERRIDES"); dir && *dir)
+        texture_override_dir_ = dir;
+    else if (track == "uw_mis11" && !game_dir.empty())
+        texture_override_dir_ = game_dir / "texture-overrides";
     program_ = compile_program(kVertexShader, kFragmentShader);
     u_mvp_ = glGetUniformLocation(program_, "u_mvp");
     u_fog_color_ = glGetUniformLocation(program_, "u_fog_color");
     u_fog_range_ = glGetUniformLocation(program_, "u_fog_range");
     u_ambient_ = glGetUniformLocation(program_, "u_ambient");
+    u_sky_pass_ = glGetUniformLocation(program_, "u_sky_pass");
+    u_sky_time_ = glGetUniformLocation(program_, "u_sky_time");
+    u_sky_motion_ = glGetUniformLocation(program_, "u_sky_motion");
+    u_island_daylight_ = glGetUniformLocation(program_, "u_island_daylight");
     u_fogged_ = glGetUniformLocation(program_, "u_fogged");
     u_min_view_depth_ = glGetUniformLocation(program_, "u_min_view_depth");
     u_underlay_near_ = glGetUniformLocation(program_, "u_underlay_near");
@@ -175,17 +411,44 @@ SceneRenderer::SceneRenderer(const std::vector<SshFile>& shapes) : level_shapes_
     u_street_colours_ = glGetUniformLocation(program_, "u_street_colours[0]");
     u_glare_halo_ = glGetUniformLocation(program_, "u_glare_halo");
     u_glare_spike_ = glGetUniformLocation(program_, "u_glare_spike");
+    u_water_ = glGetUniformLocation(program_, "u_water");
+    u_water_surface_ = glGetUniformLocation(program_, "u_water_surface");
+    u_water_layers_ = glGetUniformLocation(program_, "u_water_layers[0]");
+    u_water_axis_ = glGetUniformLocation(program_, "u_water_axis");
+    u_water_time_ = glGetUniformLocation(program_, "u_water_time");
+    u_searchlight_count_ = glGetUniformLocation(program_, "u_searchlight_count");
+    u_searchlight_origins_ = glGetUniformLocation(program_, "u_searchlight_origins[0]");
+    u_searchlight_axes_ = glGetUniformLocation(program_, "u_searchlight_axes[0]");
+    u_searchlight_beam_ = glGetUniformLocation(program_, "u_searchlight_beam");
+    u_sensor_laser_ = glGetUniformLocation(program_, "u_sensor_laser");
+    u_vehicle_finish_ = glGetUniformLocation(program_, "u_vehicle_finish");
+    u_reflection_ready_ = glGetUniformLocation(program_, "u_reflection_ready");
+    u_vehicle_damage_ = glGetUniformLocation(program_, "u_vehicle_damage");
+    u_glass_normal_ = glGetUniformLocation(program_, "u_glass_normal");
+    u_guided_camera_ = glGetUniformLocation(program_, "u_guided_camera");
     for (std::size_t i = 0; i < u_lamps_.size(); ++i)
         u_lamps_[i] = glGetUniformLocation(program_, ("u_lamps[" + std::to_string(i) + "]").c_str());
     glUseProgram(program_);
     glUniform1i(glGetUniformLocation(program_, "u_tex"), 0);
     glUniform3f(u_fog_color_, 0.6f, 0.65f, 0.7f);
     glUniform4f(u_fog_range_, 400.0f, 1500.0f, 0, 0);
+    glUniform1i(glGetUniformLocation(program_, "u_reflection_cube"), 3);
+    glActiveTexture(GL_TEXTURE3);
+    glGenTextures(1, &reflection_fallback_);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, reflection_fallback_);
+    constexpr std::uint32_t neutral_sky = 0xff363026u;
+    for (int face = 0; face < 6; ++face)
+        glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + GLenum(face), 0, GL_RGBA8, 1, 1,
+                     0, GL_RGBA, GL_UNSIGNED_BYTE, &neutral_sky);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glActiveTexture(GL_TEXTURE0);
     glUniform3f(u_ambient_, 1.0f, 1.0f, 1.0f);
     const std::uint32_t white = 0xFFFFFFFF;
     glGenTextures(1, &white_);
     glBindTexture(GL_TEXTURE_2D, white_);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+    projectile_meshes_[0] = upload(projectile_body(false));
+    projectile_meshes_[1] = upload(projectile_body(true));
 }
 
 SceneRenderer::~SceneRenderer() {
@@ -196,8 +459,17 @@ SceneRenderer::~SceneRenderer() {
             glDeleteBuffers(2, bufs);
         }
     for (const auto& [_, texture] : textures_) glDeleteTextures(1, &texture);
+    if (reflection_fbo_) glDeleteFramebuffers(1, &reflection_fbo_);
+    glDeleteTextures(1, &reflection_cube_);
+    glDeleteTextures(1, &reflection_depth_);
+    glDeleteTextures(1, &reflection_fallback_);
     glDeleteTextures(1, &white_);
     glDeleteProgram(program_);
+}
+
+void SceneRenderer::set_guided_camera(bool enabled) const {
+    glUseProgram(program_);
+    glUniform1i(u_guided_camera_, enabled);
 }
 
 void SceneRenderer::set_fog(const Vec3& color, float start, float end) {
@@ -221,9 +493,158 @@ void SceneRenderer::set_key_light(const Vec3& direction, const Vec3& colour) {
         lamp_glow_ = upload(mesh);
     }
     lighting_ = true;
+    set_vehicle_sun(direction, colour);
+}
+
+void SceneRenderer::set_vehicle_sun(const Vec3& direction, const Vec3& colour) {
     glUseProgram(program_);
     glUniform3f(u_key_dir_, direction[0], direction[1], direction[2]);
     glUniform3f(u_key_colour_, colour[0], colour[1], colour[2]);
+}
+
+void SceneRenderer::update_vehicle_reflections(Handle track, std::optional<Handle> sky,
+                                               const Vec3& position, const Vec3& eye, float damage) {
+    constexpr int resolution = 64;
+    glUseProgram(program_);
+    glUniform3f(u_eye_, eye[0], eye[1], eye[2]);
+    glUniform1f(u_vehicle_damage_, damage);
+    if (reflection_ready_ && reflection_face_ == 6 && length(position - reflection_origin_) < 5.0f) return;
+    if (reflection_face_ == 6) {
+        reflection_face_ = 0;
+        reflection_origin_ = position;
+    }
+    GLint framebuffer = 0;
+    GLint viewport[4]{};
+    GLfloat clear[4]{};
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, clear);
+    const bool scissor = glIsEnabled(GL_SCISSOR_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    if (!reflection_fbo_) {
+        glGenFramebuffers(1, &reflection_fbo_);
+        glActiveTexture(GL_TEXTURE3);
+        glGenTextures(1, &reflection_cube_);
+        glBindTexture(GL_TEXTURE_CUBE_MAP, reflection_cube_);
+        for (int face = 0; face < 6; ++face)
+            glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + GLenum(face), 0, GL_RGB8, resolution, resolution,
+                         0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        for (GLenum axis : {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_WRAP_R})
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, axis, GL_CLAMP_TO_EDGE);
+        glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+        glGenTextures(1, &reflection_depth_);
+        glBindTexture(GL_TEXTURE_2D, reflection_depth_);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, resolution, resolution,
+                     0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, reflection_fbo_);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, reflection_depth_, 0);
+    } else {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, reflection_fbo_);
+    }
+    constexpr Vec3 forward[] = {{1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}};
+    constexpr Vec3 up[] = {{0,-1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}, {0,-1,0}, {0,-1,0}};
+    const Vec3 origin = reflection_origin_ + Vec3{0.0f, 0.9f, 0.0f};
+    Mat4 projection = perspective(1.5707963f, 1.0f, 0.65f, 90.0f);
+    // The driving camera has mirrored screen handedness relative to cube-map faces.
+    projection[0] *= -1.0f;
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, reflection_fallback_);
+    glUniform1i(u_reflection_ready_, 0);
+    glViewport(0, 0, resolution, resolution);
+    const int end = reflection_ready_ ? reflection_face_ + 1 : 6;
+    for (; reflection_face_ < end; ++reflection_face_) {
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_CUBE_MAP_POSITIVE_X + GLenum(reflection_face_), reflection_cube_, 0);
+        if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) break;
+        glClearColor(0.49f, 0.60f, 0.67f, 1.0f);
+        glDepthMask(GL_TRUE);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        const Mat4 vp = mul(projection, drive_view_matrix(origin, origin + forward[reflection_face_], up[reflection_face_]));
+        if (sky) draw_sky(*sky, vp, origin);
+        draw(track, vp);
+    }
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GLuint(framebuffer));
+    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    glClearColor(clear[0], clear[1], clear[2], clear[3]);
+    if (scissor) glEnable(GL_SCISSOR_TEST);
+    glActiveTexture(GL_TEXTURE3);
+    if (reflection_face_ == 6) {
+        glBindTexture(GL_TEXTURE_CUBE_MAP, reflection_cube_);
+        glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
+        reflection_ready_ = true;
+    }
+    glBindTexture(GL_TEXTURE_CUBE_MAP, reflection_ready_ ? reflection_cube_ : reflection_fallback_);
+    glUniform1i(u_reflection_ready_, reflection_ready_);
+    glActiveTexture(GL_TEXTURE0);
+}
+
+void SceneRenderer::set_water_lighting(const WaterLighting& settings) {
+    water_textures_[0] = texture_for("wat1", {});
+    water_textures_[1] = texture_for("wat3", {});
+    glUseProgram(program_);
+    glUniform1i(glGetUniformLocation(program_, "u_water_texture0"), 1);
+    glUniform1i(glGetUniformLocation(program_, "u_water_texture1"), 2);
+    glUniform1i(u_water_, 1);
+    glUniform4fv(u_water_layers_, GLsizei(settings.layers.size()), settings.layers[0].data());
+    glUniform3f(u_water_axis_, std::cos(settings.sun_yaw), std::sin(settings.sun_yaw), 0.0f);
+    SceneMesh beam;
+    auto& strip = beam.batches.emplace_back();
+    strip.shape = "jbsn";
+    strip.translucent = true;
+    strip.vertices = {{{-0.16f, 0, 0}, {0, 0}, 0xffffffffu},
+                      {{ 0.16f, 0, 0}, {1, 0}, 0xffffffffu},
+                      {{-1.0f, 0, 1}, {0, 1}, 0xffffffffu},
+                      {{ 1.0f, 0, 1}, {1, 1}, 0xffffffffu}};
+    strip.indices = {0, 1, 2, 2, 1, 3};
+    underwater_beam_ = upload(beam);
+}
+
+void SceneRenderer::set_water_view(const Vec3& eye, float elapsed, std::span<const UnderwaterSearchlight> lights) {
+    glUseProgram(program_);
+    glUniform3f(u_eye_, eye[0], eye[1], eye[2]);
+    glUniform1f(u_water_time_, elapsed);
+    std::array<std::array<float, 4>, kSearchlightLimit> origins{}, axes{};
+    std::size_t count = 0;
+    for (const auto& light : lights) {
+        if (light.reach <= 0.0f || light.radius <= 0.0f) continue;
+        origins[count] = {light.origin[0], light.origin[1], light.origin[2], light.reach};
+        axes[count] = {light.direction[0], light.direction[1], light.direction[2], light.radius};
+        if (++count == kSearchlightLimit) break;
+    }
+    glUniform1i(u_searchlight_count_, GLsizei(count));
+    if (count != 0) {
+        glUniform4fv(u_searchlight_origins_, GLsizei(count), origins[0].data());
+        glUniform4fv(u_searchlight_axes_, GLsizei(count), axes[0].data());
+    }
+    for (std::size_t i = 0; i < water_textures_.size(); ++i) {
+        glActiveTexture(GL_TEXTURE1 + GLenum(i));
+        glBindTexture(GL_TEXTURE_2D, water_textures_[i]);
+    }
+    glActiveTexture(GL_TEXTURE0);
+}
+
+void SceneRenderer::draw_underwater_searchlights(std::span<const UnderwaterSearchlight> lights,
+                                                const Mat4& view_projection, const Vec3& eye) const {
+    if (!water_textures_[0] || lights.empty()) return;
+    glUseProgram(program_);
+    glUniform1i(u_searchlight_beam_, 1);
+    for (const auto& light : lights) {
+        if (light.reach <= 0.0f || light.radius <= 0.0f) continue;
+        const Vec3 ahead = light.direction * light.reach;
+        Vec3 lateral = cross(light.direction, eye - (light.origin + ahead * 0.5f));
+        if (length(lateral) < 1e-4f) lateral = cross(light.direction, Vec3{0, 1, 0});
+        if (length(lateral) < 1e-4f) lateral = cross(light.direction, Vec3{1, 0, 0});
+        if (length(lateral) < 1e-4f) continue;
+        lateral = lateral * (light.radius / length(lateral));
+        const Vec3 normal = cross(light.direction, lateral);
+        const Mat4 beam{lateral[0], lateral[1], lateral[2], 0, normal[0], normal[1], normal[2], 0,
+                        ahead[0], ahead[1], ahead[2], 0, light.origin[0], light.origin[1], light.origin[2], 1};
+        draw(underwater_beam_, view_projection, beam, false);
+    }
+    glUniform1i(u_searchlight_beam_, 0);
 }
 
 void SceneRenderer::set_view_lights(const Vec3& eye, std::span<const Vec3> lamps, const Vec3& sled,
@@ -242,7 +663,8 @@ void SceneRenderer::set_view_lights(const Vec3& eye, std::span<const Vec3> lamps
     }
 }
 
-void SceneRenderer::set_street_lights(const Vec3& eye, const Vec3& target, std::span<const TrackLamp> lamps) {
+void SceneRenderer::set_street_lights(const Vec3& eye, const Vec3& target, std::span<const TrackLamp> lamps,
+                                      bool daylight) {
     const Vec3 aim = target - eye;
     const Vec3 forward = aim * (1.0f / std::max(length(aim), 0.001f));
     const auto priority = [&](const TrackLamp& lamp) {
@@ -263,7 +685,8 @@ void SceneRenderer::set_street_lights(const Vec3& eye, const Vec3& target, std::
         colours[i] = lamp.colour;
     }
     glUseProgram(program_);
-    glUniform1i(u_night_, 1);
+    glUniform1i(u_night_, !daylight);
+    glUniform1i(u_island_daylight_, daylight);
     glUniform3f(u_eye_, eye[0], eye[1], eye[2]);
     glUniform1i(u_street_lamp_count_, int(street_lamp_count_));
     if (street_lamp_count_ != 0) {
@@ -282,16 +705,24 @@ GLuint SceneRenderer::texture_for(const std::string& shape, const std::vector<co
     const auto key = std::make_pair(file, ref->image);
     if (auto it = textures_.find(key); it != textures_.end()) return it->second;
     const SshImage& img = file->images[ref->image];
+    unsigned scale = 1;
+    std::vector<std::uint32_t> replacement;
+    const bool file_shape = shape.size() == 4 && shape.find_first_not_of(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == std::string::npos;
+    if (!texture_override_dir_.empty() && ref->file >= pools.size() && file_shape)
+        replacement = load_track_texture_override(texture_override_dir_ / (track_ + "-" + shape + ".png"), img, scale);
     GLuint id;
     glGenTextures(1, &id);
     glBindTexture(GL_TEXTURE_2D, id);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(img.width), GLsizei(img.height), 0, GL_RGBA, GL_UNSIGNED_BYTE,
-                 img.rgba.data());
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(img.width * scale), GLsizei(img.height * scale), 0, GL_RGBA,
+                 GL_UNSIGNED_BYTE, replacement.empty() ? img.rgba.data() : replacement.data());
     glGenerateMipmap(GL_TEXTURE_2D);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    // The painted horizon meets the lower edge of these sky textures.
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
+                    shape == "jsky" || shape == "jsk1" ? GL_CLAMP_TO_EDGE : GL_REPEAT);
     textures_[key] = id;
     return id;
 }
@@ -320,18 +751,65 @@ SceneRenderer::Handle SceneRenderer::upload(const SceneMesh& mesh, const std::ve
         g.alpha_test = b.alpha_test;
         g.translucent = b.translucent;
         g.fogged = b.fogged;
+        g.sand = b.shape == "sand" || b.shape == "osnd";
+        g.sensor_laser = b.shape == "las2" && track_ == "uw_mis11";
+        g.finish = b.finish;
+        g.sky_motion = b.shape == "jcld" ? 1 : b.shape == "ocn1" ? 2 : 0;
+        g.reflection_normal = b.reflection_normal;
+        if (g.sensor_laser) g.translucent = true;
         gm.batches.push_back(g);
     }
     meshes_.push_back(std::move(gm));
     return {meshes_.size() - 1};
 }
-void SceneRenderer::draw_sky(Handle h, const Mat4& view_projection, const Vec3& eye) const {
+void SceneRenderer::draw_sky(Handle h, const Mat4& view_projection, const Vec3& eye, float elapsed) const {
     Mat4 model = identity();
     model[12] = eye[0];
     model[13] = eye[1];
     model[14] = eye[2];
-    draw(h, view_projection, model, false);
+    if (track_ == "junglea_mis13a") {
+        glUseProgram(program_);
+        glUniform1i(u_sky_pass_, 1);
+        glUniform1f(u_sky_time_, elapsed);
+        draw(h, view_projection, model, false);
+        glUniform1i(u_sky_pass_, 0);
+    } else {
+        draw(h, view_projection, model, false);
+    }
     glClear(GL_DEPTH_BUFFER_BIT);
+}
+
+void SceneRenderer::upload_pickups(const std::map<std::string_view, SceneMesh>& meshes) {
+    for (const auto& [kind, mesh] : meshes) pickup_meshes_.emplace(kind, upload(mesh));
+}
+
+bool SceneRenderer::draw_pickup(std::string_view kind, const Mat4& view_projection, const Vec3& position,
+                                float time) const {
+    if (kind == "torpedo" || kind == "remote_torpedo") kind = "missiles";
+    const auto pickup = pickup_meshes_.find(kind);
+    if (pickup == pickup_meshes_.end()) return false;
+    const float phase = time * 1.35f;
+    draw(pickup->second, view_projection, quat_trans_to_mat({0, std::sin(phase), 0, std::cos(phase)}, position));
+    return true;
+}
+
+bool SceneRenderer::draw_projectile(const Projectile& projectile, const Mat4& view_projection) const {
+    const bool torpedo = projectile.kind == SecondaryKind::Torpedoes ||
+                         projectile.kind == SecondaryKind::RemoteTorpedoes;
+    if (!torpedo && projectile.kind != SecondaryKind::Rockets && projectile.kind != SecondaryKind::Missiles)
+        return false;
+    const float speed = length(projectile.vel);
+    if (speed < 1e-4f) return true;
+    const Vec3 axis = projectile.vel * (1.0f / speed);
+    Vec3 right = cross(Vec3{0, 1, 0}, axis);
+    if (length(right) < 0.01f) right = cross(Vec3{0, 0, 1}, axis);
+    right = right * (1.0f / length(right));
+    const Vec3 up = cross(axis, right);
+    const auto& p = projectile.pos;
+    const Mat4 pose{right[0], right[1], right[2], 0, up[0], up[1], up[2], 0,
+                    axis[0], axis[1], axis[2], 0, p[0], p[1], p[2], 1};
+    draw(projectile_meshes_[torpedo ? 1 : 0], view_projection, pose);
+    return true;
 }
 
 void SceneRenderer::upload_track_props(std::span<const TrackSmackable> props) {
@@ -373,8 +851,8 @@ void SceneRenderer::draw_track_props(const Mat4& view_projection, std::span<cons
 }
 
 void SceneRenderer::draw_lamp_glows(const Mat4& view_projection, const Vec3& eye, const Vec3& target,
-                                    const Vec3& up) const {
-    if (!lighting_ || (lamp_count_ == 0 && street_lamp_count_ == 0)) return;
+                                    const Vec3& up, std::span<const Vec3> water_lamps) const {
+    if (!lighting_ || (lamp_count_ == 0 && street_lamp_count_ == 0 && water_lamps.empty())) return;
     const Mat4 view = drive_view_matrix(eye, target, up);
     const Vec3 right{view[0], view[4], view[8]};
     const Vec3 vertical{view[1], view[5], view[9]};
@@ -408,6 +886,11 @@ void SceneRenderer::draw_lamp_glows(const Mat4& view_projection, const Vec3& eye
         glUniform4f(u_glare_spike_, spike[0], spike[1], spike[2], lamp.spike_size / size);
         draw_glow(lamp.position, size * 0.88f, 205.0f);
     }
+    if (!water_lamps.empty()) {
+        glUniform4f(u_glare_halo_, 0.14f, 0.53f, 1.0f, 1.0f);
+        glUniform4f(u_glare_spike_, 0.04f, 0.18f, 0.50f, 0.49f);
+        for (const Vec3& lamp : water_lamps) draw_glow(lamp, 1.15f, 128.0f);
+    }
     glUniform1i(u_lamp_glow_, 0);
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
@@ -437,6 +920,17 @@ void SceneRenderer::draw(Handle h, const Mat4& view_projection, const Mat4& mode
             glBindTexture(GL_TEXTURE_2D, b.texture);
             glBindVertexArray(b.vao);
             glUniform1f(u_fogged_, b.fogged ? 1.0f : 0.0f);
+            glUniform1i(u_sensor_laser_, b.sensor_laser);
+            glUniform1i(u_sky_motion_, b.sky_motion);
+            glUniform1i(u_vehicle_finish_, static_cast<int>(b.finish));
+            if (b.finish == VehicleFinish::Glass) {
+                const Vec3 n = transform_point(model, b.reflection_normal) - Vec3{model[12], model[13], model[14]};
+                glUniform3f(u_glass_normal_, n[0], n[1], n[2]);
+            }
+            if (water_textures_[0]) {
+                const bool receives_caustics = b.fogged && !b.translucent;
+                glUniform1i(u_water_surface_, b.sand ? 2 : int(receives_caustics));
+            }
             if (b.translucent) {
                 glEnable(GL_BLEND);
                 glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);

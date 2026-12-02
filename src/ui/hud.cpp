@@ -1552,7 +1552,7 @@ struct Hud::Impl {
                                   (pane_index == std::size_t(HudPane::Redeemer) && k == 1) ||
                                   (pane_index == std::size_t(HudPane::NightSight) && k < 3) ||
                                   (pane_index == std::size_t(HudPane::XRay) && k < 2);
-                const bool widen = flash || tint;
+                const bool widen = flash || tint || pane_index == std::size_t(HudPane::Blood);
                 items.push_back({&s, widen ? 0.0f : offset_x, 0, widen});
             }
             for (const Spr& s : p.extra)
@@ -1660,6 +1660,9 @@ Hud::~Hud() = default;
 
 void Hud::enable(HudPane pane, bool on, std::uint16_t state) { impl_->enable(pane, on, state); }
 bool Hud::enabled(HudPane pane) const { return impl_->enabled_pane(pane); }
+bool Hud::blood_wipe_playing() const {
+    return enabled(HudPane::Blood) && impl_->pane(HudPane::Blood).state == 0;
+}
 std::uint16_t Hud::state(HudPane pane) const { return impl_->pane(pane).state; }
 void Hud::disable_all() { impl_->disable_all(); }
 void Hud::reset() { impl_->reset(); }

@@ -186,7 +186,12 @@ void Player::enable() {
     yaw_step_ = 0.0f;
 }
 
-void Player::enable_at(const Vec3& position, float new_yaw) {
+void Player::enable_at(const Vec3& position, float new_yaw, std::optional<SubState> start) {
+    if (start) {
+        set_substate(*start, timing_);
+        applied_height_ = stand_height;
+        if (*start == SubState::Crouch) crouch_dip = .45f;
+    }
     pos = prev_pos_ = position;
     yaw = new_yaw;
     enable();

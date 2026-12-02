@@ -31,6 +31,7 @@ namespace nf {
 
 class Player;
 class CutscenePlayer;
+class CharacterBank;
 class WeaponSystem;
 class World;
 struct FrameTiming;
@@ -189,7 +190,8 @@ public:
     using HurtSink = std::function<void(int, float, DamageType, const std::array<float, 3>&)>;
     void tick(const std::vector<Toucher>& touchers, const std::vector<bool>& use_pressed,
               const WeaponEvents& weapon_events, float dt_frames, WeaponSystem* weapons,
-              const HurtSink& hurt);
+              const HurtSink& hurt, const CollisionWorld* world = nullptr,
+              const CollisionWorld* moving = nullptr);
 
     // `ObjectWorld::set_movers` input (doors/panels/cars this frame).
     const std::vector<Mover>& movers() const { return movers_; }
@@ -264,6 +266,12 @@ public:
     std::optional<MountedGunView> mounted_gun_view() const;
     void update_mounted_gun(World& world, WeaponSystem& weapons, FrameTiming timing, bool allowed);
     void add_script_action_trigger(std::uint16_t channel, const Vec3& center, float reach);
+    struct SecurityFeed { Vec3 eye, forward; unsigned number, count; };
+    std::optional<SecurityFeed> security_feed() const;
+    void advance_security_feed();
+    void close_security_feed() { viewed_sensor_.reset(); }
+    void add_fuse_colliders(CollisionWorld& collision) const;
+    void append_fuse_models(std::vector<Placement>& draws, const CharacterBank& bank) const;
     bool keypad_open() const { return active_keypad_.has_value(); }
     void cancel_keypad() { active_keypad_.reset(); }
     bool submit_keypad(std::string_view code);
@@ -342,6 +350,9 @@ private:
     struct Sensor {
         std::size_t placement = 0;
         std::uint16_t alarm_channel = 0, gate_channel = 0;
+        std::uint16_t group = 0; // monitor selector (param 6)
+        Vec3 eye{}, forward{};
+        bool framed = false;
         float range = 20.0f;      // param 2 (`+64`)
         float half_sin = 0.10f;   // param 1 (`+60 = sin(p1 * 0.5 deg)` [INFERENCE])
         bool tripped = false;
@@ -413,7 +424,8 @@ private:
     bool use_switch(Switch& sw);   // switch toggle / lock-out set for one use edge
     void tick_switches(const std::vector<Toucher>& touchers, const std::vector<bool>& use_pressed);
     void tick_damage(const std::vector<Toucher>& touchers, const WeaponEvents& weapon_events, float dt_frames,
-                     WeaponSystem* weapons, const HurtSink& hurt);
+                     WeaponSystem* weapons, const HurtSink& hurt,
+                     const CollisionWorld* world, const CollisionWorld* moving);
     bool collect_arms_pickup(WeaponSystem& weapons, int slot, bool ammo_only, int id, int rounds);
 
     Level& level_;
@@ -456,6 +468,18 @@ private:
     std::vector<DoorObject> doors_;
     std::vector<Breakable> breakables_;
     std::vector<Sensor> sensors_;
+    struct Monitor { std::size_t placement; std::uint16_t group; };
+    std::vector<Monitor> monitors_;
+    std::optional<std::size_t> viewed_sensor_;
+    struct FuseBox {
+        std::size_t placement;
+        std::uint16_t green, alarm;
+        bool green_cut = false, alarm_cut = false;
+    };
+    std::vector<FuseBox> fuse_boxes_;
+    std::vector<std::pair<std::uint16_t, std::uint16_t>> channel_clears_;
+    bool sensor_enabled(const Sensor& sensor) const;
+    std::optional<std::size_t> security_monitor_at(const Vec3& center, float radius, const Vec3& actor) const;
     std::vector<Searchlight> searchlights_;
     std::vector<bool> trigger_meshes_;
     std::vector<Turret> turrets_;

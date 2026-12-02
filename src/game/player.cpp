@@ -169,6 +169,8 @@ void Player::set_substate(SubState s, FrameTiming timing) {
     const SubState previous = substate;
     const bool was_matrix_driven = matrix_driven();
     substate = s;
+    if (params_.crouch_body_height > 0 && (s == SubState::Crouch || previous == SubState::Crouch))
+        stand_height = s == SubState::Crouch ? params_.crouch_body_height : kStandingBodyHeight;
     if (matrix_driven() && !was_matrix_driven) body_ = yaw_basis(yaw);   // Player_ChangeSubState sets obj+0xFA bit 2
     if ((previous == SubState::Walk && s == SubState::Crouch) || (previous == SubState::Crouch && s == SubState::Walk))
         crouch_timer_ = std::uint8_t(timing.FRAME_RATE_INT);  // PlayerAnimStand2Crouch / Crouch2Stand
@@ -552,6 +554,8 @@ void Player::reset_motion(const Vec3& position, float new_yaw) {
     pos = position;
     yaw = new_yaw;
     pitch = 0.0f;
+    if (params_.crouch_body_height > 0 && substate == SubState::Crouch)
+        stand_height = applied_height_ = kStandingBodyHeight;
     substate = SubState::Walk;
     velocity = prev_velocity_ = fall_velocity = {};
     yaw_step_ = 0.0f;
@@ -596,7 +600,10 @@ void Player::stand_at(const Vec3& position, float new_yaw, const CollisionWorld&
     const Vec3 probe = {position[0], position[1] + 0.1f, position[2]};
     const unsigned floor_pick =
         params_.health.damage.mode == GameMode::SinglePlayer ? pick::kIgnoreMaterials0D0E : 0;
-    if (auto floor = world.point_on_floor(probe, 3.0f, {0, -1, 0}, floor_pick)) pos[1] = (*floor)[1] + 1.1f;
+    const bool crouched_start = substate == SubState::Crouch && params_.crouch_body_height > 0;
+    if (crouched_start) applied_height_ = stand_height;
+    if (auto floor = world.point_on_floor(probe, 3.0f, {0, -1, 0}, floor_pick))
+        pos[1] = (*floor)[1] + (crouched_start ? stand_height : 1.1f);
     settled_pos = prev_pos_ = pos;
     water.room = rooms ? rooms->find(pos, world) : RoomMap::kNone;   // build_LinkToRoom
     water.room_from = pos;

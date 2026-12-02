@@ -77,6 +77,8 @@ bool Frontend::Impl::p_pause(ui::Control&, const ui::Msg& m) {
     }
     if (m.type != kPageShown) return true;
     send(0x10000184, kLabelSpriteFlags, 0x100);  // P_PAUSE's additive silhouette
+    for (const auto tab : {kTabMission, kTabObjectives, kTabControls, kTabScore})
+        if (auto* control = mgr->find_ex(kPauseControl, tab)) control->accepts_confirmation = false;
     if (pause_info.multiplayer) {
         // The MP pause has no OBJECTIVES tab: SCORE, CONTROLS and MISSION are centred on the screen.
         send_ex(kPauseControl, kTabObjectives, kSetFlags, 1);
@@ -118,10 +120,6 @@ bool Frontend::Impl::c_gc_pause(ui::Control& c, const ui::Msg& m) {
     switch (m.type) {
         case kAccept:
             if (idx == kMainList) {
-                if (ignore_accept) {
-                    ignore_accept = false;
-                    return true;
-                }
                 switch (mgr->send_ex(kPauseControl, kMainList, kGetIndex)) {
                     case 0:
                         result.action = FrontendResult::Action::Resume;
@@ -147,7 +145,6 @@ bool Frontend::Impl::c_gc_pause(ui::Control& c, const ui::Msg& m) {
                     send_ex(kPauseControl, kConfirmText, kSetFlags, 1);
                     send_ex(kPauseControl, kConfirmList, kSetFlags, 1);
                     send_ex(kPauseControl, kMainList, kSetFlags, 0);
-                    ignore_accept = true;
                 }
             }
             return true;
@@ -183,7 +180,7 @@ bool Frontend::Impl::c_gc_pause(ui::Control& c, const ui::Msg& m) {
                 for (const PauseObjective& o : pause_info.objectives) {
                     const int row = mgr->send_to(*list, ui::Msg{kAddItem, 1, 0, " "});
                     mgr->send_to(*list, ui::Msg{kListSetCell, (std::uint32_t(row) << 16) | 1, 0, o.complete ? "*" : " "});
-                    mgr->send_to(*list, ui::Msg{kListSetCell, (std::uint32_t(row) << 16) | 2, 0, label(o.label)});
+                    mgr->send_to(*list, ui::Msg{kListSetCell, (std::uint32_t(row) << 16) | 2, 0, o.text.empty() ? label(o.label) : o.text});
                 }
                 mgr->send_to(*list, ui::Msg{kSetIndex, std::uint32_t(std::max<int>(0, int(pause_info.objectives.size()) - 1))});
             } else if (idx == kTabMission) {

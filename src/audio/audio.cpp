@@ -139,6 +139,8 @@ struct AudioSystem::Impl {
     std::unique_ptr<MusicPlayer> music;
     std::uint32_t music_hash = 0;
     std::array<std::int16_t, kStereoBlockFrames * 2> music_a{}, music_b{};
+    bool music_a_valid = false, music_b_valid = false;
+    bool fade_music = true;
     double music_pos = 0;  // frame index into music_a (native 32 kHz)
     std::array<std::int32_t, 64> events{};
 
@@ -499,14 +501,16 @@ struct AudioSystem::Impl {
     // --- music ------------------------------------------------------------------------------
     int music_gain_percent() const {
         if (!music) return 0;
-        int v = music_volume * duck_level / 100 * fade / kFadeFull;
+        int v = music_volume * duck_level / 100;
+        if (fade_music) v = v * fade / kFadeFull;
         v = v * static_cast<int>(music->track().map.base_volume) / 100;
         return v * v / 100;
     }
 
     void next_music_block() {
         music_a = music_b;
-        music->next_block(music_b.data());
+        music_a_valid = music_b_valid;
+        music_b_valid = music->next_block(music_b.data());
     }
 
     void mix_music(float* acc, std::size_t frames) {
@@ -814,7 +818,8 @@ void AudioSystem::start_music_number(int number, std::uint32_t section) {
     std::lock_guard lock(impl_->mutex);
     impl_->music = std::move(player);
     impl_->music_hash = impl_->archive.music_hash(static_cast<std::size_t>(number - 1));
-    impl_->music->next_block(impl_->music_b.data());
+    impl_->fade_music = true;
+    impl_->music_b_valid = impl_->music->next_block(impl_->music_b.data());
     impl_->next_music_block();
     impl_->music_pos = 0;
 }
@@ -833,7 +838,7 @@ MusicStatus AudioSystem::music_status() const {
     std::lock_guard lock(impl_->mutex);
     MusicStatus s;
     if (!impl_->music) return s;
-    s.playing = !impl_->music->finished();
+    s.playing = impl_->music_a_valid || impl_->music_b_valid;
     s.track_hash = impl_->music_hash;
     s.now_playing = impl_->music->now_playing();
     s.last_jump = impl_->music->last_jump();
@@ -862,8 +867,9 @@ void AudioSystem::set_music_volume(int percent) {
     impl_->music_volume = std::clamp(percent, 0, 100);
 }
 
-void AudioSystem::fade_down() {
+void AudioSystem::fade_down(bool include_music) {
     std::lock_guard lock(impl_->mutex);
+    impl_->fade_music = include_music;
     if (impl_->fade_dir != -1 && impl_->fade != 0) impl_->fade_dir = -1;
 }
 

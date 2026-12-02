@@ -20,10 +20,10 @@ float angle_diff(float a, float b) {
 }  // namespace
 
 AiDriver::AiDriver(const VehicleParams& params, const PhysicsGlobals& globals, const Vec3& half_extents,
-                   const WeaponSpec& weapons, AiRole role, float max_health, AiDynamics dyn)
+                   const WeaponSpec& weapons, AiRole role, float max_health, AiDynamics dyn, RoadHandling handling)
     : weapons_(weapons, max_health), role_(role), dyn_(dyn) {
     const float top = params.gear_limit[5] > 0 ? params.gear_limit[5] : 40.0f;
-    if (dyn == AiDynamics::Car) vehicle_ = std::make_unique<Vehicle>(params, globals, half_extents);
+    if (dyn == AiDynamics::Car) vehicle_ = std::make_unique<Vehicle>(params, globals, half_extents, handling);
     if (dyn == AiDynamics::Sled) sled_ = std::make_unique<Snowmobile>(params, top);
     if (dyn == AiDynamics::Sub) sub_ = std::make_unique<Submarine>(params, top);
 }
@@ -176,7 +176,7 @@ AiEvents AiDriver::step(const Vec3& player_pos, const Vec3& player_vel, const Ro
         fire_timer_ -= kTickDt;
         if (fire_timer_ <= 0) {
             const float pd = length(player_pos - heli_pos_);
-            if (pd < 150.0f && pd > 8.0f) {
+            if (pd < (strafing_pass_ ? 110.0f : 150.0f) && pd > 8.0f) {
                 // Line of sight: hold fire through terrain (canopy/buildings block AI gunners).
                 SegmentHit blocked;
                 if (collision.segment_hit(heli_pos_, player_pos, blocked) &&
@@ -189,13 +189,19 @@ AiEvents AiDriver::step(const Vec3& player_pos, const Vec3& player_vel, const Ro
                 if (helicopter_gunner_) {
                     sfx.push_back({"SFX_HeliMachGun", muzzle, 0.68f});
                     ++ev.shots_fired;
-                    ev.mg_hit = pd < 95.0f && std::fmod(now * 1.7f + heli_pos_[0] * 0.13f, 1.0f) < 0.4f;
+                    if (strafing_pass_) {
+                        const Vec3 lateral = player_vel - dir * dot(player_vel, dir);
+                        const float chance = 0.26f * (1.0f - std::clamp(length(lateral) / 15.0f, 0.0f, 0.85f));
+                        ev.mg_hit = pd < 80.0f && nf::game_rng().frand(1.0f) < chance;
+                    } else {
+                        ev.mg_hit = pd < 95.0f && std::fmod(now * 1.7f + heli_pos_[0] * 0.13f, 1.0f) < 0.4f;
+                    }
                 } else if (weapons_.spec().machine_guns) {
                     if (weapons_.fire_primary(now, muzzle, dir, 0.4f, sfx)) ++ev.shots_fired;
                 }
-                if (!weapons_.secondaries().empty())
+                if (!strafing_pass_ && !weapons_.secondaries().empty())
                     if (weapons_.fire_secondary(now, muzzle, dir, false, projectiles, sfx)) ++ev.shots_fired;
-                fire_timer_ = 4.0f;
+                fire_timer_ = strafing_pass_ ? 5.0f : 4.0f;
             }
         }
         return ev;
@@ -210,11 +216,11 @@ AiEvents AiDriver::step(const Vec3& player_pos, const Vec3& player_vel, const Ro
     smoke_blind_ = std::max(0.0f, smoke_blind_ - kTickDt);
     weapons_.in_smoke = weapons_.in_oil = false;  // re-evaluated by the mission every tick
 
-    // CancelStuck: almost no wheel speed while demanding drive -> reverse out briefly.
-    const float spd = dyn_ == AiDynamics::Sled ? std::abs(sled_->speed())
-                                               : std::abs(vehicle_->forward_speed());
-    if (role_ != AiRole::Parked && dyn_ == AiDynamics::Car && !traffic) {
-        if (spd < 1.0f) stuck_timer_ += kTickDt;
+    // Road traffic controls and stuck-reverse recovery apply only to wheeled vehicles.
+    if (dyn_ != AiDynamics::Car) traffic = nullptr;
+    const bool scripted_turret = traffic && traffic->scripted_turret;
+    if (dyn_ == AiDynamics::Car && role_ != AiRole::Parked && !traffic) {
+        if (std::abs(vehicle_->forward_speed()) < 1.0f) stuck_timer_ += kTickDt;
         else stuck_timer_ = 0;
     }
     DriveInput in;
@@ -285,7 +291,7 @@ AiEvents AiDriver::step(const Vec3& player_pos, const Vec3& player_vel, const Ro
                 in = traffic ? drive_road_target(*traffic, pos, yaw, traffic->speed)
                              : lane_drive(pos, yaw, lead, cruise_speed_ + 14.0f);
                 aim = player_pos;
-                fire_range = 55.0f;
+                fire_range = scripted_turret ? 45.0f : 55.0f;
                 const float dist = length(player_pos - pos);
                 if (dist < 6.0f) ev.rammed_player = true;
                 break;
@@ -296,7 +302,7 @@ AiEvents AiDriver::step(const Vec3& player_pos, const Vec3& player_vel, const Ro
 
     if (dyn_ == AiDynamics::Car) {
         if (weapons_.boost_now()) in.gas = 1.0f;  // EnableRocketBoost throttle
-        vehicle_->step(in, collision);
+        if (!scripted_turret) vehicle_->step(in, collision);
     } else if (dyn_ == AiDynamics::Sled) {
         sled_->step(in, collision);
     } else if (dyn_ == AiDynamics::Sub) {
@@ -307,15 +313,17 @@ AiEvents AiDriver::step(const Vec3& player_pos, const Vec3& player_vel, const Ro
         const float want_yaw = yaw_of_forward(mark - pos);
         const float depth_err = std::clamp((pos[1] - mark[1]) * 0.3f, -1.0f, 1.0f);
         const FlightInput fi{std::clamp(angle_diff(yaw, want_yaw) * 2.0f, -1.0f, 1.0f), depth_err, 1.0f, 0.0f};
-        sub_->step(held ? FlightInput{} : fi, collision);
+        sub_->step(held ? FlightInput{} : fi, collision, true);
     }
 
     // Return fire (FireBullets/Missiles/Rockets with accuracy-scaled aim).
     fire_timer_ -= kTickDt;
-    if (fire_range > 0 && fire_timer_ <= 0 && !held && smoke_blind_ <= 0) {
+    const bool upright = !vehicle_ || vehicle_->body().axes().up[1] > 0.5f;
+    if (fire_range > 0 && fire_timer_ <= 0 && !held && smoke_blind_ <= 0 && upright) {
         const Vec3 to = aim - pos;
         const float dist = length(to);
-        if (dist < fire_range && dist > 4.0f && dot(to * (1.0f / dist), fwd) > 0.65f) {
+        if (dist < fire_range && dist > 4.0f &&
+            (scripted_turret || dot(to * (1.0f / dist), fwd) > 0.65f)) {
             // Line of sight: no shooting through hills/buildings.
             SegmentHit blocked;
             if (collision.segment_hit(pos + Vec3{0, 1.0f, 0}, aim, blocked) &&

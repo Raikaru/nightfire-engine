@@ -315,6 +315,8 @@ TrackCollision TrackCollision::load(const CarpFile& carp, std::span<const std::s
         if (r.tag == "sr") reference.emplace(r.index, load_cstr(dir.payload(r), 0));
 
     TrackCollision tc;
+    tc.map_instances_.resize(ci->count);
+    tc.disabled_instances_.resize(ci->count);
     CollisionStats& stats = tc.stats_;
     stats.boxes = ci->count;
 
@@ -327,6 +329,7 @@ TrackCollision TrackCollision::load(const CarpFile& carp, std::span<const std::s
     for (std::size_t i = 0; i < ci->count; ++i) {
         const Bytes rec = slice(instances, i * kInstanceBytes, kInstanceBytes);
         const std::size_t map_instance = nf::load<std::uint16_t>(rec, 0x1A);
+        tc.map_instances_[i] = map_instance;
         if (std::ranges::find(inactive_instances, map_instance) != inactive_instances.end()) continue;
         if (nf::load<std::uint16_t>(rec, 0x1E) != 0x7372)  // bytes 'r','s': the `sr` tag stored reversed
             throw FormatError("collision instance without article reference");
@@ -435,12 +438,16 @@ bool overlaps_cell(const Tri& t, float x0, float z0, float x1, float z1) {
 
 }  // namespace
 
-void TrackCollision::build_grid() {
-    cell_ /= kSubdivision;
+void TrackCollision::build_grid(bool subdivide) {
+    if (subdivide) {
+        cell_ /= kSubdivision;
+        cells_x_ *= kSubdivision;
+        cells_z_ *= kSubdivision;
+    }
     inv_cell_ = 1.0f / cell_;
     // Cover the original domain and every triangle.
     float min_x = grid_x0_, min_z = grid_z0_;
-    float max_x = grid_x0_ + cells_x_ * (cell_ * kSubdivision), max_z = grid_z0_ + cells_z_ * (cell_ * kSubdivision);
+    float max_x = grid_x0_ + cells_x_ * cell_, max_z = grid_z0_ + cells_z_ * cell_;
     min_x = std::min(min_x, stats_.min[0]);
     min_z = std::min(min_z, stats_.min[2]);
     max_x = std::max(max_x, stats_.max[0]);
@@ -503,6 +510,26 @@ bool contains_xz(const Tri& t, double x, double z) {
 
 }  // namespace
 
+void TrackCollision::set_instance_enabled(std::size_t map_instance, bool enabled) {
+    for (std::size_t i = 0; i < map_instances_.size(); ++i)
+        if (map_instances_[i] == map_instance) disabled_instances_[i] = !enabled;
+}
+
+void TrackCollision::translate_instance(std::size_t map_instance, const Vec3& displacement) {
+    if (std::ranges::find(map_instances_, map_instance) == map_instances_.end()) return;
+    for (Tri& triangle : tris_) {
+        if (map_instances_[triangle.instance] != map_instance) continue;
+        for (Vec3& point : triangle.v) {
+            point += displacement;
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                stats_.min[axis] = std::min(stats_.min[axis], point[axis]);
+                stats_.max[axis] = std::max(stats_.max[axis], point[axis]);
+            }
+        }
+    }
+    build_grid(false);
+}
+
 bool TrackCollision::ground_below(const Vec3& p, GroundHit& out) const {
     const int i = int(std::floor((p[0] - grid_x0_) * inv_cell_)), j = int(std::floor((p[2] - grid_z0_) * inv_cell_));
     if (i < 0 || j < 0 || i >= cells_x_ || j >= cells_z_) return false;
@@ -511,7 +538,7 @@ bool TrackCollision::ground_below(const Vec3& p, GroundHit& out) const {
     double best_h = 0;
     for (std::uint32_t n = cell_start_[cell]; n < cell_start_[cell + 1]; ++n) {
         const Tri& t = tris_[cell_tris_[n]];
-        if (!t.solid() || std::abs(t.normal[1]) < kMinGroundNormalY) continue;
+        if (disabled_instances_[t.instance] || !t.solid() || std::abs(t.normal[1]) < kMinGroundNormalY) continue;
         if (!t.two_sided && t.normal[1] < 0) continue;
         if (!contains_xz(t, p[0], p[2])) continue;
         const double h = t.v[0][1] - (double(t.normal[0]) * (p[0] - t.v[0][0]) + double(t.normal[2]) * (p[2] - t.v[0][2])) /
@@ -604,7 +631,7 @@ bool TrackCollision::segment_hit(const Vec3& from, const Vec3& to, SegmentHit& o
             const std::size_t cell = std::size_t(j) * cells_x_ + i;
             for (std::uint32_t n = cell_start_[cell]; n < cell_start_[cell + 1]; ++n) {
                 const Tri& t = tris_[cell_tris_[n]];
-                if (!t.solid()) continue;
+                if (disabled_instances_[t.instance] || !t.solid()) continue;
                 const double h = segment_triangle(t, from, dir);
                 if (h >= 0 && h < best_t) {
                     best_t = h;

@@ -30,15 +30,15 @@ namespace nf::driving {
 //   alps       snowmobile escape (supersnow vs small_snowmobile pursuers + paris_hench).
 //   alps2      alpine chase (vanquishalps, police + helicopter hunters, traffic).
 //   underwater submarine run (vanquishsub vs alpha_sub hunters + mini_subs, mines, torpedoes).
-//   jungle1    jungle truck run (checkpoints, jungle_hench pursuers, ultralight/jungleheli air).
-//   jungle2    ultralight flight (air checkpoints, patrolboat/jungletank flak).
-//   jungle3    ultralightbig assault (destroy the fodbase target, survive).
+//   jungle1    SUV infiltration through the three ground Sentinels.
+//   jungle2    Ultralight rail shooter along the river canyon.
+//   jungle3    Fixed turret defense and submarine encounter at the harbor.
 //   race       3-lap checkpoint race vs 3 AI (position + timer).
 //
 // Objective structure, trigger wiring and exact AI personalities are functional equivalents
 // [INFERENCE]; spawn positions/types, road layout, rosters, weapons fit, sounds and cameras are
 // data/spec-driven (see docs/driving-missions.md). Ticks at kTickHz (60 Hz).
-enum class MissionState { Running, Won, Lost };
+enum class MissionState { Running, Won, Lost, SectionComplete };
 
 // One loaded car model for rendering (mission-owned copies for AI cars).
 struct CarModel {
@@ -97,11 +97,17 @@ struct Pickup {
     float respawn = 0;  // seconds until it returns (0 = present)
 };
 
+struct DescentMine {
+    Vec3 position;
+    float yaw;
+    bool active = true;
+};
+
 class Mission {
 public:
     // `car` empty = the mission default (player_car_for()).
     Mission(DrivingLevel& level, const std::string& car, bool alpine_gunner = false,
-            DrivingCheckpoint checkpoint = DrivingCheckpoint::Garage);
+            DrivingCheckpoint checkpoint = DrivingCheckpoint::Garage, int difficulty = 0);
     ~Mission();
 
     void tick(const PadState& pad);
@@ -123,6 +129,41 @@ public:
     const std::vector<Projectile>& projectiles() const { return projectiles_; }
     const std::vector<HazardZone>& zones() const { return zones_; }
     const std::vector<Pickup>& pickups() const { return pickups_; }
+    std::span<const UnderwaterSearchlight> underwater_searchlights() const;
+    std::span<const DescentMine> descent_mines() const;
+    bool descent_grid_online(std::size_t index) const;
+    bool descent_grid_powered(std::size_t index) const;
+    Mat4 descent_gate_matrix(std::size_t leaf) const;
+    Mat4 island_compound_gate_matrix() const;
+    Mat4 island_gate_matrix(std::size_t i) const;
+    Mat4 island_canyon_matrix(std::size_t piece) const;
+    bool island_canyon_piece_visible(std::size_t piece) const;
+    Mat4 island_sentinel_piece_matrix(std::size_t tower, std::size_t piece) const;
+    bool island_sentinel_raised(std::size_t tower) const;
+    bool island_sentinel_piece_visible(std::size_t tower, std::size_t piece) const;
+    std::optional<Vec3> island_missile_target() const;
+    std::optional<std::array<Vec3, 2>> island_sentinel_beam() const;
+    const std::optional<CameraPose>& island_camera() const { return island_camera_; }
+    std::vector<std::pair<std::string_view, bool>> island_objectives() const;
+    bool island_finale() const { return island_finale_.has_value(); }
+    bool island_flight() const { return level_.desc().viv == "MIS13B"; }
+    bool island_finale_cinematic() const;
+    std::optional<Mat4> island_finale_actor_pose(std::size_t index) const;
+    std::optional<Mat4> island_finale_prop_pose(std::size_t index) const;
+    std::optional<Mat4> island_finale_player_pose() const;
+    std::optional<Vec3> island_finale_lock_position() const;
+    std::string_view next_island_section() const;
+    int island_finale_shots() const;
+    int island_finale_hits() const;
+    int island_finale_kills() const;
+    Mat4 island_launcher_matrix(std::size_t part) const;
+    bool island_launcher_part_visible(std::size_t part) const;
+    Mat4 descent_wreck_matrix(std::size_t part) const;
+    bool descent_charge_planted(std::size_t index) const;
+    bool descent_hide_player() const;
+    int descent_mine_model() const;
+    std::optional<CameraPose> descent_torpedo_camera() const;
+    const std::optional<CameraPose>& descent_scene_camera() const { return descent_camera_; }
     std::optional<Vec3> vanquish_missile_target() const;
     const std::optional<CameraPose>& vanquish_scene_camera() const { return vanquish_scene_camera_; }
     const std::optional<CameraPose>& paris_chase_camera() const { return paris_chase_camera_; }
@@ -170,6 +211,66 @@ private:
     void tick_player(const PadState& pad);
     void tick_track_prop_sounds();
     void tick_ai(float now);
+    void load_descent_opening(DrivingCheckpoint checkpoint);
+    bool tick_descent_scene(const PadState& pad);
+    void tick_descent_opening(const Vec3& previous);
+    void tick_wreck_patrol(bool illuminated);
+    void detect_wreck_torpedo(const Vec3& from, const Vec3& to);
+    bool descent_controls_sub(const AiCar& actor) const;
+    void descent_radio(std::string_view cue, std::string_view subtitle, float duration);
+    bool hit_descent_mine(const Vec3& from, const Vec3& to);
+    bool hit_descent_grid(const Vec3& from, const Vec3& to);
+    void move_descent_gate(std::size_t gate, float rate);
+    void tick_descent_gates();
+    void tick_descent_silo(const Vec3& previous, const Vec3& position);
+    void begin_descent_chase();
+    void tick_descent_chase_sub(const Vec3& previous_player);
+    void tick_descent_docks(const Vec3& previous_player);
+    void tick_descent_dock_patrols();
+    void tick_descent_attack_sub();
+    void apply_actor_activations(int element);
+    void load_island_finale(int difficulty);
+    void tick_island_finale(const PadState& pad);
+    void tick_island_opening(const Vec3& previous);
+    void tick_island_recovery();
+    void load_island_objectives();
+    void tick_island_objectives();
+    void tick_island_defenses(const Vec3& player);
+    void tick_island_canyon(const Vec3& player);
+    void update_island_objective();
+    void update_island_missile_lock();
+    struct IslandFinale {
+        struct Target {
+            Vec3 position{};
+            float health = 0, radius = 0;
+            float activation = 0;
+            float killed_at = -1;
+            int actor = -1, prop = -1;
+            std::optional<ScenePath> path;
+            float last_frame = 0;
+            bool active = false;
+        };
+        std::vector<ScenePath> route;
+        std::vector<Target> targets;
+        std::optional<ScenePath> crash_path, crash_camera, crash_camera_far, sub_path;
+        std::optional<Mat4> aircraft;
+        std::size_t segment = 0;
+        float frame = 0, aim_yaw = 0, aim_pitch = 0, next_shot = 0;
+        float player_damage_scale = 1, next_enemy_shot = 0;
+        float ending = -1;
+        float sub_since = -1;
+        int locked = -1, missiles = 100, pulse_rounds = 500, shells = 50;
+        int shots = 0, hits = 0, kills = 0;
+        bool pulse = false, token_spawned = false, token_claimed = false;
+        int next_radio = 0;
+        Vec3 token_position{};
+    };
+    std::optional<IslandFinale> island_finale_;
+    float island_truck_end_ = -1;
+
+    bool hit_island_sentinel(const Vec3& impact, float blast, float damage);
+    TrafficTarget island_compound_target(AiCar& actor) const;
+    void steer_descent_torpedo(Projectile& shot, const PadState& pad);
     void build_paris_lanes();
     bool place_paris_traffic(AiCar& actor, int index) const;
     void update_paris_pursuit_routes(const Vec3& player);
@@ -215,6 +316,7 @@ private:
     RoadNetwork road_;
     DriveSession session_;
     WeaponSet player_weapons_;
+    float enemy_rocket_damage_scale_ = 0.60f;
     bool paris_chase_ = false;
     int paris_chase_start_ = 0;
     int paris_bridge_ticks_ = -1;
@@ -258,6 +360,87 @@ private:
     DrivingHud hud_;
     std::unique_ptr<AlpineEscape> alpine_;
     std::unique_ptr<ParisIntro> paris_intro_;
+    bool island_approach_reached_ = false;
+    bool island_attack_heli_started_ = false;
+    float island_compound_time_ = -1.0f;
+    float island_gate_open_ = 0.0f;
+    Vec3 island_safe_position_{};
+    float island_safe_yaw_ = 0.0f;
+    float island_rollover_time_ = 0.0f;
+    std::array<int, 2> island_shot_tick_{-1, -1};
+    std::size_t island_next_launcher_ = 0;
+    enum class IslandStage { Compound, Download, Defenses };
+    enum class IslandGateStage { Closed, Upload, Opening, Open };
+    struct IslandDefense {
+        IslandGateStage gate = IslandGateStage::Closed;
+        float changed_at = 0.0f;
+        float raised_at = -1.0f;
+        float health = 150.0f;
+        Vec3 pivot{};
+        float yaw = 0.0f;
+        float last_shot = -10.0f;
+        Vec3 beam_end{};
+        std::array<std::optional<ScenePath>, 2> paths;
+    };
+    IslandStage island_stage_ = IslandStage::Compound;
+    float island_stage_since_ = 0.0f;
+    std::array<IslandDefense, kIslandSentinelCount> island_defenses_;
+    enum class IslandCanyonStage { Approach, Upload, Extending, Bridge, Arena, Reveal, Fight, Clear };
+    IslandCanyonStage island_canyon_ = IslandCanyonStage::Approach;
+    float island_canyon_since_ = 0.0f;
+    std::array<std::optional<ScenePath>, 2> island_bridge_paths_;
+    std::optional<CameraPose> island_camera_;
+    int island_lock_ = -1;
+    int island_sentinel_lock_ = -1;
+    struct DescentOpening {
+        enum class Stage { Shelf, PatrolPass, Wreck, Minefield, SiloIntro, Silo, SiloEscape, ChaseIntro, Chase,
+                           DockIntro, Docks, Extraction };
+        Stage stage = Stage::Shelf;
+        std::array<UnderwaterSearchlight, 3> lights{};
+        std::vector<DescentMine> mines;
+        struct MineRoute { Vec3 origin; std::size_t path; };
+        std::vector<MineRoute> mine_routes;
+        std::array<ScenePath, 4> paths{};
+        int mine_model = -1;
+        int patrol_tick = 0;
+        std::size_t sentry_node = 0;
+        float alpha_fire_at = 0, sentry_fire_at = 0;
+        bool sentry_alert = false, sentry_continue = false;
+        float wreck_started = 0;
+        float light_exposure = 0;
+        bool warned = false, detected = false, advice_played = false, sentry_launched = false;
+        bool remote_advice_played = false;
+        enum class Grid { Online, Tripped, Disabled };
+        std::array<Grid, kDescentSensorGrids.size()> grids{};
+        struct GateMotion {
+            std::array<ScenePath, 2> leaves;
+            float frame = 0, rate = 0;
+            bool opened_for_lead = false, lead_through = false, player_through = false;
+        };
+        std::array<GateMotion, kDescentGates.size()> gates{};
+        std::array<ScenePath, kDescentWreckParts.size()> wreck_paths{};
+        float wreck_frame = -1.0f;
+        std::array<bool, kDescentCharges.size()> charges{};
+        bool dock_patrols_awake = false;
+        bool dock_charges_ready = false;
+        int attack_sub_slot = -1;
+        float attack_sub_start = 0, attack_sub_fire_at = 0, attack_sub_delay = 6.0f;
+        bool attack_sub_announced = false;
+        ScenePath silo_entry, chase_sub, dock_entry;
+        std::optional<ScenePath> extraction_path;
+        float extraction_frame = 0.0f;
+        float extraction_rate = 1.0f;
+        std::optional<std::size_t> dock_spawn;
+        int scene_ticks = 0;
+        float escape_start = 0, chase_frame = 0;
+        Vec3 chase_launch{};
+        std::optional<Mat4> chase_sub_matrix;
+        float grid_alarm_until = 0;
+        float torpedo_yaw_rate = 0, torpedo_pitch_rate = 0;
+        float torpedo_handoff_at = 0;
+    };
+    std::unique_ptr<DescentOpening> descent_;
+    std::optional<CameraPose> descent_camera_;
     std::vector<Trigger> vanquish_triggers_;
     ScenePath vanquish_bridge_camera_, vanquish_bridge_car_;
     std::optional<Trigger> vanquish_bridge_trigger_;

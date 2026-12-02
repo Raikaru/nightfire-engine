@@ -9,6 +9,7 @@ namespace {
 // Record codes (low byte of the record's first word). Bits per texel come from byte_3438C8[code & 0x7F]
 // (sub_260058) and map to GS formats through sub_27F0E8: 4 -> PSMT4, 8 -> PSMT8, 24 -> PSMCT24, 32 -> PSMCT32.
 constexpr std::uint8_t kPalette16 = 32, kPalette32 = 33, kMetalBin = 105, kName = 112;
+constexpr std::uint8_t kHudAttachment = 124;  // auxiliary data on controller glyphs in DRIVING's HUD library
 
 // Bits 28..31 of the record's +12 flag dword (the top nibble of word14) hold mip levels - 1 (sub_27CD68); bit 12
 // of the same dword would put the texel data at record + word16 instead of record + 16, which no shipped file uses.
@@ -142,7 +143,7 @@ SshImage parse_entry(Bytes file, std::string name, std::size_t offset, std::size
                 if (pal) throw FormatError("SSH entry has two palette records");
                 pal = &r;
                 break;
-            case kMetalBin: case kName: {
+            case kMetalBin: case kName: case kHudAttachment: {
                 SshAttachment a;
                 a.code = r.code;
                 // sub_260090 prefers the 'p' record's name over the directory name; the two agree up to padding

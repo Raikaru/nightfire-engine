@@ -10,6 +10,7 @@
 
 #include "assets/reader.hpp"
 #include "assets/ssh_texture.hpp"
+#include "driving/mission_data.hpp"
 #include "driving/track_collision.hpp"
 
 namespace nf::driving {
@@ -25,6 +26,7 @@ float f32(Bytes b, std::size_t off) { return load<float>(b, off); }
 
 struct Article {
     std::string name;
+    std::string_view pickup_kind;
     std::map<int, std::string> part_symbol;   // `as` index -> model symbol
     Bytes animated_parts;                   // optional model-space instance table
     Bytes smackable_parts;
@@ -127,7 +129,7 @@ struct Decoder {
         return std::nullopt;
     }
 
-    bool decode(std::uint32_t chain, ChainData& out) const {
+    bool decode(std::uint32_t chain, ChainData& out, int colour_variant = -1) const {
         const auto packet = linked_geometry ? geometry_tag(chain) : std::optional<std::size_t>{chain + 8};
         if (!packet || *packet + 16 > elf.data.size()) return false;
         const std::size_t tag = *packet;
@@ -143,7 +145,8 @@ struct Decoder {
         std::vector<std::array<float, 2>> uvf;
         std::vector<std::array<std::uint8_t, 3>> col8;
         bool have_header = false;
-        while (pos < end) {
+        unsigned float_track_uv = 0;
+        while (pos + 4 <= end) {
             const std::uint32_t w = u32(elf, pos);
             const unsigned cmd = w >> 24, num = (w >> 16) & 0xFF;
             pos += 4;
@@ -152,6 +155,7 @@ struct Decoder {
                 const std::size_t count = num ? num : 256;
                 static const unsigned bits[4] = {32, 16, 8, 5};
                 const std::size_t bytes = ((count * (vn + 1) * bits[vl] + 7) / 8 + 3) & ~std::size_t(3);
+                if (bytes > end - pos) return false;
                 const std::size_t at = pos;
                 pos += bytes;
                 if (vn == 3 && vl == 0 && !have_header) {          // V4-32 x1: vertex count
@@ -174,10 +178,28 @@ struct Decoder {
                 } else if (vn == 2 && vl == 1) {                   // V3-16 USN: biased 8.8 positions
                     for (std::size_t i = 0; i < count; ++i)
                         pos16.push_back({u16(elf, at + i * 6), u16(elf, at + i * 6 + 2), u16(elf, at + i * 6 + 4)});
-                } else if (vn == 2 && vl == 0) {                   // V3-32: float positions (vehicles)
+                } else if (vn == 2 && vl == 0) {                   // V3-32
+                    const unsigned address = w & 0x3ff;
+                    if (uv_scale == kTrackUvScale) {
+                        // The underwater static and swaying microprograms
+                        // place the base ST after positions. Swaying plants
+                        // also supply a separate V3-32 motion stream at 0x7e.
+                        switch (address) {
+                            case 0x13: float_track_uv = 0x5b; break;
+                            case 0x14: float_track_uv = 0x50; break;
+                            case 0x16: float_track_uv = 0x4a; break;
+                            case 0x1b: float_track_uv = 0x57; break;
+                            default: continue;
+                        }
+                    }
                     for (std::size_t i = 0; i < count; ++i)
-                        posf.push_back({load<float>(elf.data, at + i * 12), load<float>(elf.data, at + i * 12 + 4),
-                                        load<float>(elf.data, at + i * 12 + 8)});
+                        posf.push_back({f32(elf.data, at + i * 12), f32(elf.data, at + i * 12 + 4),
+                                        f32(elf.data, at + i * 12 + 8)});
+                } else if (vn == 1 && vl == 0 && count == n && float_track_uv != 0 &&
+                           ((w & 0x3ff) == float_track_uv ||
+                            (float_track_uv == 0x50 && (w & 0x3ff) == 0x5c))) {
+                    for (std::size_t i = 0; i < count; ++i)
+                        uvf.push_back({f32(elf.data, at + i * 8), f32(elf.data, at + i * 8 + 4)});
                 } else if (vn == 1 && vl == 1) {                   // V2-16: texture coordinates
                     for (std::size_t i = 0; i < count; ++i)
                         uv16.push_back({u16(elf, at + i * 4), u16(elf, at + i * 4 + 2)});
@@ -198,6 +220,34 @@ struct Decoder {
         const bool float_uv = uvf.size() == n;
         if (!have_header || n == 0 || (!quantised && posf.size() != n) || (!float_uv && uv16.size() != n)) return false;
 
+        if (linked_geometry && colour_variant >= 0 && col8.empty()) {
+            // Some Island cliffs select a colour bank through a short DMA
+            // dispatcher. The geometry RET has no inline colour UNPACK.
+            const auto primitive = u32(elf, chain);
+            for (std::size_t command = u32(elf, primitive); command + 8 <= primitive; command += 4) {
+                if ((u32(elf, command) & 0xffff0000u) != 0x04000000u ||
+                    !elf.is_pointer(command + 4)) continue;
+                const std::size_t dispatcher = u32(elf, command + 4);
+                if (dispatcher + 16 > elf.data.size() || u32(elf, dispatcher) != 0x50000000u) continue;
+                const std::size_t branch = dispatcher + 16 * std::size_t(std::clamp(colour_variant, 0, 2));
+                if (branch + 16 > elf.data.size() || u32(elf, branch) != 0x50000000u ||
+                    !elf.is_pointer(branch + 4)) continue;
+                const std::size_t bank = u32(elf, branch + 4);
+                if (bank + 16 > elf.data.size() || !elf.is_pointer(bank + 4) || u32(elf, bank + 4) != tag)
+                    continue;
+                const auto count = u32(elf, bank) & 0xffff;
+                const std::size_t bank_end = bank + 16 + 16 * count;
+                if (bank_end > elf.data.size()) continue;
+                for (std::size_t offset = bank + 16; offset + 4 + 3 * n <= bank_end; offset += 4) {
+                    const auto unpack = u32(elf, offset);
+                    if ((unpack & 0xff00ffffu) != 0x7a00c0abu || ((unpack >> 16) & 255) != n) continue;
+                    for (std::size_t v = offset + 4; v < offset + 4 + 3 * n; v += 3)
+                        col8.push_back({elf.data[v], elf.data[v + 1], elf.data[v + 2]});
+                    break;
+                }
+                if (!col8.empty()) break;
+            }
+        }
         out.vertices.resize(n);
         for (std::uint32_t i = 0; i < n; ++i) {
             MeshVertex& v = out.vertices[i];
@@ -205,7 +255,7 @@ struct Decoder {
                 v.pos[a] = quantised ? (pos16[i][a] - 32768.0f) * kTrackPositionScale : posf[i][a];
             for (int a = 0; a < 2; ++a)
                 v.uv[a] = float_uv ? uvf[i][a] : (uv16[i][a] - 32768.0f) * uv_scale;
-            if (quantised && col8.size() == n) {
+            if ((quantised || float_track_uv != 0) && col8.size() == n) {
                 auto c = [](unsigned b) { return std::min(255u, b * 2); };
                 v.rgba = c(col8[i][0]) | c(col8[i][1]) << 8 | c(col8[i][2]) << 16 | 0xFF000000u;
             } else {
@@ -233,8 +283,10 @@ struct Decoder {
 }  // namespace
 
 SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span<DetachedTrackMesh> detached,
-                            TrackRenderExtras* extras, bool authored_draw_lists,
+                            TrackRenderExtras* extras, TrackDrawLists draw_lists,
                             std::span<const std::size_t> inactive_instances) {
+    const bool authored_draw_lists = draw_lists != TrackDrawLists::PrimitiveNames;
+    const bool fallback_primitives = draw_lists == TrackDrawLists::HybridDescriptors;
     const auto& entries = carp.entries();
 
     // Texture objects and per-relocation state symbols.
@@ -252,6 +304,7 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
     // draw lists replay chains in order, so a chain without its own binding keeps the previous one.
     std::unordered_map<std::uint32_t, ChainState> state_of;
     std::unordered_map<std::string, std::vector<std::uint32_t>> model_chains;
+    std::set<std::string> models_with_draw_lists;
     {
         std::vector<std::uint32_t> lists;
         for (std::size_t o = 0; o + 12 <= elf.data.size(); o += 4)
@@ -277,7 +330,7 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                         update_primitive_state(cur, elf.symbols[r->second].name);
                     }
                 }
-                if (!state_of.try_emplace(chain, cur).second || authored_draw_lists) continue;
+                if (!state_of.try_emplace(chain, cur).second || (authored_draw_lists && !fallback_primitives)) continue;
                 // GeoPrim names identify their render model. Adjacent DMA lists can belong to
                 // unrelated articles, even when their model instances share one material table.
                 const auto name_offset = u32(elf, obj + 0x14);
@@ -291,8 +344,8 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                     .push_back(chain);
             }
         if (authored_draw_lists) {
-            // MIS4 packs the render lists separately from the GeoPrim names,
-            // which can refer to a previous model in the stream.
+            // The render lists take precedence when present. GeoPrim names
+            // can refer to a previous model in the stream.
             constexpr std::size_t kDrawListOffset = 0xcc;
             for (const auto& [model, descriptor] : model_symbol) {
                 const auto slot = std::size_t(descriptor) + kDrawListOffset;
@@ -300,6 +353,8 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                 const auto list = u32(elf, slot);
                 if (!std::ranges::binary_search(lists, list)) continue;
                 auto& packets = model_chains[model];
+                packets.clear();
+                if (fallback_primitives) models_with_draw_lists.insert(model);
                 for (std::uint32_t k = 0; k < u32(elf, list + 8) / 2; ++k)
                     packets.push_back(u32(elf, list + 16 + 8 * k));
             }
@@ -329,14 +384,18 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                 }
                 a.has_bounds = true;
             } else if (e.tag == "as") as[e.index] = &e;
-            else if (e.tag == "sr") sr[e.index] = &e;
+            else if (e.tag == "sr") {
+                sr[e.index] = &e;
+                if (const auto kind = power_up_kind(load_cstr(carp.payload(e), 0)); !kind.empty())
+                    a.pickup_kind = kind;
+            }
             else if (e.tag == "in") {
                 a.multipart |= e.count > 1;
                 if (e.index == 0 && authored_draw_lists && extras) a.smackable_parts = carp.payload(e);
                 if (e.index == 1 && (!detached.empty() || extras)) a.animated_parts = carp.payload(e);
             } else if (extras && e.tag == "ef" && e.index == 1) a.lamp_effects = carp.payload(e);
         }
-        if (extras && (a.name == "crane_ramp" || (!detached.empty() &&
+        if (extras && (a.name == "crane_ramp" || a.name == "JA_SAL" || (!detached.empty() &&
             (a.name == "BigBridgeExplosion" || a.name == "CHAL_LoftRail_Smash" || a.name == "CHAL_Balc_Smash"))))
             for (std::size_t m = entries[h].first_member; m < entries[h].first_member + entries[h].count; ++m)
                 if (entries[m].tag == "aq") a.piece_keys[entries[m].index] = carp.payload(entries[m]);
@@ -368,7 +427,8 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
     if (!inst_table) throw FormatError("track world group has no instance table");
     const Bytes inst = carp.payload(*inst_table);
 
-    const Decoder dec{elf, state_of, kTrackUvScale, authored_draw_lists};
+    const Decoder dec{elf, state_of, kTrackUvScale, draw_lists == TrackDrawLists::LinkedDescriptors};
+    const Decoder linked{elf, state_of, kTrackUvScale, true};
     if (extras && !authored_draw_lists) {
         // A terrain model's first geometry packet can carry the preceding
         // model's GeoPrim name. Use the order in the ELF and the two CARP
@@ -501,6 +561,8 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
         item.mesh = {};
         item.mesh.min = scene.min;
         item.mesh.max = scene.max;
+        item.inactive = item.mesh;
+        item.light_sockets.clear();
     }
     if (extras) *extras = {};
 
@@ -571,9 +633,23 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
             chains = model_chains.find(base_name);
             if (chains == model_chains.end()) return pm;
         }
+        const Decoder& decoder = models_with_draw_lists.contains(chains->first) ? linked : dec;
         for (std::uint32_t chain : chains->second) {
             ChainData cd;
-            if (dec.decode(chain, cd)) pm.chains.push_back(std::move(cd));
+            const bool island_cliff = a.name.starts_with("JA_Bcliff");
+            if (decoder.decode(chain, cd, island_cliff ? part : -1)) {
+                // BadShapeReference is shipped in the large coast-cliff
+                // packets. Use the matching rock material from the adjacent
+                // custom coast sections, keeping the authored UVs and tint.
+                if (island_cliff && cd.shape == "BadS") cd.shape = "clfm";
+                pm.chains.push_back(std::move(cd));
+            } else if (&decoder == &linked) {
+                // The same track includes short inline packets for foliage
+                // and props. Keep a fallback only when it fits its article.
+                ChainData inline_packet;
+                if (a.has_bounds && dec.decode(chain, inline_packet) && chain_fits_article(inline_packet, a))
+                    pm.chains.push_back(std::move(inline_packet));
+            }
         }
         if (extras && a.name == "CHAL_Door3Ext") {
             // The packed door panel travels with the preceding roof list.
@@ -634,6 +710,29 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
         placement[15] = 1;
         std::vector<std::pair<int, Mat4>> wanted;
         const Article& article = articles[art];
+        const bool sentinel = extras && article.name == "JA_SAL" && i >= kIslandFirstSentinel &&
+                              i < kIslandFirstSentinel + kIslandSentinelCount;
+        // The mission advances these three sheets around their underwater
+        // searchlight mounts. Their baked placement would draw a duplicate.
+        if (fallback_primitives && (article.name == "Start_Beam2" || article.name == "Start_BeamAA" ||
+                                    article.name == "Tanker_Beam")) continue;
+        // Take the stock finish mesh out of static scenery so collection
+        // can hide it, and keep its local coordinates for the spinning pickup.
+        if (extras && authored_draw_lists && !article.pickup_kind.empty()) {
+            const auto& pickup = part_mesh(art, std::max(part, 0));
+            if (pickup.ok) {
+                auto [mesh, fresh] = extras->pickup_meshes.try_emplace(article.pickup_kind);
+                if (fresh) for (const auto& chain : pickup.chains) {
+                    auto& batch = mesh->second.batches.emplace_back();
+                    batch.shape = chain.shape;
+                    batch.translucent = chain.translucent;
+                    batch.alpha_test = chain.alpha_test;
+                    batch.vertices = chain.vertices;
+                    append_triangles(batch, 0, chain);
+                }
+                continue;
+            }
+        }
         if (const auto glass = smackable_is_glass(article.name); glass && !article.smackable_parts.empty()) {
             TrackSmackable prop{placement, article.bounds_min, article.bounds_max, *glass, {}, {}};
             const Bytes bind = article.smackable_parts;
@@ -665,7 +764,8 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
         }
         const bool sky = extras && (article.name == "sky01" || article.name == "sky02" ||
                                     article.name == "sky01_G" || article.name == "sky02_G" ||
-                                    article.name == "sky01_snow2" || article.name == "sky04_snow2cloud");
+                                    article.name == "sky01_snow2" || article.name == "sky04_snow2cloud" ||
+                                    article.name == "skycloudlayer");
         if (sky) placement[12] = placement[13] = placement[14] = 0;
         const bool lamp_fixture = extras && article.name == "POBG_parkinglotlight";
         if (extras && (article.name == "CHAL_ChandLight" || article.name == "CHAL_LightPool" ||
@@ -685,7 +785,7 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
             }
         if (extras && (article.name == "P_streetlight" || article.name == "P_walllamp" ||
                        article.name == "bridge_lamp_4arms" || article.name == "bridge_lamp_2arms" ||
-                       article.name == "Construction_Lights")) {
+                       article.name == "Construction_Lights" || article.name == "UplinkTwr" || lamp_fixture)) {
             // Paris uses the same ef socket record as the snow fixtures. Word +0x18
             // indexes Glare/default.tun. Other attached effects are sparks and glass.
             for (std::size_t off = 0; off + 64 <= article.lamp_effects.size(); off += 64) {
@@ -698,10 +798,11 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                 const bool bridge = glare == 70;
                 if (wall) socket[2] += 0.25f;
                 else socket[1] -= 0.13f;
-                const Vec3 colour = wall ? Vec3{0.71f, 0.54f, 0.29f}
+                const bool marker = glare == 49;
+                const Vec3 colour = marker ? Vec3{} : wall ? Vec3{0.71f, 0.54f, 0.29f}
                     : bridge ? Vec3{0.38f, 0.32f, 0.21f} : Vec3{1.04f, 0.82f, 0.49f};
                 extras->street_lamps.push_back({transform_point(placement, socket),
-                    construction ? 28.0f : wall ? 8.0f : bridge ? 11.0f : 14.0f, colour, glare});
+                    marker ? 0.0f : construction ? 28.0f : wall ? 8.0f : bridge ? 11.0f : 14.0f, colour, glare});
             }
         }
         const bool garage_door = article.name == "NOBG_garage_rollup01";
@@ -799,6 +900,28 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
             // The placement references the explosion effect. Its intact
             // barrel shell is part 0 in the article's bind table.
             wanted.emplace_back(0, identity());
+        } else if ((article.name == "JB_volcano_bridge" || article.name == "ricketty_bridge" ||
+                    article.name == "JBguardtower" || article.name == "JC_PTank" ||
+                    article.name == "JC_sub" || article.name == "JB_SAL" || article.name == "JC_FOD" ||
+                    article.name == "JB_FOD" || article.name == "JC_dockcraneWOfreghter") && !article.smackable_parts.empty()) {
+            // The world references the event slot. The intact scenery lives in
+            // the first bind table; flagged fragments are used by the death animation.
+            const Bytes bind = article.smackable_parts;
+            for (std::size_t off = 0; off + 64 <= bind.size(); off += 64) {
+                const int id = load<std::uint16_t>(bind, off + 28);
+                if (load<std::uint16_t>(bind, off + 30) != 0x6173 ||
+                    ((bind[off + 12] & 1) && !(article.name == "JB_SAL" && id == 5))) continue;
+                Mat4 local;
+                for (std::size_t k = 0; k < local.size(); ++k) local[k] = f32(bind, off + 4 * k);
+                local[3] = local[7] = local[11] = 0;
+                local[15] = 1;
+                wanted.emplace_back(id, local);
+            }
+        } else if (sentinel) {
+            // The map points to the fixed sleeve. The rise action adds the
+            // cap, lift piston, platform, shell and emitter from the same article.
+            for (const int piece : {7, 0, 1, 2, 3, 5, 6})
+                wanted.emplace_back(piece, identity());
         } else if (part >= 0) {
             // Paris uses effect slots for the sky and river in its placement table.
             // The article's drawable base model is stored alongside those slots.
@@ -808,8 +931,27 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
             for (const auto& [k, sym] : articles[art].part_symbol)
                 if (k != 0 || articles[art].part_symbol.size() == 1) wanted.emplace_back(k, identity());
         }
-        const auto item = std::ranges::find(detached, i, &DetachedTrackMesh::instance);
+        auto item = std::ranges::find(detached, i, &DetachedTrackMesh::instance);
         const bool separate = item != detached.end();
+        const bool sensor_grid = fallback_primitives && article.name == "Laser_wall" && part == 1;
+        int inactive_frame = -1;
+        if (sensor_grid) {
+            // The world placement links to the ray mesh. The two visible
+            // housings are parallel bindings of the same article.
+            const bool tilted = std::abs(placement[5]) < 0.9f;
+            wanted.emplace_back(tilted ? 3 : 0, identity());
+            if (separate) {
+                inactive_frame = tilted ? 4 : 2;
+                wanted.emplace_back(inactive_frame, identity());
+                const Bytes effects = article.lamp_effects;
+                for (std::size_t off = 0; off + 64 <= effects.size(); off += 64) {
+                    if (load<std::uint32_t>(effects, off + 16) != 0x14 ||
+                        load<std::uint32_t>(effects, off + 24) != 0x33) continue;
+                    const Vec3 pos{f32(effects, off), f32(effects, off + 4), f32(effects, off + 8)};
+                    item->light_sockets.push_back(transform_point(placement, pos));
+                }
+            }
+        }
         SceneMesh* barrel = nullptr;
         if (!separate && extras && !detached.empty() && article.name == "explodingbarrel")
             barrel = &extras->barrels.emplace_back(PlacedTrackMesh{
@@ -842,17 +984,22 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
             if (!pm.ok) continue;
             const bool broken_ends = bridge && wanted_part == 36;
             const bool bridge_piece = bridge && wanted_part != 34 && !broken_ends;
-            const bool animated_piece = bridge_piece || chalet_rail >= 0 || crane_ramp;
+            const bool sentinel_piece = sentinel && wanted_part != 7;
+            const bool animated_piece = bridge_piece || chalet_rail >= 0 || crane_ramp || sentinel_piece;
             const Mat4 m = animated_piece ? identity() : mul(placement, local);
             TrackAnimatedPiece* debris = nullptr;
+            std::vector<TrackAnimatedPiece>* animation = nullptr;
             if (animated_piece) {
-                const int key_index = bridge_piece ? wanted_part - 33 : crane_ramp ? wanted_part - 15 : wanted_part + 1;
+                constexpr std::array<int, 7> sentinel_rise{1, 2, 4, 6, 0, 10, 13};
+                const int key_index = sentinel_piece ? sentinel_rise[std::size_t(wanted_part)]
+                    : bridge_piece ? wanted_part - 33 : crane_ramp ? wanted_part - 15 : wanted_part + 1;
                 const auto keys = article.piece_keys.find(key_index);
                 if (keys == article.piece_keys.end() && !crane_ramp) continue;
-                auto& pieces = bridge_piece ? extras->bridge_debris : crane_ramp ? extras->paris_crane_ramp
-                                                                                : extras->chalet_rails[chalet_rail];
+                animation = sentinel_piece ? &extras->island_sentinels[i - kIslandFirstSentinel]
+                    : bridge_piece ? &extras->bridge_debris : crane_ramp ? &extras->paris_crane_ramp
+                    : &extras->chalet_rails[chalet_rail];
                 const Mat4 base = keys == article.piece_keys.end() ? mul(placement, local) : placement;
-                debris = &pieces.emplace_back(TrackAnimatedPiece{{}, base, {}});
+                debris = &animation->emplace_back(TrackAnimatedPiece{{}, base, {}, wanted_part});
                 if (keys == article.piece_keys.end()) {
                     debris->frames.push_back({{0, 0, 0, 1}, {}});
                 } else {
@@ -863,7 +1010,8 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                     }
                 }
             }
-            SceneMesh& part_destination = debris ? debris->mesh : broken_ends ? extras->bridge_ends : fragment
+            const bool dead_grid = wanted_part == inactive_frame && inactive_frame >= 0;
+            SceneMesh& part_destination = dead_grid ? item->inactive : debris ? debris->mesh : broken_ends ? extras->bridge_ends : fragment
                 ? extras->garage_fragments.emplace_back(PlacedTrackMesh{{m[12], m[13], m[14]}, {}}).mesh : destination;
             std::map<std::pair<std::string, int>, std::size_t> part_index;
             for (const ChainData& cd : pm.chains) {
@@ -885,15 +1033,16 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                 const int clock_frame = first_digit ? 3 : clock_digit;
                 const std::string shape = first_digit ? "bmbn" : cd.shape;
                 SceneMesh& draw = clock_frame >= 0 ? extras->bomb_digits[clock_frame] : part_destination;
-                auto& draw_index = clock_frame >= 0 || fragment || broken_ends || debris ? part_index : destination_index;
+                auto& draw_index = dead_grid || clock_frame >= 0 || fragment || broken_ends || debris
+                    ? part_index : destination_index;
                 const auto key = std::make_pair(shape, int(cd.alpha_test) | int(cd.translucent) << 1);
                 auto [it, fresh] = draw_index.try_emplace(key, draw.batches.size());
                 if (fresh) {
                     MeshBatch& batch = draw.batches.emplace_back();
                     batch.shape = shape;
                     batch.alpha_test = cd.alpha_test;
-                    batch.translucent = cd.translucent;
-                    batch.fogged = !is_sky_shape(cd.shape);
+                    batch.translucent = cd.translucent && !(sky && shape == "ocn1");
+                    batch.fogged = !sky && !is_sky_shape(cd.shape);
                 }
                 MeshBatch& b = draw.batches[it->second];
                 const std::uint32_t first = static_cast<std::uint32_t>(b.vertices.size());
@@ -907,10 +1056,8 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                 }
                 append_triangles(b, first, cd);
             }
-            if (debris && (debris->mesh.batches.empty() || debris->frames.empty())) {
-                auto& pieces = bridge_piece ? extras->bridge_debris : extras->chalet_rails[chalet_rail];
-                pieces.pop_back();
-            }
+            if (debris && (debris->mesh.batches.empty() || debris->frames.empty()))
+                animation->pop_back();
         }
         if (!any) ++scene.unresolved;
     }
@@ -1013,6 +1160,9 @@ SceneMesh build_bound_vehicle_body(const CarpFile& carp, std::span<const Vehicle
         for (const MeshBatch& source : part->mesh.batches) {
             if (source.shape == "dmng") continue;
             MeshBatch& batch = body.batches.emplace_back(source);
+            if (source.finish == VehicleFinish::Glass)
+                batch.reflection_normal = transform_point(transform, source.reflection_normal) -
+                                          Vec3{transform[12], transform[13], transform[14]};
             for (MeshVertex& v : batch.vertices) {
                 const auto point = transform_point(transform, {v.pos[0], v.pos[1], v.pos[2]});
                 std::copy(point.begin(), point.end(), v.pos);

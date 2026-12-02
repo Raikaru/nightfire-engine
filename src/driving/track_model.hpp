@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <span>
 #include <string>
 #include <vector>
@@ -19,6 +20,8 @@ struct MeshVertex {
     std::uint32_t rgba;  // vertex colour, 0xFF = 1.0 per channel
 };
 
+enum class VehicleFinish { Matte, Paint, Glass };
+
 // One draw batch: triangles sharing a texture shape and render state.
 struct MeshBatch {
     std::string shape;       // 4-character `.ssh` shape name of the bound TAR texture; empty = untextured
@@ -27,6 +30,8 @@ struct MeshBatch {
     bool fogged = true;      // false for sky dome/celestial shapes (drawn unfogged)
     std::vector<MeshVertex> vertices;
     std::vector<std::uint32_t> indices;  // triangle list
+    VehicleFinish finish = VehicleFinish::Matte;
+    Vec3 reflection_normal{};
 };
 
 // A decoded world (or vehicle) mesh set.
@@ -53,6 +58,8 @@ struct SceneMesh {
 struct DetachedTrackMesh {
     std::size_t instance;
     SceneMesh mesh;
+    SceneMesh inactive{};
+    std::vector<Vec3> light_sockets{};
 };
 struct PlacedTrackMesh {
     Vec3 position;
@@ -63,6 +70,7 @@ struct TrackAnimatedPiece {
     SceneMesh mesh;
     Mat4 placement;
     std::vector<Frame> frames;
+    int model_part = -1;
 };
 struct TrackSmackable {
     struct Piece {
@@ -89,7 +97,15 @@ struct TrackLamp {
     Vec3 halo_colour{0.6f, 0.45f, 0.25f};
     Vec3 spike_colour{0.65f, 0.52f, 0.35f};
 };
+struct UnderwaterSearchlight {
+    Vec3 origin{}, direction{};
+    float reach = 0, radius = 0;
+};
+inline constexpr std::size_t kIslandFirstSentinel = 608;
+inline constexpr std::size_t kIslandSentinelCount = 3;
+
 struct TrackRenderExtras {
+    std::array<std::vector<TrackAnimatedPiece>, kIslandSentinelCount> island_sentinels;
     SceneMesh bridge_ends;
     std::vector<TrackAnimatedPiece> bridge_debris;
     std::array<std::vector<TrackAnimatedPiece>, 2> chalet_rails;
@@ -101,9 +117,11 @@ struct TrackRenderExtras {
     std::vector<Vec3> lamps;
     std::vector<TrackLamp> street_lamps;
     std::vector<TrackSmackable> smackables;
+    std::map<std::string_view, SceneMesh> pickup_meshes;
 };
+enum class TrackDrawLists { PrimitiveNames, LinkedDescriptors, HybridDescriptors };
 SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span<DetachedTrackMesh> detached = {},
-                            TrackRenderExtras* extras = nullptr, bool authored_draw_lists = false,
+                            TrackRenderExtras* extras = nullptr, TrackDrawLists lists = TrackDrawLists::PrimitiveNames,
                             std::span<const std::size_t> inactive_instances = {});
 
 // Supplemental render surface for snow sections whose authored graphics leave gaps.

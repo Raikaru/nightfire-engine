@@ -21,6 +21,7 @@ enum class DriveExit {
     QuitToMenu,
     Restart,
     MissionSelect,
+    NextIslandSection,
 };
 
 struct DriveResult {
@@ -52,6 +53,8 @@ public:
     DriveResult run_headless(const DriveHeadless& headless);
 
 private:
+    DriveResult run_interactive_stage();
+    bool advance_island_section();
     struct Impl;
     std::unique_ptr<Impl> impl_;
     bool ready_ = false;

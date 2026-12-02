@@ -103,6 +103,8 @@ public:
     void set_paused(bool paused) { paused_ = paused; }
     void update();
 
+    bool death_sting_playing() const;
+
     const MusicState& state() const { return state_; }
     const MusicVars& vars() const { return vars_; }
     bool nis_playing() const { return state_.nis_playing; }

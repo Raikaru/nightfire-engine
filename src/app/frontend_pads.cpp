@@ -39,7 +39,7 @@ void FrontendPads::publish(Frontend& frontend) {
     for (std::size_t slot = 1; slot < 4; ++slot) frontend.set_controller_present(slot, !preview[slot].empty());
 }
 
-const std::array<PadHistory, 4>& FrontendPads::sample(Frontend& frontend, std::uint16_t injected_keyboard) {
+const std::array<PadHistory, 4>& FrontendPads::sample(Frontend& frontend, std::uint16_t injected_keyboard, bool prime) {
     const std::uint32_t page = frontend.page_id();
     if (page == kPageMpJoin) set_joining(true);
     else if (page == kPageMain) set_joining(false);
@@ -72,7 +72,7 @@ const std::array<PadHistory, 4>& FrontendPads::sample(Frontend& frontend, std::u
             if ((d.id.keyboard_mouse && claims_[s].keyboard_mouse) || (d.id.gamepad != 0 && claims_[s].gamepad == d.id.gamepad))
                 slot = int(s);
         const bool cross = (d.now & kPadCross) && !(d.prev & kPadCross);
-        if (slot < 0 && page == kPageMpJoin && cross) {
+        if (!prime && slot < 0 && page == kPageMpJoin && cross) {
             for (std::size_t s = 0; s < 4 && slot < 0; ++s)
                 if (claims_[s].empty()) claims_[s] = d.id, slot = int(s);
         }
@@ -82,7 +82,13 @@ const std::array<PadHistory, 4>& FrontendPads::sample(Frontend& frontend, std::u
     }
     publish(frontend);
     for (std::size_t s = 0; s < 4; ++s) pads_[s].push({slots[s]});
-    frontend.update(pads_);
+    if (prime) {
+        PadInputs input{};
+        for (std::size_t i = 0; i < pads_.size(); ++i) input[i] = pads_[i].now;
+        frontend.manager()->prime_input(input);
+    } else {
+        frontend.update(pads_);
+    }
     return pads_;
 }
 

@@ -475,7 +475,7 @@ int run(int argc, char** argv) {
         for (int i = 0; i < World::kMaxPlayers; ++i)
             if (Player* pl = world.player(i))
                 pl->set_use_handler([mission_ptr, pl](const Player::ActivationProbe& probe) {
-                    return mission_ptr->objects().activate_at(probe.center, probe.radius, pl->pos);
+                    return mission_ptr->activate_at(probe.center, probe.radius, pl->pos);
                 });
     std::optional<WeaponScript> script;
     std::unique_ptr<GameAudio> game_audio;

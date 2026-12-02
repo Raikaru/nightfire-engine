@@ -255,6 +255,8 @@ bool run_frontend(AppContext& ctx, Window& window, ui::Renderer& ui, ui::TextRen
         return false;
     }
     SDL_Gamepad* gamepad = input_devices().gamepads().empty() ? nullptr : input_devices().gamepads().front();
+    SDL_PumpEvents();
+    pads.sample(frontend, 0, true);
     double accumulator = 0;
     Uint64 last = SDL_GetTicksNS();
     bool quit_app = false;
@@ -757,6 +759,7 @@ int run(int argc, char** argv) {
         bool show_mission_select = false;
         while (true) {
             SpSession session(*ctx, window, ui, text, launch, cfg, menu_audio_ptr);
+            launch.section_load.reset();
             if (!session.ready()) return 1;
             const SpResult r = scripted ? session.run_headless(h) : session.run_interactive();
             if (!r.checkpoint.empty()) launch = *checkpoint_launch(r.checkpoint, launch.difficulty);
@@ -773,6 +776,7 @@ int run(int argc, char** argv) {
             launch = SpLaunch{bin, launch.difficulty, {}, -1, r.inventory, r.entry_channel, r.bond_count};
             launch.stats = r.stats;
             launch.play_frames = r.play_frames;
+            launch.section_load = r.section_load;
             h.inputs.clear();
         }
         if (!show_mission_select) return 0;
@@ -860,6 +864,7 @@ int run(int argc, char** argv) {
     int pending_difficulty = cfg.difficulty + 1;
     PlrStats pending_stats;
     std::uint64_t pending_play_frames = 0;
+    std::shared_ptr<SectionLoad> pending_section_load;
     const auto continue_mission = [&](const SpResult& r, int difficulty) {
         if (r.exit == SpExit::MissionSelect) {
             args.first_page = kPageMissionSelect;
@@ -871,6 +876,7 @@ int run(int argc, char** argv) {
             pending_bond_count = r.bond_count;
             pending_stats = r.stats;
             pending_play_frames = r.play_frames;
+            pending_section_load = r.section_load;
             pending_difficulty = difficulty;
         }
     };
@@ -1138,11 +1144,13 @@ int run(int argc, char** argv) {
                         pending_bond_count};
         launch.stats = std::exchange(pending_stats, {});
         launch.play_frames = std::exchange(pending_play_frames, 0);
+        launch.section_load = std::move(pending_section_load);
         pending_inventory = {};
         pending_entry = 0;
         pending_bond_count = 0;
         while (true) {
             SpSession session(*ctx, window, ui, text, launch, cfg, menu_audio_ptr);
+            launch.section_load.reset();
             if (!session.ready()) break;
             const SpResult r = session.run_interactive();
             if (!r.checkpoint.empty()) launch = *checkpoint_launch(r.checkpoint, launch.difficulty);

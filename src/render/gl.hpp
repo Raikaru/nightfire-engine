@@ -24,7 +24,10 @@ namespace nf::gl {
     X(PFNGLVERTEXATTRIBPOINTERPROC, glVertexAttribPointer) X(PFNGLGENERATEMIPMAPPROC, glGenerateMipmap) \
     X(PFNGLACTIVETEXTUREPROC, glActiveTexture) X(PFNGLBLENDFUNCSEPARATEPROC, glBlendFuncSeparate)      \
     X(PFNGLBLENDEQUATIONPROC, glBlendEquation)                                                     \
-    X(PFNGLBLENDCOLORPROC, glBlendColor)
+    X(PFNGLBLENDCOLORPROC, glBlendColor)                                                              \
+    X(PFNGLGENFRAMEBUFFERSPROC, glGenFramebuffers) X(PFNGLDELETEFRAMEBUFFERSPROC, glDeleteFramebuffers) \
+    X(PFNGLBINDFRAMEBUFFERPROC, glBindFramebuffer) X(PFNGLCHECKFRAMEBUFFERSTATUSPROC, glCheckFramebufferStatus) \
+    X(PFNGLFRAMEBUFFERTEXTURE2DPROC, glFramebufferTexture2D)
 
 #define NF_GL_DECLARE(type, name) extern type name;
 NF_GL_FUNCS(NF_GL_DECLARE)

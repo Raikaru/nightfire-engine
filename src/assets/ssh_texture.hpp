@@ -25,6 +25,7 @@ namespace nf {
 //             32, 33      palette, 16-bit / 32-bit entries
 //             105 'i'     "EAGL240 metal bin" runtime attachment
 //             112 'p'     name record ending the chain
+//             124 '|'     auxiliary attachment used by DRIVING's controller glyphs
 enum class SshFormat : std::uint8_t { Indexed4 = 1, Indexed8 = 2, Rgb24 = 4, Rgba32 = 5 };
 
 // One mip level below the base image.
@@ -33,7 +34,7 @@ struct SshMip {
     std::vector<std::uint32_t> rgba;
 };
 
-// A non-image, non-palette record of an entry (the 'i' metal bin and the 'p' name record).
+// A non-image, non-palette record of an entry (metal bin, name, or HUD auxiliary data).
 struct SshAttachment {
     std::uint8_t code = 0;
     std::uint16_t word4 = 0, word6 = 0;   // record header +4 / +6 (for 'i': 240 and 0x10/0x90 flags)

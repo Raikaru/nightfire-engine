@@ -131,10 +131,10 @@ void MusicDirector::update() {
 
     if (ev(kPlayerDead) != 0) {
         jump(row_->on_death, true);
-        audio_.fade_down();
+        // Campaign death cues have a dedicated End marker. Fade effects while the cue plays out.
+        audio_.fade_down(row_->on_death <= 0);
         state_.wait_for_end = true;
-    }
-    if (ev(kMissionWon) != 0) {
+    } else if (ev(kMissionWon) != 0) {
         jump(row_->on_success, true);
         audio_.fade_down();
         state_.wait_for_end = true;
@@ -142,6 +142,12 @@ void MusicDirector::update() {
 
     if (!state_.wait_for_end) run_level_script();
     clear_events();
+}
+
+bool MusicDirector::death_sting_playing() const {
+    if (!row_ || row_->on_death <= 0 || !state_.wait_for_end || state_.last_jump_request != row_->on_death) return false;
+    const auto playback = audio_.music_status();
+    return playback.playing && playback.last_jump == row_->on_death;
 }
 
 // The combat/calm timers (only while no cutscene plays). kAlert 2 is the alarm profile, 0 and 2 count the

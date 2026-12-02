@@ -210,30 +210,22 @@ void MenuManager::update_button(Page& page, Control& c) {
               p3 = comp ? comp->params[3] : 0;
     Rect lr{float(c.x + p0), float(c.y + p1), float(c.w - p0 - p2), float(c.h - p1 - p3)};
     unsigned mask = 0x10;
-    int ev = 0;   // 1 accept, 2 repeat, 3 back, 4 alt
+    int ev = 0;   // 1 accept, 2 back, 3 alt
     const Control* cur = page.current;
     if (cur && cur->id == c.id) {
         mask = 0x20;
         if (cursor_over(c) || cur->index == c.index) {
             using namespace menu_action;
-            if (act(kActAccept, kPressed)) ev = 1;
-            if (act(kActAccept, kRepeat)) ev = 2;
-            if (act(kActBack, kPressed)) ev = 3;
+            if (c.accepts_confirmation && act(kActAccept, kPressed)) ev = 1;
+            if (act(kActBack, kPressed)) ev = 2;
             mask = 0x80;
-            if (act(kActAlt, kPressed)) ev = 4;
-            if (act(kActAccept, kHeld)) mask = 0x40;
+            if (act(kActAlt, kPressed)) ev = 3;
+            if (c.accepts_confirmation && act(kActAccept, kHeld)) mask = 0x40;
         }
     }
     skin_commands(page, c, c.skin_comp, mask, c.x, c.y, c.w, c.h, c.layer - page.layer, c.cmds);
     update_label(page, c, c.label, lr, cursor_over(c));
-    if (!active_ || input_lock_) return;
-    switch (ev) {
-        case 1: play_sound(MenuSound::Accept); page_message(page, Msg{kAccept, 0, 0, {}, &c}); break;
-        case 2: play_sound(MenuSound::Accept); page_message(page, Msg{kRepeat, 0, 0, {}, &c}); break;
-        case 3: play_sound(MenuSound::Back); page_message(page, Msg{kBack, 0, 0, {}, &c}); break;
-        case 4: play_sound(MenuSound::Alt); page_message(page, Msg{kAlt, 0, 0, {}, &c}); break;
-        default: break;
-    }
+    emit_activation(page, c, ev);
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -133,6 +133,7 @@ enum class FrontendMode { MainMenu, Pause };
 struct PauseObjective {
     std::uint32_t label = 0;   // label hash of the objective text
     bool complete = false;
+    std::string text;
 };
 struct PauseScoreRow {
     std::string name;

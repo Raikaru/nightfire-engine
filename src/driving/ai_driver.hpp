@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "core/math.hpp"
@@ -44,13 +45,14 @@ struct TrafficTarget {
     Vec3 heading;
     float speed;
     bool grade_checked = false;
+    bool scripted_turret = false; // the mission owns the chassis pose; the gun can traverse
 };
 
 class AiDriver {
 public:
     AiDriver(const VehicleParams& params, const PhysicsGlobals& globals, const Vec3& half_extents,
              const WeaponSpec& weapons, AiRole role, float max_health = 100.0f,
-             AiDynamics dyn = AiDynamics::Car);
+             AiDynamics dyn = AiDynamics::Car, RoadHandling handling = {});
 
     void reset(const Vec3& pos, float yaw, const TrackCollision& collision, bool body_clearance = false);
     AiRole role() const { return role_; }
@@ -74,7 +76,11 @@ public:
     float heli_yaw() const { return heli_yaw_; }
     WeaponSet& weapons() { return weapons_; }
     void set_heli_anchor(const Vec3& a) { heli_anchor_ = a; }
-    void enable_helicopter_gunner() { helicopter_gunner_ = true; }
+    void set_fire_delay(float seconds) { fire_timer_ = seconds; }
+    void enable_helicopter_gunner(bool strafing_pass = false) {
+        helicopter_gunner_ = true;
+        strafing_pass_ = strafing_pass;
+    }
     const WeaponSet& weapons() const { return weapons_; }
     void set_wake_range(float r) { wake_range_ = r; }  // per-spawn AIEl wake (clamped by caller)
     void nudge(const Vec3& dp);                        // car-car separation (kind-dispatched)
@@ -104,6 +110,7 @@ private:
     float heli_yaw_ = 0;
     Vec3 heli_anchor_{};         // Heli: current path target
     bool helicopter_gunner_ = false;
+    bool strafing_pass_ = false;
 };
 
 }  // namespace nf::driving

@@ -243,6 +243,14 @@ track mesh and collision set and decodes every vehicle model (0 failures).
  Alps2/Race 551 m, underwater 251 m, jungle1 400 m, jungle2 2000 m, jungle3 1200 m
  (all start 1 m). `CarRender/default.tun` (`Skyblend`, `Skybright`: vehicle
  environment mapping) is not implemented yet.
+
+Deep Descent uses the model descriptors' DMA lists and two full-precision VIF
+layouts alongside the fixed-point meshes. The seabed takes positions at
+`0x14` and base ST at `0x50`. The plant layout takes positions at `0x16` and
+base ST at `0x4a`, with another V3 stream at `0x7e`. The plant geometry is
+drawn statically. The renderer projects two scrolling water textures with
+the stock FX tuning and applies radial blue attenuation over the stock fog
+range. The blend and attenuation curve are approximations.
  
  ## Not done
  

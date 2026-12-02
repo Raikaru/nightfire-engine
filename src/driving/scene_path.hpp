@@ -17,6 +17,7 @@ struct ScenePath {
 
     static ScenePath load(const CarpFile& carp, std::string_view name);
     Mat4 pose(float frame) const;
+    Mat4 relative_pose(float frame) const;
     float end_frame() const { return positions.back().frame; }
 };
 

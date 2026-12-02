@@ -59,11 +59,14 @@ struct LookTuning {
 };
 
 // Constants that live in the original's data or in the animation/skin the player wears.
+constexpr float kStandingBodyHeight = 1.0327658653f;
+
 struct PlayerParams {
     LookTuning look;
     // WldGravity (Player_Init): (0, -9.8, 0) units/s^2.
     Vec3 gravity{0.0f, -9.8f, 0.0f};
     HealthParams health;        // Plr_DMod_*, ContinueHealthBoost*
+    float crouch_body_height = 0.0f;  // measured body origin above the floor in crouch
     bool debug_scanmode = false;   // `debug_scanmode`: Player_StandAtNewPosition starts every player in scan mode
 };
 
@@ -82,7 +85,7 @@ struct PlayerPredictionState {
     float capsule_radius = 0.55f;
     std::uint32_t cylinder_contact = 0, cylinder_hit_count = 0;
     float yaw = 0.0f, pitch = 0.0f;
-    float ground_normal_y = 1.0f, stand_height = 1.0327658653f, applied_height = 1.0327658653f;
+    float ground_normal_y = 1.0f, stand_height = kStandingBodyHeight, applied_height = kStandingBodyHeight;
     float yaw_step = 0.0f, turn_speed = 0.0f, pitch_speed = 0.0f, pitch_target = 0.0f, aim_yaw = 0.0f, fall_timer = 0.0f;
     std::uint16_t body_flags = 0, ground_history = 0xF, anim_random_timer = 0;
     std::uint8_t jump_state = 0, jump_delay = 0, crouch_timer = 0, look_state = 0, walk_class = 1, enabled = 1;
@@ -195,7 +198,7 @@ public:
     void disable(bool freeze_input_only = false);
     void enable();
     void attach_near_script_wall(const CollisionWorld& world);
-    void enable_at(const Vec3& position, float yaw);
+    void enable_at(const Vec3& position, float yaw, std::optional<SubState> start = std::nullopt);
     bool enabled() const { return enabled_ != 0; }
     bool input_frozen() const { return input_frozen_; }
     // Player_RamSave / Player_RamLoad (health and armour part): `continuing` = going on to the next level, which
@@ -292,7 +295,7 @@ public:
     // While the player stands on the ground every change of it moves obj+0x30 by the same amount
     // (measured: the frame's dy minus the collision push equals the frame's change of collbody+0xCC
     // exactly), i.e. the animation keeps the feet planted.
-    float stand_height = 1.0327658653f;
+    float stand_height = kStandingBodyHeight;
 
     float eye_height = 0.7f;    // BL+0x908
     float crouch_dip = 0.0f;    // BL+0x90C
@@ -380,7 +383,7 @@ private:
     std::uint8_t walk_class_ = 1;    // BL+0x131
     std::uint8_t jump_delay_ = 0;    // BL+0x952
     std::uint8_t crouch_timer_ = 0;  // BL+0x960
-    float applied_height_ = 1.0327658653f;   // stand_height already folded into pos
+    float applied_height_ = kStandingBodyHeight;   // stand_height already folded into pos
     float last_height_delta_ = 0.0f;          // foot-height delta applied this frame (along last_height_vec_)
     Vec3 last_height_vec_{};              // pos shift from the foot height (reverted if frozen-airborne)
     Vec3 prev_pos_{};           // BL+0x00

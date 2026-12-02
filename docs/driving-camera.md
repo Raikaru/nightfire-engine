@@ -113,6 +113,10 @@ Per tick, for the arm `A` of the current camera and horizontal speed `v`:
 
 1. `arm = (Heli_Sideways, Heli_Height, Heli_Distance)`. If look-back is on and the camera has `lookBack`, `arm.z = -arm.z`
    (front view); otherwise `arm.z -= min(v * Fallback_Factor, Max_Fallback)` (pulled back with speed).
+   A positive `noiseAmount` (`vanquishsubHeliCam0/1`) adds sway to the sideways and height channels before
+   orientation. Each channel samples `Noise1` (`sub_17C788`) at `noiseFrequency * (worldX + 0.5*tick)` or
+   `noiseFrequency * (worldY + 0.3*tick)`. Scale by `noiseAmount * 0.05 * (20 - v)`, then smooth with
+   `noisePace`. The PS2 phase uses the global simulation tick. The port starts that clock with the camera.
 2. Vertigo: `pitch += (forward.y * (forward.y < 0 ? MaxVertigoDownhill : MaxVertigoUphill) - pitch) * Vertigo_Lerp`;
    `(y, z) = (c*arm.y + pitch*arm.z, c*arm.z - pitch*arm.y)` with `c = sqrt(1 - pitch^2)` (the arm follows the car's pitch).
 3. Heading only follows yaw: with `(fx, fz) = normalize(forward.xz)`: `desired = (-fz*side + fx*z, y, fx*side + fz*z)`.
@@ -177,7 +181,6 @@ pitch/roll/speed/cycling/weapon/tumble, five cars) produced no non-finite values
 
 * Explosion shake (`sub_1B9E98`, `shake`, `explosionShakeScale`, `kExplosion*`): needs the world's explosion list and the
   noise function `sub_17C788` (table-driven value noise, table `byte_32F4E8`). The parsed values are available in `CameraIni`.
-* Noise sway of the submarine cameras (`vanquishsubHeliCam0/1`, `noiseAmount > 0`, first block of `sub_1B2B48`) - same noise.
 * The handbrake latency (`RPlayerCamState +84/+88`, set by GAMEACTION_HANDBRAKE) that scales the up-blend of rigid cameras by 0.1 for
   120 ticks after a handbrake; treated as never pressed.
 * Pushing the camera out of other vehicles/objects (`sub_1B8AE0`, `kCameraObjectRadiusEx`, `kCameraObjectSphereRad`).

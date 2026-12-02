@@ -48,9 +48,99 @@
 
 namespace nf::app {
 
+// Own the outgoing section's score until the new world takes over the audio
+// device. MusicDirector and AudioSystem borrow the objects declared before them.
+struct SectionLoad {
+    Uint64 started = SDL_GetTicksNS();
+    Uint64 next_audio_tick = started;
+    std::unique_ptr<SoundArchive> archive;
+    std::unique_ptr<audio::AudioSystem> audio;
+    std::unique_ptr<audio::MusicDirector> music;
+
+    void tick_audio() {
+        const auto now = SDL_GetTicksNS();
+        if (!audio || now < next_audio_tick) return;
+        next_audio_tick = now + SDL_NS_PER_SECOND / 60;
+        music->update();
+        audio->update();
+    }
+};
+
 namespace {
 
 constexpr float kTau = 6.2831853071795864769f;
+constexpr Uint64 kSectionLoadTime = 5 * SDL_NS_PER_SECOND;
+constexpr Uint64 kSectionFadeTime = 450 * SDL_NS_PER_MS;
+
+struct SectionLoadingCopy {
+    std::string_view title;
+    std::string_view objective;
+    std::string_view hint;
+    std::uint32_t artwork = 0;
+};
+
+// ACTION's ResetMap_LevelCode2Img table. Choose one of each destination's
+// authored hints, with the section-specific hint first when one exists.
+struct SectionLoadingLabels {
+    std::uint8_t level_suffix, art, objective;
+    std::uint16_t hint;
+};
+constexpr SectionLoadingLabels kSectionLoadingLabels[] = {
+    {0x02, 0xd2, 0x08, 0x0d1}, {0x03, 0xd2, 0x0a, 0x0cd}, {0x04, 0xd2, 0x0d, 0x0d0},
+    {0x06, 0xd0, 0x01, 0x0c1}, {0x07, 0xd0, 0x02, 0x0c2}, {0x08, 0xd0, 0x03, 0x0c4},
+    {0x0a, 0xd5, 0x19, 0x0d7}, {0x0b, 0xd5, 0x1d, 0x0e5}, {0x0d, 0xd3, 0x2f, 0x0ea},
+    {0x12, 0xd6, 0x37, 0x0fa}, {0x4a, 0xd6, 0x39, 0x0fb}, {0x13, 0xd6, 0x3a, 0x111},
+    {0x15, 0xd1, 0x4d, 0x0ff}, {0x16, 0xd1, 0x4f, 0x100},
+};
+
+SectionLoadingCopy section_loading_copy(const AppContext& ctx, std::uint32_t destination) {
+    const auto rows = load_mission_data(ctx.action_elf);
+    const auto target = std::ranges::find(rows, destination, &MissionEntry::level);
+    SectionLoadingCopy copy;
+    if (target == rows.end()) return copy;
+    const auto titles = load_sp_level_order(ctx.action_elf);
+    if (const auto title = std::ranges::find(titles, target->base, &SpLevelRow::level); title != titles.end())
+        copy.title = ctx.assets.strings.label(title->name);
+    if (const auto entry = std::ranges::find(kSectionLoadingLabels, destination & 0xffu,
+                                               &SectionLoadingLabels::level_suffix);
+        entry != std::end(kSectionLoadingLabels)) {
+        copy.artwork = 0x03000000u | entry->art;
+        copy.objective = ctx.assets.strings.label(0x04000000u | entry->objective);
+        copy.hint = ctx.assets.strings.label(0x01000000u | entry->hint);
+    }
+    if (copy.hint.starts_with("HINT")) copy.hint.remove_prefix(4);
+    if (const auto head = copy.hint.find_first_not_of(" \r\n\t"); head != std::string_view::npos)
+        copy.hint.remove_prefix(head);
+    return copy;
+}
+
+std::string wrap_loading_text(std::string_view source, const ui::TextRenderer& text, const ui::TextStyle& style) {
+    constexpr float width = 570.0f;
+    std::istringstream words{std::string(source)};
+    std::string full, line, word;
+    while (words >> word) {
+        const std::string candidate = line.empty() ? word : line + ' ' + word;
+        if (!line.empty() && text.measure(candidate, style).width > width) {
+            full += line + '\n';
+            line = word;
+        } else {
+            line = candidate;
+        }
+    }
+    return full + line;
+}
+
+bool section_load_quit() {
+    SDL_Event event;
+    while (SDL_PollEvent(&event)) {
+        if (event.type != SDL_EVENT_QUIT && event.type != SDL_EVENT_WINDOW_CLOSE_REQUESTED) continue;
+        event = {};
+        event.type = SDL_EVENT_QUIT;
+        SDL_PushEvent(&event);
+        return true;
+    }
+    return false;
+}
 
 // Mission_Update sends these final maps to a pre-rendered outro before P_NFRESULTS.
 std::uint32_t mission_outro(std::uint32_t level) {
@@ -247,6 +337,7 @@ struct SpSession::Impl {
             params = player_params_from_tuning(tuning_text, "");
         }
         params.health.damage.mode = GameMode::SinglePlayer;
+        if (level_id == 0x07000014) params.crouch_body_height = .608f;
 
         world = std::make_unique<World>(*level, InputTables::from_elf(ctx.action_elf), params);
         auto start = std::find_if(spawns.begin(), spawns.end(), [&](const SpawnPoint& marker) {
@@ -306,7 +397,7 @@ struct SpSession::Impl {
             mission_sys = mission.get();
             mission_sys->set_character_bank(bank.get());
             world->player(0)->set_use_handler([mission = mission_sys, player = world->player(0)](const Player::ActivationProbe& probe) {
-                return mission->objects().activate_at(probe.center, probe.radius, player->pos);
+                return mission->activate_at(probe.center, probe.radius, player->pos);
             });
             world->add_system(std::move(mission));
             weapons->attach(*world);
@@ -536,12 +627,13 @@ struct SpSession::Impl {
         const auto* scene = mission_sys ? mission_sys->skippable_cutscene() : nullptr;
         const auto button = action_button();
         const bool action = (pad.buttons & button) != 0;
+        const bool action_edge = action && !previous_action;
         if (!action) swallow_action = false;
         if (skip_prompt_scene != scene || skip_prompt_time <= 0) {
             skip_prompt_scene = nullptr;
             skip_prompt_time = 0;
         }
-        if (scene && action && !previous_action) {
+        if (scene && action_edge) {
             swallow_action = true;
             if (skip_prompt_scene == scene) {
                 mission_sys->skip_cutscene(*world, timing);
@@ -556,6 +648,15 @@ struct SpSession::Impl {
         previous_action = action;
         if (scene || swallow_action) pad.buttons &= ~button;
         if (skip_prompt_scene) skip_prompt_time -= timing.mul();
+        if (mission_sys && mission_sys->objects().security_feed()) {
+            auto& objects = mission_sys->objects();
+            if (scene || !world->player(0)->alive()) objects.close_security_feed();
+            else if (action_edge) {
+                objects.advance_security_feed();
+                swallow_action = true;
+            }
+            pad = compensate_sticks(PadState{});
+        }
         PadInputs pads{};
         pads[0] = pad;
         // Publish movers before player collision. Player_Activate handles Action during the world tick.
@@ -604,6 +705,9 @@ struct SpSession::Impl {
         HudState hs;
         weapons->fill_hud(0, hs);
         const auto& player = *world->player(0);
+        const bool dead = !player.alive();
+        if (hud->enabled(HudPane::Blood) != dead) hud->enable(HudPane::Blood, dead);
+        if (dead) hs.crosshair_enabled = false;
         const bool hanging = player.substate == SubState::Wire;
         hud->enable(HudPane::Air, player.substate == SubState::Swim || hanging);
         hs.air_visible = hanging || (player.water.meter_flags & 0x10) != 0;
@@ -767,11 +871,12 @@ struct SpSession::Impl {
         Camera wc = cam;
         wc.fovy = kViewFovY / std::max(1.0f, weapons->zoom(0));
         const Player& player = *world->player(0);
-        const auto cutscene = mission_sys ? mission_sys->script_camera() : std::nullopt;
+        const auto cutscene = mission_sys && player.alive() ? mission_sys->script_camera() : std::nullopt;
+        const auto feed = mission_sys && player.alive() && !cutscene ? mission_sys->objects().security_feed() : std::nullopt;
         const auto mounted_gun = mission_sys ? mission_sys->objects().mounted_gun_view() : std::nullopt;
-        const auto* missile = !cutscene && player.alive() && player.enabled() ? weapons->guided_projectile(0) : nullptr;
-        const bool wall_hug = !cutscene && player.substate == SubState::Creep;
-        const bool hanging = !cutscene && player.on_wire();
+        const auto* missile = !cutscene && !feed && player.alive() && player.enabled() ? weapons->guided_projectile(0) : nullptr;
+        const bool wall_hug = !cutscene && !feed && player.substate == SubState::Creep;
+        const bool hanging = !cutscene && !feed && player.on_wire();
         if (cutscene) {
             const Vec3& f = cutscene->forward;
             wc = camera_for_eye_yaw_pitch(cutscene->eye, std::atan2(f[0], f[2]),
@@ -785,6 +890,11 @@ struct SpSession::Impl {
             const Vec3& f = missile->dir;
             const auto eye = missile->previous_pos + (missile->pos - missile->previous_pos) * interpolation;
             wc = camera_for_eye_yaw_pitch(eye, std::atan2(f[0], f[2]), std::asin(std::clamp(f[1], -1.0f, 1.0f)));
+            wc.fovy = kViewFovY;
+        } else if (feed) {
+            const auto& f = feed->forward;
+            wc = camera_for_eye_yaw_pitch(feed->eye, std::atan2(f[0], f[2]),
+                                          std::asin(std::clamp(f[1], -1.0f, 1.0f)));
             wc.fovy = kViewFovY;
         } else if (wall_hug) {
             const Vec3 target = player.pos + Vec3{0, 0.25f, 0};
@@ -807,7 +917,7 @@ struct SpSession::Impl {
         glClearColor(0.25f, 0.3f, 0.4f, 1);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         if (mission_sys) {
-            const int room = (cutscene || wall_hug || hanging || missile || mounted_gun) ? RoomMap::kNone : player.water.room;
+            const int room = (cutscene || feed || wall_hug || hanging || missile || mounted_gun) ? RoomMap::kNone : player.water.room;
             auto hidden = world->rooms().hidden_geometry(world->collision(), wc.eye,
                                                          renderer->view_projection(wc, aspect), room);
             const auto& objects = mission_sys->hides();
@@ -861,7 +971,7 @@ struct SpSession::Impl {
             vm.muzzle_flash =
                 previous_viewmodel.muzzle_flash + (vm.muzzle_flash - previous_viewmodel.muzzle_flash) * interpolation;
         }
-        if (!cutscene && !missile && !wall_hug && !hanging && !mounted_gun && vm.visible && vm.skin && vm.anim) {
+        if (!cutscene && !feed && !missile && !wall_hug && !hanging && !mounted_gun && vm.visible && vm.skin && vm.anim) {
             const auto& def = weapons->table().weapon(vm.weapon);
             const Vec3 muzzle = weapon_view->draw(wc, aspect, vm, def, effects->lighting_at(wc.eye, 2.0f),
                                                   &world->collision());
@@ -893,6 +1003,26 @@ struct SpSession::Impl {
             }
             ui.set_blend(ui::Blend::Alpha);
             hud->draw_subtitle(ui, text);
+        } else if (feed) {
+            constexpr ui::Color red{192, 38, 36, 164};
+            constexpr float left = 144, right = ui::kScreenW - left;
+            constexpr float top = 72, bottom = ui::kScreenH - top;
+            for (const float y : {top, bottom - 2}) {
+                ui.fill({left, y, 43, 2}, red);
+                ui.fill({right - 43, y, 43, 2}, red);
+            }
+            for (const float x : {left, right - 2}) {
+                ui.fill({x, top, 2, 34}, red);
+                ui.fill({x, bottom - 34, 2, 34}, red);
+            }
+            const auto count = std::to_string(feed->number) + " / " + std::to_string(feed->count);
+            text.draw(right, bottom + 24, "REC " + count,
+                      ui::TextStyle{.font = 2, .drop_shadow = true, .align = ui::Align::Right});
+            const char glyph = ui::prompt_key(action_button());
+            const std::string action = glyph ? std::string("~") + glyph : "Action";
+            text.draw(ui::kScreenW * .5f, ui::kScreenH - 30,
+                      action + (feed->number < feed->count ? "  Next camera" : "  Exit camera"),
+                      ui::TextStyle{.font = 2, .drop_shadow = true, .align = ui::Align::Center});
         } else {
             hud->draw(ui, text);
             if (mission_sys && player.alive() && player.enabled()) {
@@ -901,6 +1031,11 @@ struct SpSession::Impl {
                     ui.fill({24, 113, ui::kScreenW - 48, 24}, {24, 12, 8, 120});
                     text.draw(ui::kScreenW * .5f, 128, ctx.assets.strings.label(0x02000009),
                               ui::TextStyle{.font = 3, .drop_shadow = true, .align = ui::Align::Center});
+                } else if (mission_sys->can_fold_ronin(probe.center, probe.radius, player.pos)) {
+                    const char glyph = ui::prompt_key(action_button());
+                    const std::string action = glyph ? std::string("~") + glyph : "Action";
+                    text.draw(ui::kScreenW * .5f, ui::kScreenH * .76f, "Press " + action + " to fold Ronin",
+                              ui::TextStyle{.font = 2, .drop_shadow = true, .align = ui::Align::Center});
                 }
             }
             if (mounted_gun) {
@@ -1082,6 +1217,87 @@ struct SpSession::Impl {
         return result;
     }
 
+    void draw_section_loading(const SectionLoadingCopy& copy) {
+        int w, h;
+        window.begin_frame(w, h);
+        ui.begin(w, h);
+        constexpr float center = ui::kScreenW * 0.5f;
+        const auto dimensions = ui.texture_size(copy.artwork);
+        const bool has_art = dimensions.first && dimensions.second;
+        if (has_art)
+            ui.draw(copy.artwork, {0, 0, ui::kScreenW, ui::kScreenH}, {0x80, 0x80, 0x80, 0x80});
+        const ui::TextStyle heading{.font = 2, .color = 0x7d6d59ff, .drop_shadow = true, .align = ui::Align::Center};
+        const ui::TextStyle body{.font = 2, .color = 0x7d6d59ff, .drop_shadow = true};
+        const auto& strings = ctx.assets.strings;
+        if (!has_art && !copy.title.empty()) text.draw(center, 244, copy.title, heading);
+        text.draw(center, 323, strings.label(0x000003c1), heading);
+        float y = 352;
+        const auto draw_row = [&](std::uint32_t label, std::string_view value) {
+            if (value.empty()) return;
+            const std::string row = '\xba' + std::string(strings.label(label)) + "\xba " + std::string(value);
+            y += text.draw(35, y, wrap_loading_text(row, text, body), body).height + 4.0f;
+        };
+        draw_row(0x02000054, copy.objective);
+        draw_row(0x02000055, copy.hint);
+        ui.end();
+        window.swap();
+    }
+
+    bool fade_section(bool incoming, Uint64 start, SectionLoad& load) {
+        const Player& player = *world->player(0);
+        const Camera camera = camera_for_eye_yaw_pitch(player.shaken_eye(), player.view_yaw(), player.view_pitch());
+        for (;;) {
+            if (section_load_quit()) return false;
+            const float progress = std::min(1.0f, float(SDL_GetTicksNS() - start) / float(kSectionFadeTime));
+            draw_frame(camera, 1.0f);
+            int w, h;
+            window.begin_frame(w, h);
+            ui.begin(w, h, false);
+            const float width = ui.canvas_width();
+            const auto alpha = std::uint8_t((incoming ? 1.0f - progress : progress) * 128.0f);
+            ui.fill({(ui::kScreenW - width) * 0.5f, 0, width, ui::kScreenH}, {0, 0, 0, alpha});
+            ui.end();
+            window.swap();
+            load.tick_audio();
+            if (progress >= 1.0f) return true;
+            SDL_Delay(8);
+        }
+    }
+
+    bool begin_section_loading(SpResult& result) {
+        audio->clear_map_sounds();
+        audio->remove_sfx(0);
+        audio->set_subtitle_callback({});
+        auto load = std::make_shared<SectionLoad>();
+        if (menu_audio) {
+            if (!music->state().wait_for_end) music->event(audio::music_event::kLevelExit, 1);
+            music->update();
+            if (!music->state().wait_for_end) audio->play_sfx(0x1d4);
+            load->archive = std::move(archive);
+            load->audio = std::move(audio);
+            load->music = std::move(music);
+        } else {
+            audio->stop_music();
+        }
+        if (!fade_section(false, load->started, *load)) return false;
+        draw_section_loading(section_loading_copy(ctx, result.next_level));
+        result.section_load = std::move(load);
+        return true;
+    }
+
+    bool finish_section_loading() {
+        const auto copy = section_loading_copy(ctx, level_id);
+        auto load = std::move(launch.section_load);
+        const auto until = load->started + kSectionLoadTime - kSectionFadeTime;
+        while (SDL_GetTicksNS() < until) {
+            if (section_load_quit()) return false;
+            draw_section_loading(copy);
+            load->tick_audio();
+            SDL_Delay(8);
+        }
+        return fade_section(true, SDL_GetTicksNS(), *load);
+    }
+
     void setup_results(Frontend& menu, bool persist) {
         configure_campaign_results(menu, ctx, user_config, mission_base != 0 ? mission_base : level_id,
                                    launch.difficulty, plr_, play_frames / unsigned(timing.FRAME_RATE_INT),
@@ -1121,6 +1337,7 @@ SpSession::~SpSession() = default;
 
 SpResult SpSession::run_interactive() {
     Impl& s = *impl_;
+    if (s.launch.section_load && !s.finish_section_loading()) return {};
     int count = 0;
     if (SDL_JoystickID* ids = SDL_GetGamepads(&count)) {
         if (count > 0) {
@@ -1213,12 +1430,13 @@ SpResult SpSession::run_interactive() {
             }
             accumulator -= kStep;
             if (auto next = s.continuation()) {
-                done = std::move(*next);
+                if (s.begin_section_loading(*next)) done = std::move(*next);
                 finished = true;
                 break;
             }
             const int end_delay = s.mission_won ? s.timing.FRAME_RATE_INT : 3 * s.timing.FRAME_RATE_INT;
-            if (s.death_frames > end_delay && !s.end_shown) {
+            if (s.death_frames > end_delay && !s.end_shown &&
+                (s.mission_won || (!s.hud->blood_wipe_playing() && !s.music->death_sting_playing()))) {
                 s.end_shown = true;
                 if (s.mission_won) {
                     done = s.run_results();
@@ -1295,7 +1513,8 @@ SpResult SpSession::run_headless(const SpHeadless& headless) {
             std::printf("%s -> %08x (entry channel %u)\n", s.launch.bin.c_str(), next->next_level, next->entry_channel);
             return *next;
         }
-        if (s.mission_sys && s.mission_sys->state() == MissionSystem::State::Done) break;
+        if (s.mission_sys && s.mission_sys->state() == MissionSystem::State::Done &&
+            (s.mission_won || (!s.hud->blood_wipe_playing() && !s.music->death_sting_playing()))) break;
     }
     const Player& p = *s.world->player(0);
     const char* mstate = s.mission_sys

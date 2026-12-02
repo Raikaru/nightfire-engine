@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "assets/carp_file.hpp"
@@ -68,18 +69,50 @@ struct Trigger {
     float radius = 0;
     std::uint32_t flags = 0;
     std::int32_t element = -1;  // 'el' idx, -1 when the slot holds no link
+    Vec3 right{}, forward{}, half{};   // authored axes and half-extents for oriented volumes
 };
 
 struct MissionRule {
     std::uint32_t type = 0;     // 0..14, SRule* factory id
     std::uint32_t a = 0, b = 0;
     std::int32_t element = -1;
+    std::array<std::uint32_t, 4> parameters{};
+};
+
+struct ActorActivation {
+    int element;
+    int roster_slot;
+    bool active;
+};
+
+struct ActorControllerChange {
+    int element;
+    int roster_slot;
+    Vec3 target;
+};
+
+struct VehicleInteraction {
+    int element;
+    std::uint32_t type;
+    std::size_t anchor;
+    float range;
+};
+
+struct PlayerPlacement {
+    int element;
+    std::size_t spawn;
+};
+
+struct VehiclePathStart {
+    int element;
+    std::size_t spawn;
 };
 
 struct PowerUpSpot {
     Vec3 pos{};
     std::string kind;    // "missiles", "oil", "smoke", "emp", "boost", "shield", "health", ...
 };
+std::string_view power_up_kind(std::string_view physics_name);
 
 // Road-network lane piece (`rs` record, RNgp group; sub_220C28): a start point `+0x00` plus
 // lane parameters. Only Paris stores chainable world-space starts; elsewhere the `+0x00`
@@ -101,6 +134,12 @@ struct MissionData {
     std::vector<AiSpawnPoint> spawns;
     std::vector<Trigger> triggers;
     std::vector<MissionRule> rules;
+    std::vector<ActorActivation> actor_activations;
+    std::vector<ActorControllerChange> actor_controllers;
+    std::vector<VehicleInteraction> vehicle_interactions;
+    std::vector<PlayerPlacement> player_placements;
+    std::vector<VehiclePathStart> vehicle_paths;
+    std::vector<int> success_events;
     std::vector<PowerUpSpot> powerups;      // Map instances of PowerUp* smackable articles
     std::vector<RoadSeg> road;              // all `rs` segments, index order
     std::vector<Vec3> route;               // all `rn` positions, index order (the route)

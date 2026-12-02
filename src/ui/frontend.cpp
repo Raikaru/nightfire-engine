@@ -45,7 +45,8 @@ bool Frontend::Impl::handle(ui::MenuManager&, ui::Control& ctrl, const ui::Msg& 
 
 // MenuManager_Monitor: the start button closes the pause menu.
 void Frontend::Impl::after_update() {
-    if (mode == FrontendMode::Pause && mgr->current_page_id() != 0 && mgr->act(ui::menu_action::kActStart, ui::menu_action::kPressed)) {
+    if (!closed && mode == FrontendMode::Pause && mgr->current_page_id() != 0 &&
+        mgr->act(ui::menu_action::kActStart, ui::menu_action::kPressed)) {
         result.action = FrontendResult::Action::Resume;
         closed = true;
     }

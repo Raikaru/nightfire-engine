@@ -158,7 +158,7 @@ public:
     // --- global controls --------------------------------------------------------------------
     void set_sfx_volume(int percent);    // SFXSetVolume, default 100
     void set_music_volume(int percent);  // SFXMusicSetVolume, default 70
-    void fade_down();                    // SFXFadeDown: all sound to silence over 2 s
+    void fade_down(bool include_music = true);  // SFXFadeDown: fade over 2 s
     void fade_up();                      // SFXFadeUp
     void pause_sfx(bool paused);         // SFXPause / SFXUnPause
     void pause_music(bool paused);       // SFXPauseAllStreams / SFXUnPauseAllStreams

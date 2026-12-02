@@ -70,6 +70,7 @@ struct WeaponEvents {
     std::vector<QWormUse> q_worm_uses;
     struct DecryptorUse { Vec3 from, to; int weapon; };
     std::vector<DecryptorUse> decryptor_uses;
+    std::vector<int> ronin_deploys;
     void clear() {
         sounds.clear();
         impacts.clear();
@@ -79,6 +80,7 @@ struct WeaponEvents {
         photos.clear();
         q_worm_uses.clear();
         decryptor_uses.clear();
+        ronin_deploys.clear();
     }
 };
 
@@ -225,6 +227,7 @@ public:
     bool give_weapon(int slot, int weapon_id, int rounds);   // Player_EquipWeapon; false if refused (model missing)
     bool give_ammo(int slot, int weapon_id, int rounds);     // Player_EquipAmmo; false when the pool is full
     bool give_armour(int slot, float amount);                // false when armour >= 50
+    bool spend_ronin(int slot);                             // after the mission finds valid ground
     // Damage from scripts / the environment (Player_Hurt).
     void hurt_player(int slot, float damage, DamageType type, int attacker = -1);
 

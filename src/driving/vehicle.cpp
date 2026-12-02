@@ -163,12 +163,29 @@ float Vehicle::road_speed_limit() const {
 }
 
 void Vehicle::step(const DriveInput& input, const CollisionWorld& world) {
+    const Vec3 previous_velocity = body_.velocity();
     update_controls(input);
     // sub_1F7C60: gravity joins the force accumulator (the original adds it at the end of the previous step).
     body_.add_accel({0, g_.gravity, 0});
     car_forces(world);
     collide_world(world);
+    const Vec3 integration_start = body_.position();
     body_.integrate(kTickDt, g_.m_limit, g_.am_limit);
+    if (handling_.soft_launch && grounded_ >= 2 && length(previous_velocity) < 8.0f) {
+        // Wheel and body contacts can both push at a steep seam. Bound
+        // their combined kick at parking speeds, leaving ramp jumps alone.
+        const Vec3 velocity = body_.velocity();
+        Vec3 change = velocity - previous_velocity;
+        const float horizontal_change = std::hypot(change[0], change[2]);
+        if (horizontal_change > 0.65f) {
+            change[0] *= 0.65f / horizontal_change;
+            change[2] *= 0.65f / horizontal_change;
+        }
+        change[1] = std::min(change[1], std::max(0.45f, 3.0f - previous_velocity[1]));
+        const Vec3 limited = previous_velocity + change;
+        body_.set_position(integration_start + limited * kTickDt);
+        body_.set_momentum(limited * body_.mass());
+    }
     if (handling_.speed_limit > 0.0f) {
         Vec3 momentum = body_.momentum();
         const float speed = std::hypot(momentum[0], momentum[2]) / body_.mass();
@@ -209,7 +226,8 @@ void Vehicle::update_controls(const DriveInput& in) {
         if (in.handbrake) handbrake_reverse_ = dot(body_.velocity(), body_.axes().forward) < 0.0f;
     }
     // GAMEACTION_GAS is ramped: doubled every tick up to 1 (a1+0x278), so any press becomes full throttle.
-    gas_raw_ = std::min(gas_raw_ + gas_raw_, 1.0f);
+    if (handling_.soft_launch) gas_raw_ = gas_event_ == 0.0f ? 0.0f : slew(gas_, gas_event_, 0.085f);
+    else gas_raw_ = std::min(gas_raw_ + gas_raw_, 1.0f);
 
     const bool steer_big = std::fabs(steer_raw_) > 0.9f;
     const float ws_limit = burnout_ ? params_.ws_speed * 4.0f : params_.ws_speed;

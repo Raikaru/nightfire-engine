@@ -11,6 +11,7 @@
 #include "game/drone_system.hpp"
 #include "game/drone_weap.hpp"
 #include "game/player.hpp"
+#include "game/ronin_visuals.hpp"
 #include "game/sp_common.hpp"
 #include "game/weapons.hpp"
 
@@ -270,7 +271,7 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
     objects_->tick(touchers, use, previous_weapon_events ? *previous_weapon_events : weapons_.events(), dt, &weapons_,
                    [&](int slot, float dmg, DamageType type, const std::array<float, 3>&) {
                        weapons_.hurt_player(slot, dmg, type, -1);
-                   });
+                   }, &world.collision(), moving_geometry_);
     objects_->update_weapon_drops(touchers, dt, weapons_, world.collision(), moving_geometry_);
     // Touch and switch triggers can start a cutscene before the same frame's AI update.
     // Apply its time-zero locks before guards react to Bond entering the trigger.
@@ -306,6 +307,7 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
     update_script_models(world, weapon_events);
     if (level_id_ == 0x0700004a) update_shaft_charge(weapon_events, dt);
     update_ceiling_guns(world, dt);
+    update_ronins(world, weapon_events, dt);
     const auto illuminated = objects_->update_searchlights(touchers, world.collision(), timing.mul(), moving_geometry_);
     if (level_id_ == 0x07000005 && illuminated) {
         if (sp_ && !spotlight_contact_) sp_->alert_near_spotlight(*illuminated);
@@ -332,6 +334,7 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
 void MissionSystem::update_moving_geometry(World& world) {
     if (!moving_geometry_) {
         moving_geometry_ = &world.objects().enable_moving_meshes();
+        objects_->add_fuse_colliders(*moving_geometry_);
         for (const auto& door : objects_->doors()) {
             const auto& p = level_.placements()[door.placement];
             if (level_.chunks()[p.chunk].chunk.models[p.model].collision.empty()) continue;
@@ -615,9 +618,30 @@ void MissionSystem::update_script_models(World& world, const WeaponEvents& event
     objects_->append_weapon_drops(script_models_);
     if (escape_copter_) escape_copter_->hull.reset();
     if (!character_bank_) return;
+    objects_->append_fuse_models(script_models_, *character_bank_);
     for (auto& [hash, collider] : script_colliders_) collider.active = false;
 
     Player* player = world.player(0);
+    if (level_id_ == 0x07000014) {
+        for (const auto& anchor : objects_->script_players()) {
+            if (anchor.hash != 0x06000a3b || !anchor.started || !anchor.staged) continue;
+            objects_->hide_placement(anchor.placement);
+            const auto& placed = level_.placements()[anchor.placement];
+            if (placed.instance != 266 || anchor.staged->time() < 38 || !player ||
+                !player->alive() || !player->enabled()) continue;
+            const Vec3 hinge{placed.transform[12], placed.transform[13], placed.transform[14]};
+            const Vec3 offset = player->pos - hinge;
+            // The room cel extends its floor over the crawlspace exit. Cross
+            // below that lip once Bond reaches the opened hatch from above.
+            if (std::abs(offset[0]) < .48f && offset[1] > .45f && offset[1] < 1.35f &&
+                offset[2] > -.50f && offset[2] < -.12f) {
+                Vec3 below = player->pos;
+                below[1] = hinge[1] - .28f;
+                player->enable_at(below, player->yaw);
+                player->settled_pos = below;
+            }
+        }
+    }
     std::optional<std::size_t> support;
     if (player && player->enabled() && player->jump_state == 0 &&
         (player->substate == SubState::Walk || player->substate == SubState::Crouch)) {
@@ -812,7 +836,11 @@ void MissionSystem::start_ready_scripts(World& world) {
         // positions only trigger playback, including the nested digit and FX tracks.
         const bool shaft_bomb_scene = level_id_ == 0x0700004a &&
             (a.hash == 0x060006cf || a.hash == 0x060006d3);
-        const Mat4 origin = shaft_bomb_scene ? identity() : level_.placements()[a.placement].transform;
+        // These NIS tracks use world-space actors and cameras. The vent and
+        // other prop scripts in the same map still use their placement origin.
+        const bool countdown_scene = level_id_ == 0x07000014 &&
+            (a.hash == 0x06000833 || a.hash == 0x0600062f || a.hash == 0x06000848);
+        const Mat4 origin = shaft_bomb_scene || countdown_scene ? identity() : level_.placements()[a.placement].transform;
         const bool triggered = channels_.on(a.trigger_channel);
         // Executive-floor mode-1 scripts can pause before their first cue (Script_EventHandler
         // event 3). SP_Update resumes them on the channel when flag 1 is set. In particular,
@@ -845,7 +873,9 @@ void MissionSystem::apply_script_locks(World& world) {
         else {
             if (player->alive()) {
                 if (player_handoff_) {
-                    player->enable_at(player_handoff_->position, player_handoff_->yaw);
+                    const bool leave_crouched = level_id_ == 0x07000014 && channels_.on(72) && !channels_.on(74);
+                    player->enable_at(player_handoff_->position, player_handoff_->yaw,
+                                      leave_crouched ? std::optional{SubState::Crouch} : std::nullopt);
                     if (player_handoff_->mode != 0 && level_id_ != 0x0700004a)
                         player->attach_near_script_wall(world.collision());
                 } else {
@@ -873,7 +903,8 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
         for (int i = 0; i < 256; ++i)
             if (!objects_->transient_channel(i) && sp_->channels.on(i)) channels_.set(i, true);
     }
-    if (sp_ && (level_id_ == 0x07000009 || level_id_ == 0x0700000a)) {
+    if (level_id_ == 0x07000014 && !channels_.on(71) && channels_.on(97)) fail_mission(0x04000032);
+    if (sp_ && (level_id_ == 0x07000009 || level_id_ == 0x0700000a || level_id_ == 0x07000014)) {
         const auto& guards = sp_->sp_drones();
         const bool pending_alarm = std::any_of(guards.begin(), guards.end(), [](const drone::Drone* guard) {
             return guard->alive() && !guard->hidden &&

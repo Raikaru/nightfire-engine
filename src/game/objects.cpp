@@ -6,6 +6,7 @@
 
 #include "assets/nav_data.hpp"
 #include "assets/anim.hpp"
+#include "assets/character.hpp"
 #include "assets/collision.hpp"  // parse_collision (script-driven mover bounds)
 #include "assets/cutscene.hpp"  // spline_eval3d / slerp_acc (framelist eval)
 #include "game/damage.hpp"
@@ -318,6 +319,11 @@ void SpObjects::build() {
             se.placement = i;
             se.alarm_channel = uparam16(s, 3);
             se.gate_channel = uparam16(s, 4);
+            se.group = uparam16(s, 6);
+            const float sign = level_id_ == 0x07000014 ? -1.0f : 1.0f;
+            se.eye = placement_pos(i);
+            se.forward = normalised(Vec3{sign * p.transform[8], sign * p.transform[9], sign * p.transform[10]});
+            if (level_id_ == 0x07000014) se.eye += se.forward * .25f;
             se.range = float(std::max<std::int32_t>(1, std::int32_t(uparam(s, 2))));
             se.half_sin = std::sin(float(uparam(s, 1)) * 0.0087266f);
             sensors_.push_back(se);
@@ -410,7 +416,11 @@ void SpObjects::build() {
                 break;
             }
             [[fallthrough]];
-        case 48: {  // Monitor_Create: use -> channel p1 [INFERENCE]
+        case 48: {
+            if (cls == 48 && level_id_ == 0x07000014) {
+                monitors_.push_back({i, uparam16(s, 0)});
+                break;
+            }
             Switch sw;
             sw.placement = i;
             sw.gate = uparam16(s, 0);
@@ -418,11 +428,25 @@ void SpObjects::build() {
             switches_.push_back(sw);
             break;
         }
-        case 49: {  // FuseBox_Create: spark script = p0, use powers p1 (no gate) [INFERENCE]
+        case 49: {
+            if (level_id_ == 0x07000014 && uparam(s, 0) == 0x06000a1b) {
+                fuse_boxes_.push_back({i, uparam16(s, 1), uparam16(s, 2)});
+                break;
+            }
             Switch sw;
             sw.placement = i;
             sw.out = uparam16(s, 1);
             switches_.push_back(sw);
+            break;
+        }
+        case 65: {  // InverterTrigger_Update clears p1 while p0 is held.
+            if (level_id_ == 0x07000014) {
+                const auto gate = uparam16(s, 0), out = uparam16(s, 1);
+                if (gate > 0 && gate < 256 && out > 0 && out < 256) {
+                    channel_clears_.emplace_back(gate, out);
+                    transient_channels_[out] = true;
+                }
+            }
             break;
         }
         case 51: {  // Hint_Create: label = p0, sfx = p1, difficulty = p2, channels = p3/p4
@@ -514,6 +538,17 @@ void SpObjects::build() {
             break;
         }
     }
+    // Countdown's cabinet covers share the automatic-door class, but are
+    // opened with Action in the retail game.
+    if (!fuse_boxes_.empty()) {
+        for (auto& door : doors_) {
+            const Vec3 center = placement_pos(door.placement);
+            if (std::any_of(fuse_boxes_.begin(), fuse_boxes_.end(), [&](const FuseBox& fuse) {
+                    const auto& pose = level_.placements()[fuse.placement].transform;
+                    return dist2(center, transform_point(pose, {0, 1.54f, .19f})) < .45f * .45f;
+                })) door.auto_door = false;
+        }
+    }
     for (auto& anchor : script_players_) {
         // SP_CreateScriptPlayer mode 1 still waits for its switch when attached to a Q-Worm PC.
         if (std::any_of(q_worm_computers_.begin(), q_worm_computers_.end(), [&](const QWormComputer& pc) {
@@ -548,7 +583,7 @@ void SpObjects::build() {
     }
     // These outputs are driven by the object circuit. The drone-side channel
     // mirror must not latch a previous frame's trip or camera signal back on.
-    if (!laser_trips_.empty()) {
+    if (!laser_trips_.empty() || level_id_ == 0x07000014) {
         for (const Sensor& sensor : sensors_)
             if (sensor.alarm_channel < 256) transient_channels_[sensor.alarm_channel] = true;
         for (const TriggerObject& mux : multiplex_) {
@@ -950,6 +985,78 @@ bool SpObjects::use_door(DoorObject& d, const Vec3& from) {
     return true;
 }
 
+bool SpObjects::sensor_enabled(const Sensor& sensor) const {
+    return sensor.gate_channel == 0 ||
+        (channels_.on(sensor.gate_channel) != (level_id_ == 0x07000014));
+}
+
+std::optional<SpObjects::SecurityFeed> SpObjects::security_feed() const {
+    if (!viewed_sensor_) return std::nullopt;
+    const Sensor& active = sensors_[*viewed_sensor_];
+    unsigned number = 0, count = 0;
+    for (const Sensor& sensor : sensors_) {
+        if (sensor.group != active.group || !sensor_enabled(sensor)) continue;
+        ++count;
+        if (&sensor == &active) number = count;
+    }
+    if (number == 0) return std::nullopt;
+    return SecurityFeed{active.eye, active.forward, number, count};
+}
+
+std::optional<std::size_t> SpObjects::security_monitor_at(const Vec3& center, float radius, const Vec3& actor) const {
+    std::optional<std::size_t> match;
+    float nearest = radius * radius;
+    for (const auto& monitor : monitors_) {
+        const auto& pose = level_.placements()[monitor.placement].transform;
+        const Vec3 origin = placement_pos(monitor.placement);
+        const Vec3 front{pose[8], pose[9], pose[10]};
+        if (dot(actor - origin, front) < .1f) continue;
+        const float distance = dist2(center, origin);
+        if (distance >= nearest) continue;
+        for (std::size_t i = 0; i < sensors_.size(); ++i) {
+            if (sensors_[i].group != monitor.group || !sensor_enabled(sensors_[i])) continue;
+            match = i;
+            nearest = distance;
+            break;
+        }
+    }
+    return match;
+}
+
+void SpObjects::advance_security_feed() {
+    if (!viewed_sensor_) return;
+    const auto group = sensors_[*viewed_sensor_].group;
+    for (std::size_t i = *viewed_sensor_ + 1; i < sensors_.size(); ++i) {
+        if (sensors_[i].group != group || !sensor_enabled(sensors_[i])) continue;
+        viewed_sensor_ = i;
+        return;
+    }
+    close_security_feed();
+}
+
+void SpObjects::add_fuse_colliders(CollisionWorld& collision) const {
+    for (const FuseBox& fuse : fuse_boxes_) {
+        const auto& p = level_.placements()[fuse.placement];
+        collision.add_model(level_, fuse.placement, p.chunk, p.model, p.transform);
+    }
+}
+
+void SpObjects::append_fuse_models(std::vector<Placement>& draws, const CharacterBank& bank) const {
+    for (const FuseBox& fuse : fuse_boxes_) {
+        const auto& pose = level_.placements()[fuse.placement].transform;
+        const auto& chunks = level_.chunks();
+        const std::array hashes{
+            fuse.green_cut ? 0x02000aa0u : 0x02000aa1u,
+            fuse.alarm_cut ? 0x02000aa3u : 0x02000aa4u};
+        for (const auto hash : hashes) {
+            const auto ref = bank.find_model(hash);
+            if (ref && ref->chunk < chunks.size() &&
+                chunks[ref->chunk].entry.hash == bank.chunks()[ref->chunk].entry.hash)
+                draws.push_back({ref->chunk, ref->model, fuse.placement, pose});
+        }
+    }
+}
+
 std::uint16_t SpObjects::alarm_switch_near(const Vec3& point) const {
     std::uint16_t channel = 0;
     float nearest = 3.0f * 3.0f;
@@ -1038,6 +1145,23 @@ bool SpObjects::activate_at(const Vec3& center, float radius, std::optional<Vec3
         }
         return d2;
     };
+    if (level_id_ == 0x07000014 && actor_pos) {
+        for (auto& hatch : script_players_) {
+            if (hatch.hash != 0x06000a3b || hatch.started || hatch.action_requested ||
+                level_.placements()[hatch.placement].instance != 266) continue;
+            const Vec3 offset = *actor_pos - placement_pos(hatch.placement);
+            if (std::abs(offset[0]) < .65f && offset[1] > .40f && offset[1] < 1.45f &&
+                offset[2] > -.25f && offset[2] < 1.70f) {
+                hatch.action_requested = true;
+                return true;
+            }
+        }
+    }
+    if (viewed_sensor_) return true;
+    if (const auto monitor = security_monitor_at(center, radius, actor_pos.value_or(center))) {
+        viewed_sensor_ = monitor;
+        return true;
+    }
     std::optional<std::size_t> closest_keypad;
     float keypad_distance = radius * radius;
     for (std::size_t i = 0; i < keypads_.size(); ++i) {
@@ -1412,7 +1536,7 @@ SpObjects::Census SpObjects::census() const {
 
 void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<bool>& use_pressed,
                      const WeaponEvents& weapon_events, float dt_frames, WeaponSystem* weapons,
-                     const HurtSink& hurt) {
+                     const HurtSink& hurt, const CollisionWorld* world, const CollisionWorld* moving) {
     movers_.clear();
     draws_.clear();
     hides_.clear();
@@ -1648,7 +1772,8 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
         };
         bool player_touch = (t.touch_mask & 8) != 0 &&
             (mesh_trigger && has_capsule ? touched_meshes[t.placement] : touching(t.placement, true));
-        if (!player_touch && (t.touch_mask & 8) != 0 && (t.type == 2 || level_id_ == 0x0700004a) && mesh_trigger) {
+        if (!player_touch && (t.touch_mask & 8) != 0 &&
+            (t.type == 2 || level_id_ == 0x0700004a || level_id_ == 0x07000014) && mesh_trigger) {
             // A capsule wholly inside a touch volume may miss every boundary triangle.
             player_touch = std::any_of(touchers.begin(), touchers.end(), [&](const Toucher& actor) {
                 return actor.is_player && inside_volume(actor);
@@ -1788,6 +1913,8 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
             break;
         }
     }
+    for (const auto& [gate, out] : channel_clears_)
+        if (channels_.on(gate)) channels_.set(out, false);
     // Tower C's Trigger_Calc starts the roof scene once the two files
     // objectives are complete and Bond uses the west stairwell door.
     if (level_id_ == 0x0700000b && channels_.on(52)) channels_.set(45, true);
@@ -1809,7 +1936,7 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
         }
         if (!blocker.visible) hides_.push_back(blocker.placement);
     }
-    tick_damage(touchers, weapon_events, dt_frames, weapons, hurt);
+    tick_damage(touchers, weapon_events, dt_frames, weapons, hurt, world, moving);
 }
 void SpObjects::add_weapon_drop(const Placement& model, int weapon, int rounds) {
     if (rounds <= 0) return;
@@ -1985,7 +2112,30 @@ std::optional<Vec3> SpObjects::update_searchlights(const std::vector<Toucher>& t
 }
 
 void SpObjects::tick_damage(const std::vector<Toucher>& touchers, const WeaponEvents& weapon_events,
-                            float dt_frames, WeaponSystem* weapons, const HurtSink& hurt) {
+                            float dt_frames, WeaponSystem* weapons, const HurtSink& hurt,
+                            const CollisionWorld* world, const CollisionWorld* moving) {
+    for (FuseBox& fuse : fuse_boxes_) {
+        if (fuse.green_cut && fuse.alarm_cut) continue;
+        const Mat4& pose = level_.placements()[fuse.placement].transform;
+        const Vec3 origin{pose[12], pose[13], pose[14]};
+        const Vec3 right{pose[0], pose[1], pose[2]};
+        const Vec3 up{pose[4], pose[5], pose[6]};
+        const Vec3 normal{pose[8], pose[9], pose[10]};
+        for (const auto& impact : weapon_events.impacts) {
+            if (impact.shooter != 0 || impact.on_body || impact.placement != fuse.placement ||
+                (impact.weapon != 0x4e && impact.weapon != 0x4f)) continue;
+            const Vec3 local = impact.point - origin;
+            const float x = dot(local, right);
+            const float y = dot(local, up);
+            const float z = dot(local, normal);
+            if (y < 1.46f || y > 1.76f || z < -.025f || z > .17f || x < -.19f || x > .18f) continue;
+            const bool green = x < -.04f;
+            bool& cut = green ? fuse.green_cut : fuse.alarm_cut;
+            if (cut) continue;
+            cut = true;
+            channels_.set(green ? fuse.green : fuse.alarm, true);
+        }
+    }
     // Breakables from bullets and blasts (`Break_Kill` / `Destroy_Smash` essence).
     for (Breakable& b : breakables_) {
         if (b.broken) continue;
@@ -2041,37 +2191,46 @@ void SpObjects::tick_damage(const std::vector<Toucher>& touchers, const WeaponEv
     }
     // Fixed sensors: cone trip raises the alarm channel.
     for (Sensor& se : sensors_) {
-        if (se.gate_channel != 0 && !channels_.on(int(se.gate_channel))) {
+        if (!sensor_enabled(se)) {
             if (se.tripped && se.alarm_channel != 0) channels_.set(int(se.alarm_channel), false);
             se.tripped = false;
             continue;
         }
-        const Placement& p = level_.placements()[se.placement];
-        std::array<float, 3> dir{p.transform[8], p.transform[9], p.transform[10]};
-        const float dl = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
-        if (dl > 1e-6f) {
-            dir[0] /= dl;
-            dir[1] /= dl;
-            dir[2] /= dl;
+        const Vec3 origin = placement_pos(se.placement);
+        if (level_id_ == 0x07000014 && world && !se.framed) {
+            se.framed = true;
+            // Some editor lens axes point into a lintel. Use the nearest
+            // unobstructed heading so both the feed and sight cone face the room.
+            const Vec3 axis = se.forward;
+            for (float yaw : {0.f, -.5f, .5f, -1.f, 1.f, -1.57f, 1.57f}) {
+                const float c = std::cos(yaw), s = std::sin(yaw);
+                const Vec3 heading{axis[0] * c + axis[2] * s, axis[1], axis[2] * c - axis[0] * s};
+                if (!world->line_of_sight(se.eye, se.eye + heading * 2.0f, pick::kIgnoreGhost)) continue;
+                se.forward = heading;
+                break;
+            }
         }
-        const auto origin = placement_pos(se.placement);
         bool trip = false;
         for (const Toucher& t : touchers) {
             if (!t.is_player) continue;
-            std::array<float, 3> to{t.pos[0] - origin[0], t.pos[1] + 0.5f - origin[1], t.pos[2] - origin[2]};
-            const float dist = std::sqrt(to[0] * to[0] + to[1] * to[1] + to[2] * to[2]);
+            const Vec3 target = t.pos + Vec3{0, .5f, 0};
+            const Vec3 to = target - origin;
+            const float dist = length(to);
             if (dist > se.range || dist < 1e-6f) continue;
-            const float dot = (to[0] * dir[0] + to[1] * dir[1] + to[2] * dir[2]) / dist;
-            if (dot >= std::sqrt(std::max(0.0f, 1.0f - se.half_sin * se.half_sin))) {
-                trip = true;
-                break;
-            }
+            const float angle_cos = dot(to, se.forward) / dist;
+            if (angle_cos < std::sqrt(std::max(0.0f, 1.0f - se.half_sin * se.half_sin))) continue;
+            if (level_id_ == 0x07000014 &&
+                ((world && !world->line_of_sight(se.eye, target, pick::kIgnoreGhost)) ||
+                 (moving && !moving->line_of_sight(se.eye, target, pick::kIgnoreGhost)))) continue;
+            trip = true;
+            break;
         }
         if (trip && !se.tripped) sounds_.push_back({1194, origin, true});  // trip beep
         if (!trip && se.tripped) sounds_.push_back({1245, origin, true});  // clear
         se.tripped = trip;
         if (se.alarm_channel != 0) channels_.set(int(se.alarm_channel), trip);
     }
+    if (viewed_sensor_ && !sensor_enabled(sensors_[*viewed_sensor_])) close_security_feed();
     // Scripted shooters: range check, then hurt the player on a timer (no LOS yet [INFERENCE]).
     for (Turret& t : turrets_) {
         t.timer -= 1.0f;

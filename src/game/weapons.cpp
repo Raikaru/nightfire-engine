@@ -173,6 +173,18 @@ bool WeaponSystem::give_armour(int slot, float amount) {
     return true;
 }
 
+bool WeaponSystem::spend_ronin(int slot) {
+    constexpr int ronin = 82;
+    PlayerWeapons* p = state(slot);
+    if (!p || p->dead || p->current != ronin || !has_ammo(*p, ronin)) return false;
+    const auto& def = table_.weapon(ronin);
+    if (!round_to_fire(*p, ronin, 1, 1)) --p->pool[def.ammo_type];
+    set_firing_anim(*p, def);
+    p->bullet_spawned = true;
+    if (!has_ammo(*p, ronin)) best_weapon(*p);
+    return true;
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Players
 
@@ -287,7 +299,7 @@ void WeaponSystem::best_weapon(PlayerWeapons& p) {   // Player_GetBestWeapon
     }
 }
 
-void WeaponSystem::handle_no_ammo(PlayerWeapons& p) {   // Player_HandleHasNoAmmo (guns and gadgets; the Ronin is not modelled)
+void WeaponSystem::handle_no_ammo(PlayerWeapons& p) {   // Player_HandleHasNoAmmo (guns and gadgets)
     const int w = p.current;
     if (w >= 50 && w < 52) return;
     const WeaponDef& d = table_.weapon(w);
@@ -874,6 +886,10 @@ void WeaponSystem::weapon_firing(int slot, PlayerWeapons& p, World& world, Frame
     if (p.current == kNoWeapon) return;
     if (!world.player(slot)->water.surfaced && !d.has(wf1::kFireUnderwater)) held = pressed = false;
 
+    if (d.id == 82 && tuning_.mode == GameMode::SinglePlayer) {
+        if (pressed && p.anim_state == WeaponAnim::Idle && has_ammo(p, d.id)) events_.ronin_deploys.push_back(slot);
+        return;
+    }
     if ((d.id == 86 || d.id == 87) && tuning_.mode == GameMode::SinglePlayer) {
         if (held && (p.anim_state == WeaponAnim::Idle || p.anim_state == WeaponAnim::Firing)) {
             const Player& player = *world.player(slot);

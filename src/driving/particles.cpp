@@ -45,7 +45,7 @@ Vec3 smoke_colour(Surface surface) {
 }  // namespace
 
 void ParticleSystem::spawn(const Vec3& pos, const Vec3& vel, float life, float size, float growth,
-                           const Vec3& colour, float alpha, float gravity) {
+                           const Vec3& colour, float alpha, float gravity, Image image, const Vec3& streak) {
     if (particles_.size() >= kMaxParticles) return;
     Particle p;
     p.pos = pos;
@@ -56,6 +56,8 @@ void ParticleSystem::spawn(const Vec3& pos, const Vec3& vel, float life, float s
     p.colour = colour;
     p.alpha = alpha;
     p.gravity = gravity;
+    p.image = image;
+    p.streak = streak;
     particles_.push_back(p);
 }
 
@@ -103,9 +105,10 @@ void ParticleSystem::tick(const DriveSession& session, const Mission& mission) {
         const Vec3 half = (prop.bounds_max - prop.bounds_min) * 0.5f;
         burst_prop_debris(center, impacts[i].direction, prop.glass, std::max(half[0], half[2]), half[1]);
     }
-    tick_vehicle(session, mission, kDt);
+    if (!mission.island_finale()) tick_vehicle(session, mission, kDt);
     tick_projectiles(mission);
-    tick_ambient(session.camera_pose().eye);
+    const auto& camera = mission.island_camera();
+    tick_ambient(camera && mission.island_finale() ? camera->eye : session.camera_pose().eye);
     for (auto it = particles_.begin(); it != particles_.end();) {
         it->life -= kDt;
         if (it->life <= 0) {
@@ -176,16 +179,7 @@ void ParticleSystem::tick_vehicle(const DriveSession& session, const Mission& mi
             }
         }
     } else if (session.kind() == PlayerKind::Sub) {
-        // Propeller bubbles while making way.
-        if (speed > 3.0f) {
-            spray_budget_ += 20.0f * dt;
-            while (spray_budget_ >= 1.0f) {
-                spray_budget_ -= 1.0f;
-                const Vec3 prop = pos - fwd * 2.8f + Vec3{0, 0.2f, 0};
-                const Vec3 rise{wobble(ticks_, 5) * 0.5f, 2.5f, wobble(ticks_, 6) * 0.5f};
-                spawn(prop, rise, 1.5f, 0.10f, 0.35f, {0.75f, 0.87f, 0.92f}, 0.50f, -1.5f);
-            }
-        }
+        tick_sub_wake(session, speed, dt);
     }
     // Damage smoke from the hood once beaten up.
     if (damage > 0.45f && session.kind() != PlayerKind::Fly) {
@@ -194,6 +188,47 @@ void ParticleSystem::tick_vehicle(const DriveSession& session, const Mission& mi
             damage_budget_ -= 1.0f;
             const Vec3 hood = pos + fwd * 1.5f + Vec3{0, 1.0f, 0};
             spawn(hood, {0, 1.5f, 0}, 2.5f, 0.40f, 1.00f, {0.16f, 0.16f, 0.17f}, 0.50f, -0.5f);
+        }
+    }
+}
+
+void ParticleSystem::tick_sub_wake(const DriveSession& session, float speed, float dt) {
+    const float metres_per_second = std::abs(speed);
+    const float flow = std::clamp(metres_per_second / 10.0f, 0.0f, 1.0f);
+    if (flow < 0.035f) return;
+    const float wash_strength = flow * (1.0f - 0.40f * std::clamp((metres_per_second - 10.0f) / 15.0f, 0.0f, 1.0f));
+    const float downstream = speed < 0 ? -1.0f : 1.0f;
+    const Vec3 tint{0.96f, 0.98f, 1.0f};
+    spray_budget_ += (7.0f + 25.0f * flow) * dt;
+    while (spray_budget_ >= 1.0f) {
+        spray_budget_ -= 1.0f;
+        const auto props = session.sub_propeller_wakes();
+        for (std::size_t i = 0; i < props.size(); ++i) {
+            const auto& socket = props[i];
+            if (length(socket.direction) < 0.5f) continue;
+            const float jitter = wobble(ticks_, 31 + i);
+            const Vec3 aft = socket.direction * downstream;
+            const Vec3 rise{jitter * 0.30f, 0.35f + 0.14f * jitter, wobble(ticks_, 59 + i) * 0.30f};
+            if (i % 2 == ticks_ % 2)
+                spawn(socket.position, aft * (1.2f + 1.9f * flow) + rise, 0.59f + 0.12f * jitter,
+                      0.075f + 0.045f * flow, 0.06f, tint, 0.44f * wash_strength, -0.40f, Image::Bubble);
+            spawn(socket.position + aft * 0.14f, aft * 1.25f, 0.42f, 0.24f + 0.19f * flow, 0.31f,
+                  tint, 0.62f * wash_strength, -0.02f, Image::PropWash, aft * (0.5f + flow * 1.05f));
+        }
+    }
+    fin_budget_ += (5.0f + 17.0f * flow) * dt;
+    while (fin_budget_ >= 1.0f) {
+        fin_budget_ -= 1.0f;
+        const auto fins = session.sub_fin_wakes();
+        for (std::size_t i = 0; i < fins.size(); ++i) {
+            const auto& socket = fins[i];
+            if (length(socket.direction) < 0.5f) continue;
+            const Vec3 aft = socket.direction * downstream;
+            // Side planes produce the two readable trails. The narrower
+            // rudders leave much fainter traces, even at full deflection.
+            const float wash = wash_strength * (0.68f + socket.deflection * 0.32f) * (i % 2 == 0 ? 1.0f : 0.34f);
+            spawn(socket.position, aft * (1.05f + 1.4f * flow), 0.36f, 0.15f + 0.10f * wash, 0.12f,
+                  tint, 0.35f * wash, -0.08f, Image::FinWash, aft * (0.56f + 0.9f * wash));
         }
     }
 }
@@ -209,8 +244,9 @@ void ParticleSystem::tick_projectiles(const Mission& mission) {
                   {0.78f, 0.76f, 0.72f}, 0.49f, -0.2f);
             continue;
         }
-        spawn(p.pos, {0, 0.4f, 0}, 1.2f, 0.20f, 0.70f,
-              config_.underwater ? Vec3{0.75f, 0.87f, 0.92f} : Vec3{0.70f, 0.70f, 0.71f}, 0.45f, -0.3f);
+        spawn(p.pos, {0, 0.4f, 0}, 1.2f, 0.20f, config_.underwater ? 0.25f : 0.70f,
+              config_.underwater ? Vec3{0.75f, 0.87f, 0.92f} : Vec3{0.70f, 0.70f, 0.71f}, 0.45f, -0.3f,
+              config_.underwater ? Image::Bubble : Image::Soft);
     }
 }
 
@@ -264,7 +300,8 @@ std::vector<ParticleSystem::Sprite> ParticleSystem::sprites() const {
         const std::uint32_t r = std::uint32_t(p.colour[0] * 255.0f), g = std::uint32_t(p.colour[1] * 255.0f),
                              b = std::uint32_t(p.colour[2] * 255.0f);
         const std::uint32_t a = std::uint32_t(std::clamp(p.alpha * fade, 0.0f, 1.0f) * 255.0f);
-        out.push_back({p.pos, p.size + p.growth * (1.0f - std::min(1.0f, t)), r | g << 8 | b << 16 | a << 24});
+        out.push_back({p.pos, p.size + p.growth * (1.0f - std::min(1.0f, t)), r | g << 8 | b << 16 | a << 24,
+                       p.image, p.streak});
     }
     return out;
 }
