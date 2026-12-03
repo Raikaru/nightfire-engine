@@ -125,6 +125,23 @@ Verified on one pane (`07000001` #121) and one pot plant (`07000002` #142) with 
 from both faces of the pane before and none after, shards drawn; 46 ceramic chips thrown from the
 plant. Not played, and nothing was broken by an actual shot.
 
+## First-person left arm (2026-12-03)
+
+The first-person weapon skins have one arm mesh (the sleeve entity, e.g. `0x020009d0`) covering both
+arms, and a skeleton with both hands: bones 1 to 18 are the left arm, 19 to 36 the right, 37 the watch,
+38 and up the gun parts. The reload clips animate the left arm (PP7 reload `0x06000827`, 155 frames; the
+left hand comes in from about frame 77). The port's `CharacterRenderer` had a `weapon_arm_only` option,
+used only by the first-person view, that zeroed the skin weights of every root branch except the one
+carrying the weapon parts. That is why the left hand never appeared. The option is removed.
+
+Checked by screenshot with both arms drawn: PP7 idle and reload, watch laser (78), crossbow (10), SMG
+(20), AIMS-20 (26), laser (51), decryptor (86). Confirmed in play by the user. Fists (weapon 1) could not be loaded in the
+maps tried. The saved `--lighting original` baseline for `07000014` was regenerated because the left
+hand now supports the crossbow in that frame.
+
+Input script note: `--inputs` lines are `<tick> <hex pad word> rx ry lx ly`; the word is active-high,
+`0008` is fire. Emptying the clip is the easy way to force a reload headlessly.
+
 ## Done, but simplified or inferred
 
 - **Fuse boxes outside Countdown.** The original (`FuseBox_Create` `0x1b0448`, `FuseBox_Update`

@@ -22,7 +22,6 @@ layout(location = 4) in vec4 a_bone;
 uniform mat4 u_mvp;
 uniform mat4 u_world;       // object -> world (the original folds this into the root bone matrix)
 uniform mat4 u_bones[96];
-uniform float u_bone_visible[96];
 uniform int u_lights;
 uniform vec3 u_light_pos[2];        // world space (TLight)
 uniform vec3 u_light_col[2];        // TColor0/1 rgb, 0..255 (colour * intensity)
@@ -42,7 +41,7 @@ out vec3 v_n;
 void main() {
     int bone0 = int(a_bone.x + 0.5), bone1 = int(a_bone.y + 0.5);
     mat4 m0 = u_bones[bone0], m1 = u_bones[bone1];
-    float w0 = a_weight * u_bone_visible[bone0], w1 = (1.0 - a_weight) * u_bone_visible[bone1];
+    float w0 = a_weight, w1 = 1.0 - a_weight;
     float weight = w0 + w1;
     if (weight <= 0.00001) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -175,7 +174,6 @@ CharacterRenderer::CharacterRenderer(CharacterBank& bank) : bank_(bank) {
     program_ = compile_program(kVertexShader, kFragmentShader);
     u_mvp_ = glGetUniformLocation(program_, "u_mvp");
     u_bones_ = glGetUniformLocation(program_, "u_bones");
-    u_bone_visible_ = glGetUniformLocation(program_, "u_bone_visible");
     u_lights_ = glGetUniformLocation(program_, "u_lights");
     u_world_ = glGetUniformLocation(program_, "u_world");
     u_tint_ = glGetUniformLocation(program_, "u_tint");
@@ -196,12 +194,6 @@ CharacterRenderer::CharacterRenderer(CharacterBank& bank) : bank_(bank) {
         u_directional_col_[i] = glGetUniformLocation(program_, ("u_directional_col" + n).c_str());
     }
     glUseProgram(program_);
-    const std::array<GLfloat, kMaxBones> all_bones_visible = [] {
-        std::array<GLfloat, kMaxBones> visible{};
-        visible.fill(1.0f);
-        return visible;
-    }();
-    glUniform1fv(u_bone_visible_, GLsizei(all_bones_visible.size()), all_bones_visible.data());
     std::uint32_t white = 0xFFFFFFFF;
     glGenTextures(1, &white_);
     glBindTexture(GL_TEXTURE_2D, white_);
@@ -330,13 +322,13 @@ void CharacterRenderer::draw_mesh(const GpuMesh& mesh, bool fade) {
 void CharacterRenderer::draw(const Camera& cam, float aspect, const SkinDef& skin, const Palette& palette,
                              const Mat4& model, unsigned sleeve, const std::vector<float>& facial,
                              const CharacterLighting& lighting, std::uint32_t hidden_part, std::uint32_t attached_hash,
-                             const Mat4& attached_matrix, bool weapon_arm_only,
+                             const Mat4& attached_matrix,
                              std::span<const CharacterAttachment> extra_attachments) {
     const Mat4 view_projection = mul(perspective(cam.fovy, aspect, 0.05f, 200.0f), cam.view());
     const Vec3 right = cam.right();
     const Vec3 up = cross(right, cam.forward());
     draw_projected(view_projection, right, up, skin, palette, model, sleeve, facial, lighting,
-                   hidden_part, attached_hash, attached_matrix, weapon_arm_only, extra_attachments);
+                   hidden_part, attached_hash, attached_matrix, extra_attachments);
 }
 
 void CharacterRenderer::draw_projected(const Mat4& view_projection, const Vec3& right, const Vec3& raw_up,
@@ -344,7 +336,7 @@ void CharacterRenderer::draw_projected(const Mat4& view_projection, const Vec3& 
                                        unsigned sleeve, const std::vector<float>& facial,
                                        const CharacterLighting& lighting, std::uint32_t hidden_part,
                                        std::uint32_t attached_hash, const Mat4& attached_matrix,
-                                       bool weapon_arm_only, std::span<const CharacterAttachment> extra_attachments) {
+                                       std::span<const CharacterAttachment> extra_attachments) {
     if (palette.skin.size() > std::size_t(kMaxBones)) throw std::runtime_error("skeleton exceeds the shader palette");
     const Mat4 mvp = mul(view_projection, model);
     glUseProgram(program_);
@@ -380,59 +372,17 @@ void CharacterRenderer::draw_projected(const Mat4& view_projection, const Vec3& 
 
     glUniformMatrix4fv(u_bones_, GLsizei(palette.skin.size()), GL_FALSE, palette.skin[0].data());
     const MorphSelection morph = select_morph_weights(facial);
-    auto root_branch = [&](int bone) {
-        if (bone < 0 || std::size_t(bone) >= skin.parent.size()) return -1;
-        while (std::size_t(bone) < skin.parent.size()) {
-            const int parent = skin.bone_parent(std::size_t(bone));
-            if (parent == 0x7F) return -1;
-            if (parent == 0) break;
-            bone = parent;
-        }
-        return bone;
-    };
-    int hand_branch = -1;
-    if (weapon_arm_only) {
-        std::array<GLfloat, kMaxBones> visible{};
-        visible.fill(1.0f);
-        for (const MeshRef& part : skin.parts) {
-            if (part.hash == 0xFFFFFFFFu) continue;
-            hand_branch = root_branch(part.bone);
-            if (hand_branch >= 0) break;
-        }
-        // Unarmed rigs have no rigid weapon part to identify the hand branch; their right-hand arm is the last
-        // direct child of the skeleton root (the paired branch is the earlier child).
-        if (hand_branch < 0) {
-            for (std::size_t i = 0; i < skin.parent.size() && i < visible.size(); ++i)
-                if (skin.bone_parent(i) == 0) hand_branch = int(i);
-        }
-        if (hand_branch >= 0) {
-            for (std::size_t i = 0; i < skin.parent.size() && i < visible.size(); ++i) {
-                const int branch = root_branch(int(i));
-                if (branch >= 0 && branch != hand_branch) visible[i] = 0.0f;
-            }
-            glUniform1fv(u_bone_visible_, GLsizei(visible.size()), visible.data());
-        }
-    }
     for (const auto& ref : skin.skinned)
         if (auto m = bank_.find_model(bank_.resolve_skinned(ref, sleeve))) {
             GpuMesh& mesh = skinned_mesh(*m);
             apply_morph(mesh, morph);
             draw_mesh(mesh, fade);
         }
-    if (weapon_arm_only) {
-        const std::array<GLfloat, kMaxBones> all_visible = [] {
-            std::array<GLfloat, kMaxBones> visible{};
-            visible.fill(1.0f);
-            return visible;
-        }();
-        glUniform1fv(u_bone_visible_, GLsizei(all_visible.size()), all_visible.data());
-    }
 
     // Rigid parts are modelled in their bone's space and ride its world matrix.
     glUniformMatrix4fv(u_bones_, GLsizei(palette.world.size()), GL_FALSE, palette.world[0].data());
     for (const auto& ref : skin.parts) {
         if (ref.hash == 0xFFFFFFFFu || ref.hash == hidden_part) continue;
-        if (weapon_arm_only && hand_branch >= 0 && root_branch(ref.bone) != hand_branch) continue;
         if (auto m = bank_.find_model(ref.hash)) draw_mesh(part_mesh(*m, ref.bone), fade);
     }
     // Attached datum models use one bone matrix and share the host's lighting.

@@ -25,7 +25,7 @@ Vec3 WeaponView::draw(const Camera& cam, float aspect, const ViewModel& vm, cons
     }
     chars_.draw(cam, aspect, *vm.skin, vm.anim->palette(), model, vm.sleeve, vm.anim->facial(), view_light,
                 vm.datum0_part, vm.datum0_entity,
-                vm.datum0_entity ? vm.anim->datum_world(0) : identity(), true);
+                vm.datum0_entity ? vm.anim->datum_world(0) : identity());
 
     constexpr int kLaserDatum = 4;
     const bool laser = def.has(wf1::kLaserSight) && vm.skin->find_datum(kLaserDatum);

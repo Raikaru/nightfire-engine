@@ -81,7 +81,7 @@ public:
             }
             chars_.draw_projected(view_projection, right, up, d.character->skin(), d.character->palette(),
                                   model, 0, d.character->facial(), light, 0, weapon ? weapon->model_hash : 0u,
-                                  weapon ? weapon->transform : Mat4{}, false,
+                                  weapon ? weapon->transform : Mat4{},
                                   sword ? std::span<const CharacterAttachment>(&*sword, 1) : std::span<const CharacterAttachment>{});
         }
     }
