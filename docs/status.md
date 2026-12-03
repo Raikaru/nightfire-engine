@@ -102,7 +102,9 @@ matched to the object's own mesh, and glass shatters into falling shards (`src/a
 Port-specific choices: glass panes get a second, reversed copy of their triangles because the ray test
 culls back faces and the stored panes face one way (how the original hits them from behind was not
 worked out). The shard effect cuts the pane's render mesh into small triangles; the original builds its
-own shatter list in `psiCreateBreakableData` (`0x117418`), not ported.
+own shatter list in `psiCreateBreakableData` (`0x117418`), not ported. An even sample of at most 140 shards
+per pane collides with the world (one ray per tick each), bounces, lies flat where it stops and stays
+for 20 seconds; the rest fall and fade. That is the port's choice, not read from the original.
 
 Non-glass break objects throw debris: `Debris_Create_Loop` (`0x1ed548`) visits every third collision
 triangle and calls `Debris_Create` (`0x1aaa00`) there, which spawns the surface row's debris model

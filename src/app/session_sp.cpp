@@ -461,6 +461,15 @@ struct SpSession::Impl {
         effects = std::make_unique<WeaponEffects>(weapons->table(), *bank, &fx_sprites);
         effects->set_map_lights(bank->lights());
         effects->set_level(level.get());
+        glass_shards.set_collision([this](const Vec3& from, const Vec3& to) -> std::optional<GlassShards::Hit> {
+            auto hit = world->collision().ray(from, to, pick::kIgnoreGhost);
+            if (const auto* moving = world->objects().moving_meshes()) {
+                const auto other = moving->ray(from, to, pick::kIgnoreGhost);
+                if (other && (!hit || other->dist < hit->dist)) hit = other;
+            }
+            if (!hit) return std::nullopt;
+            return GlassShards::Hit{hit->point, hit->normal};
+        });
         effects->set_debris_collision([this](const Vec3& from, const Vec3& to) -> std::optional<WeaponEffects::DebrisHit> {
             auto hit = world->collision().ray(from, to, pick::kIgnoreGhost);
             if (const auto* moving = world->objects().moving_meshes()) {

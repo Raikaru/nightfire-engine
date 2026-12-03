@@ -10,6 +10,8 @@ namespace {
 constexpr float kMaxEdge = 0.22f;        // panes are a handful of large triangles; cut them down to this
 constexpr std::size_t kMaxShards = 900;  // per pane
 constexpr float kGravity = 9.8f;
+constexpr std::size_t kMaxLanding = 140;  // shards per pane that collide and stay on the ground
+constexpr float kRestSeconds = 20.0f;     // how long a landed shard lies there before fading
 
 Vec3 normalised_or(const Vec3& v, const Vec3& fallback) {
     const float len = length(v);
@@ -63,8 +65,13 @@ void GlassShards::shatter(Level& level, const Placement& pane, const Vec3& from)
     for (const Triangle& t : pieces) middle = middle + (t.v[0] + t.v[1] + t.v[2]) * (1.0f / 3.0f);
     middle = middle * (1.0f / float(pieces.size()));
     const Vec3 away = normalised_or(middle - from, {0, 0, 1});
+    // An even sample of the pieces gets collision; testing all of them would be several hundred rays a
+    // tick for a single window.
+    const std::size_t stride = std::max<std::size_t>(1, (pieces.size() + kMaxLanding - 1) / kMaxLanding);
+    std::size_t index = 0;
     for (const Triangle& t : pieces) {
         Shard s;
+        s.lands = index++ % stride == 0;
         s.centre = (t.v[0] + t.v[1] + t.v[2]) * (1.0f / 3.0f);
         for (int k = 0; k < 3; ++k) s.corner[k] = t.v[k] - s.centre;
         const Vec3 spread = normalised_or(s.centre - middle, {0, 1, 0});
@@ -79,10 +86,32 @@ void GlassShards::shatter(Level& level, const Placement& pane, const Vec3& from)
 
 void GlassShards::tick(float seconds) {
     for (Shard& s : shards_) {
-        s.velocity[1] -= kGravity * seconds;
-        s.centre = s.centre + s.velocity * seconds;
-        s.angle += s.spin * seconds;
         s.age += seconds;
+        if (s.resting) continue;
+        s.velocity[1] -= kGravity * seconds;
+        const Vec3 next = s.centre + s.velocity * seconds;
+        s.angle += s.spin * seconds;
+        const auto hit = s.lands && ray_ ? ray_(s.centre, next) : std::nullopt;
+        if (!hit) {
+            s.centre = next;
+            continue;
+        }
+        const Vec3& n = hit->normal;
+        s.centre = hit->point + n * 0.012f;
+        s.velocity = (s.velocity - n * (1.25f * dot(s.velocity, n))) * 0.35f;
+        s.spin *= 0.5f;
+        if (n[1] > 0.6f && length(s.velocity) < 0.9f) {
+            // Lie flat where it stopped: keep the shard's shape as it was mid-tumble, pressed onto the surface.
+            const float c = std::cos(s.angle), sn = std::sin(s.angle);
+            for (Vec3& v : s.corner) {
+                const Vec3 turned = v * c + cross(s.axis, v) * sn + s.axis * (dot(s.axis, v) * (1.0f - c));
+                v = turned - n * dot(turned, n);
+            }
+            s.angle = s.spin = 0;
+            s.velocity = {};
+            s.resting = true;
+            s.life = s.age + kRestSeconds;
+        }
     }
     std::erase_if(shards_, [](const Shard& s) { return s.age >= s.life; });
 }
@@ -128,8 +157,9 @@ void GlassShards::draw(const Mat4& view_projection) {
         }
         // A shard flashes as it turns to face the light.
         const Vec3 normal = normalised_or(cross(world[1] - world[0], world[2] - world[0]), {0, 1, 0});
-        const float shade = std::pow(std::abs(dot(normal, light)), 6.0f);
-        const float alpha = (0.28f + 0.5f * shade) * std::min(1.0f, (s.life - s.age) * 3.0f);
+        // Glass lying on the ground is seen at a shallow angle against the floor: keep it subtle.
+        const float shade = std::pow(std::abs(dot(normal, light)), 6.0f) * (s.resting ? 0.35f : 1.0f);
+        const float alpha = (0.28f + 0.5f * shade) * std::min(1.0f, (s.life - s.age) * (s.resting ? 0.5f : 3.0f));
         for (const Vec3& p : world) vertices_.push_back({p, shade, alpha});
     }
     glEnable(GL_DEPTH_TEST);
