@@ -566,9 +566,16 @@ void CollisionWorld::set_object_model(const Level& level, std::size_t placement,
 }
 
 void CollisionWorld::add_model(const Level& level, std::size_t handle, std::size_t chunk, std::size_t model,
-                               const Mat4& transform) {
+                               const Mat4& transform, std::optional<std::uint8_t> material) {
     const Bytes data = level.chunks().at(chunk).chunk.models.at(model).collision;
-    if (!data.empty()) add_solid(handle, transform, std::make_shared<const Collision>(parse_collision(data)));
+    if (data.empty()) return;
+    auto collision = std::make_shared<Collision>(parse_collision(data));
+    if (material && !collision->boxes.empty()) {
+        std::erase_if(collision->tris, [&](const CollisionTri& tri) { return tri.material != *material; });
+        const auto root = collision->boxes.front();
+        collision->boxes = {{root.min, root.max, true, -1, -1, 0, std::uint16_t(collision->tris.size())}};
+    }
+    add_solid(handle, transform, std::move(collision));
 }
 
 void CollisionWorld::add_floor(std::size_t handle, const Mat4& transform, const Vec3& min, const Vec3& max) {

@@ -64,6 +64,9 @@ public:
 
 enum class GameMode : std::uint8_t { SinglePlayer, Multiplayer };
 
+// ReadTuningVars selects the same level group for player and drone tuning.
+std::string_view level_tuning_section(std::uint32_t level_id);
+
 // Tunables of Player_HandlePain: TuningVars.txt Plr_DMod_* (ELF .sdata defaults 0x30CC40..0x30CC58 apply
 // when a key is missing) and the MP option flags (dword_2A4968 location damage, dword_2A495C rapid mode).
 struct DamageTuning {

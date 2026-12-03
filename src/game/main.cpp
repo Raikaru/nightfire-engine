@@ -397,16 +397,19 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "%s has no player start markers\n", bin_name.c_str());
         return 1;
     }
-    // Arenas use TuningVars.txt [MULTIPLAYER] (Plr_DMod_*), the single-player levels their own section (not modelled: [GLOBAL]).
+    // Use the same Plr_DMod_* tuning as the campaign and arena sessions.
+    const std::uint32_t level_id = level_id_from_bin_name(bin_name);
     const bool multiplayer = spawns.front().kind == SpawnPoint::Kind::Multiplayer;
     PlayerParams params;
     std::string tuning_text;
     if (const GameFile* tuning = gf.find("TuningVars.txt")) {
         const auto bytes = gf.read(*tuning);
         tuning_text.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        params = player_params_from_tuning(tuning_text, multiplayer ? "MULTIPLAYER" : "");
+        params = player_params_from_tuning(tuning_text, multiplayer ? "MULTIPLAYER" : level_tuning_section(level_id));
     }
     params.health.damage.mode = multiplayer ? GameMode::Multiplayer : GameMode::SinglePlayer;
+    const DamageTuning weapon_tuning = params.health.damage;  // WeaponSystem also uses its copy for auto-aim.
+    if (!multiplayer) params.health.damage.difficulty = drone_cli.difficulty();
 
     World world(level, InputTables::from_elf(action_elf), params);
     Player& player = world.spawn_player(0, spawns.front());
@@ -417,7 +420,7 @@ int run(int argc, char** argv) {
         if (const auto* bond = weapon_bank->skin(0x05000007))
             player.set_rope_animator(make_rope_animator(*weapon_bank, *bond));
     }
-    auto weapon_system = std::make_unique<WeaponSystem>(WeaponTable::from_elf(action_elf), params.health.damage);
+    auto weapon_system = std::make_unique<WeaponSystem>(WeaponTable::from_elf(action_elf), weapon_tuning);
     weapon_system->set_autoaim(AutoaimTuning::load(tuning_text, multiplayer ? "MULTIPLAYER" : ""));
     weapon_system->seed_match(std::uint32_t(weapon_seed));   // --seed drives the global Rand stream
     WeaponSystem& weapons = *weapon_system;
@@ -435,7 +438,6 @@ int run(int argc, char** argv) {
             const auto bytes = gf.read(*txt);
             strings = std::make_unique<StringTable>(StringTable::parse(Bytes(bytes), false));
         }
-        const std::uint32_t level_id = level_id_from_bin_name(bin_name);
         for (const MissionEntry& e : load_mission_data(action_elf)) {
             if (e.level != level_id) continue;
             auto m = std::make_unique<MissionSystem>(level, level_id, e, weapons, drone_cli.sp_system());
@@ -544,6 +546,7 @@ int run(int argc, char** argv) {
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");   // pads keep working when the window is not focused
     Window window("nfgame - " + bin_name, 1280, 720, !shot.empty());
     LevelRenderer renderer(level);
+    renderer.set_level(level_id);
     CharacterRenderer chars(*weapon_bank);
     WeaponView weapon_view(*weapon_bank, chars);
     std::optional<drone::DroneRenderer> drone_renderer;
@@ -581,7 +584,8 @@ int run(int argc, char** argv) {
         const float aspect = float(width) / float(std::max(height, 1));
         Camera wc = cam;
         if (weapons.zoom(0) > 1.0f) wc.fovy = kViewFovY / weapons.zoom(0);   // Player_Zoom (script fov wins)
-        glClearColor(0.25f, 0.3f, 0.4f, 1);
+        const auto clear = renderer.clear_color();
+        glClearColor(clear[0], clear[1], clear[2], 1);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         if (mission_ptr) renderer.set_hidden_placements(mission_ptr->hides());
         renderer.draw(wc, aspect, show_collision);

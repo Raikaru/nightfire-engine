@@ -199,17 +199,23 @@ const Checkpoint kPhoenixFireCheckpoints[] = {
     {"phoenix-lobby", "Lobby arrival", "07000013.bin", std::nullopt, 0, -1, {}},
 };
 
+const Checkpoint kCountdownCheckpoints[] = {
+    {"countdown-rook", "Rook encounter", "07000014.bin", Vec3{20.10f, 1.04f, -23.45f}, 1.57f, 26,
+        {{71, 1}, {72, 1}, {74, 1}, {133, 1}, {135, 1}, {136, 1}}},
+};
+
 std::span<const Checkpoint> mission_checkpoints(std::uint32_t mission_base) {
     switch (mission_base) {
     case 0x07000001: return kDoubleCrossCheckpoints;
     case 0x07000005: return kExchangeCheckpoints;
     case 0x07000011: return kPhoenixFireCheckpoints;
+    case 0x07000014: return kCountdownCheckpoints;
     default: return {};
     }
 }
 
 const Checkpoint* find_checkpoint(std::string_view key) {
-    for (const auto base : {0x07000001u, 0x07000005u, 0x07000011u}) {
+    for (const auto base : {0x07000001u, 0x07000005u, 0x07000011u, 0x07000014u}) {
         for (const auto& checkpoint : mission_checkpoints(base))
             if (checkpoint.key == key) return &checkpoint;
     }
@@ -336,9 +342,11 @@ struct SpSession::Impl {
         if (const GameFile* tuning = ctx.files.find("TuningVars.txt")) {
             const auto raw = ctx.files.read(*tuning);
             tuning_text.assign(reinterpret_cast<const char*>(raw.data()), raw.size());
-            params = player_params_from_tuning(tuning_text, "");
+            params = player_params_from_tuning(tuning_text, level_tuning_section(level_id));
         }
         params.health.damage.mode = GameMode::SinglePlayer;
+        const DamageTuning weapon_tuning = params.health.damage;  // WeaponSystem also uses its copy for auto-aim.
+        params.health.damage.difficulty = launch.difficulty;
         if (level_id == 0x07000014) params.crouch_body_height = .608f;
 
         world = std::make_unique<World>(*level, InputTables::from_elf(ctx.action_elf), params);
@@ -354,7 +362,7 @@ struct SpSession::Impl {
         if (const SkinDef* bond = bank->skin(0x05000007))
             world->player(0)->set_rope_animator(make_rope_animator(*bank, *bond));
         auto weapons_owned =
-            std::make_unique<WeaponSystem>(WeaponTable::from_elf(ctx.action_elf), params.health.damage);
+            std::make_unique<WeaponSystem>(WeaponTable::from_elf(ctx.action_elf), weapon_tuning);
         weapons_owned->set_autoaim(AutoaimTuning::load(tuning_text, ""));
         weapons_owned->set_bank(bank.get());
         weapons = weapons_owned.get();
@@ -737,7 +745,13 @@ struct SpSession::Impl {
             hs.mission_fail_label = mission_sys->fail_label();
             hs.night_mode = std::uint16_t(mission_sys->vision_mode());
             hs.night_frames = mission_sys->vision_charge();
+            if (level_id == 0x0700001b) {
+                hs.space_lamps = mission_sys->space_lamps();
+                for (std::size_t ch = 0; ch < hs.space_switches.size(); ++ch)
+                    hs.space_switches[ch] = mission_sys->channel(std::uint16_t(ch));
+            }
         }
+        hud->enable(HudPane::Space, level_id == 0x0700001b);
         hud->enable(HudPane::NightSight, hs.night_mode == 1);
         hud->enable(HudPane::XRay, hs.night_mode == 2);
         if (const auto* missile = player.alive() && player.enabled() ? weapons->guided_projectile(0) : nullptr) {
@@ -947,7 +961,8 @@ struct SpSession::Impl {
         glEnable(GL_SCISSOR_TEST);
         glViewport(gv.x, gl_y, gv.w, gv.h);
         glScissor(gv.x, gl_y, gv.w, gv.h);
-        glClearColor(0.25f, 0.3f, 0.4f, 1);
+        const auto clear = renderer->clear_color();
+        glClearColor(clear[0], clear[1], clear[2], 1);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         if (mission_sys) {
             const int room = (cutscene || feed || wall_hug || hanging || missile || mounted_gun) ? RoomMap::kNone : player.water.room;

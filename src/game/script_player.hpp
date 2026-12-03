@@ -77,6 +77,7 @@ public:
     // A linked scene can contain the release events for locks taken by the previous scene.
     void inherit_locks(bool player_locked, bool drones_locked);
     float time() const { return time_; }  // SCRIPTINFO+160, 60 Hz frames
+    float duration() const { return end_time_; }
 
     // Advances every stream by `frames` (60 Hz frames; one 30 Hz tick = 2.0).
     void tick(float frames);

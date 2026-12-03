@@ -422,15 +422,17 @@ bool Frontend::Impl::p_credits(ui::Control&, const ui::Msg& m) {
         credit_slot = 0;
         credit_tick = 0;
         credit_source = m.a;
+        credits_done_ = false;
         for (unsigned i = 0; i < 26; ++i) {
             send_ex(0x10000213, i, kSetText, std::string(""));
             send_ex(0x10000214, i, kSetText, std::string(""));
         }
     } else if (m.type == kIdle) {
-        if (credit_cursor < credits.size() && ++credit_tick % 14 == 0) {
+        ++credit_tick;
+        if (credit_cursor < credits.size() && credit_tick % 14 == 0) {
             const CreditRow& row = credits[credit_cursor++];
-            credit_slot = (credit_slot + 1) % 26;
             assign_credit_row(credit_slot, row);
+            credit_slot = (credit_slot + 1) % 26;
         }
         for (unsigned i = 0; i < 26; ++i) {
             ui::Control* l = mgr->find_ex(0x10000213, i);
@@ -455,19 +457,19 @@ bool Frontend::Impl::p_credits(ui::Control&, const ui::Msg& m) {
 void Frontend::Impl::assign_credit_row(unsigned slot, const CreditRow& row) {
     ui::Control* l = mgr->find_ex(0x10000213, slot);
     ui::Control* r = mgr->find_ex(0x10000214, slot);
-    if (!row.span) {
-        send_ex(0x10000213, slot, kSetText, row.left);
-        send_ex(0x10000214, slot, kSetText, row.right);
-    } else {
-        send_ex(0x10000213, slot, kSetText, row.left);
-        if (l) {
-            l->x = 58;
-            l->w = 524;  // full width, like the script's slot-0 label
-        }
-        send_ex(0x10000214, slot, kSetText, std::string(""));
+    send_ex(0x10000213, slot, kSetText, row.left);
+    send_ex(0x10000214, slot, kSetText, row.span ? std::string{} : row.right);
+    // The handler sets each recycled pair in PS2 framebuffer coordinates (512x448).
+    if (l) {
+        l->x = 16;
+        l->w = row.span ? 480 : 256;
+        l->y = 512;
     }
-    if (l) l->y = 460;
-    if (r) r->y = 460;
+    if (r) {
+        r->x = 240;
+        r->w = 256;
+        r->y = 512;
+    }
 }
 
 void Frontend::Impl::register_info_handlers() {

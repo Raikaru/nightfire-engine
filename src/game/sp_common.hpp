@@ -84,6 +84,7 @@ struct SpExt : drone::DroneExt {
     std::uint8_t death_channel = 0;        // Drone+0x13c (DIVars key12): switch channel set on death (DroneFunc_SetDeathChannel)
     // Civilian / hostage / alarm layer (sp_civilian_util.hpp, sp_states_civilian.cpp); other areas read them.
     bool running_to_alarm = false;         // Drone+0x16: RunToAlarm sets, PressAlarm clears (GoToGoalPosition / alerts read it)
+    bool scripted_approach = false;        // Finish the approach before switching to ranged combat.
     float alarm_yaw = 0.0f;               // facing stored by FindAlarmPoint
     bool scared_hiding = false;            // Drone+0x2b: Run-away / HideFromScaryObject; ConsiderExplosive ignores while set
     int partner = -1;                      // Drone+0x2b0: paired drone id (hostage killer <-> hostage), -1 none

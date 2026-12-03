@@ -631,7 +631,7 @@ void Player::update_camera(FrameTiming timing) {
     // Rand_FRand_MVar2 draws (one per axis), then one Rand_FRand decay draw.
     if (shake_ > 0.0f) {
         const float k = shake_ * timing.rec();
-        for (int a = 0; a < 3; ++a) shake_offset_[std::size_t(a)] += game_rng().mvar2(k, k);
+        for (float& offset : shake_offset_) offset = game_rng().mvar2(k, k);
         shake_ -= game_rng().frand(shake_ * 0.25f);
         if (shake_ < 0.0f) shake_ = 0.0f;
     } else {

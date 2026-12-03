@@ -75,7 +75,17 @@ Level::Level(std::vector<std::uint8_t> bin) : bin_(std::move(bin)) {
             ++unresolved_;
             continue;
         }
-        placements_.push_back({target.first, target.second, instance, instance_transform(s)});
+        const auto& chunk = chunks_[target.first];
+        const auto& model = chunk.chunk.models[target.second];
+        if (chunk.entry.hash == 0x0100016f && s.flags == 0x8019 && model.name.starts_with("Gantry_")) {
+            // Omega's gantry cels store the inverse of the editor rotation.
+            // Use the same corrected pose for the deck mesh and its collision.
+            auto gantry = s;
+            for (std::size_t axis = 0; axis < 3; ++axis) gantry.quat[axis] = -gantry.quat[axis];
+            placements_.push_back({target.first, target.second, instance, instance_transform(gantry)});
+        } else {
+            placements_.push_back({target.first, target.second, instance, instance_transform(s)});
+        }
     }
 }
 

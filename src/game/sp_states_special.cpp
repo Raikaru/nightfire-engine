@@ -3,6 +3,7 @@
 // framework leftovers (DeleteMe, FailMission, JustStand, testers, doors, ActionAnim,
 // seen-body reactions, ElevatorJumper).
 #include "game/sp_civilian_util.hpp"
+#include "game/drone_weap.hpp"
 #include "game/sp_common.hpp"
 #include "game/sp_idle.hpp"
 #include "game/sp_states.hpp"
@@ -21,8 +22,8 @@ int state_death_by_explosion(Drone& d, const Msg& m) {
     case kMsgNone:
         return 1;
     case kMsgEnter:
+        on_init_death(d);
         notify_death(d);
-        talk(d, Speech::Death);
         anim_call(d, 0, kDeathExplosive, 0, kStDead);
         return 1;
     case kMsgTick:
@@ -268,6 +269,8 @@ int state_explosive_impact(Drone& d, const Msg& m) {
     case kMsgNone:
         return 1;
     case kMsgEnter:
+        if (d.health <= 0.0f)
+            return explosive_impact(d, d.has_last_hit ? &d.last_hit : nullptr, 0, true);
         talk(d, Speech::Pain);
         anim_call(d, 0, kExplosive, 0, kStAttack);
         return 1;
@@ -768,7 +771,47 @@ int state_ninja_no_route(Drone& d, const Msg& m) {
 }
 
 // ---- Astronaut 0xbd..0xc2 (space boss, flight movement) ----------------------------------------------------------------------------
+constexpr std::uint32_t kDrakeSpacesuit = 0x050000ba;
+
+struct DrakeFlight : SlotBase {
+    std::vector<Vec3> exit_route;
+    std::size_t next_point = 0;
+};
+
 int state_astronaut_launch(Drone& d, const Msg& m) {
+    if (d.skin_hash == kDrakeSpacesuit) {
+        auto& flight = sx(d).slot<DrakeFlight>();
+        if (m.id == kMsgEnter) {
+            flight = DrakeFlight{};
+            d.mv.disabled = true;  // use the flight integrator and skip gravity
+            if (assign_ai_path(d, pathflag::kMission)) {
+                const auto& route = d.nav->mission_route();
+                const auto& path = d.sys->nav()->paths()[std::size_t(route.path)];
+                for (const auto node : route.nodes) flight.exit_route.push_back(path.nodes[node].pos);
+            }
+            anim_call(d, 0, kAstro_MoveForward);
+            return 1;
+        }
+        if (m.id == kMsgTick) {
+            // Follow the authored waypoints in three dimensions. The ordinary
+            // astronaut fallback uses ground navigation and skips elevation.
+            if (flight.next_point < flight.exit_route.size() &&
+                length(flight.exit_route[flight.next_point] - d.nav_pos()) < .4f)
+                ++flight.next_point;
+            if (flight.next_point == flight.exit_route.size()) {
+                d.fly_velocity = {};
+                d.set_state(kStAstronautCombat);
+            } else {
+                const Vec3 delta = flight.exit_route[flight.next_point] - d.nav_pos();
+                const float dist = length(delta);
+                d.fly_velocity = delta * (std::min(6.9f, dist * d.rate()) / dist);
+                snap_yaw(d, std::atan2(delta[0], delta[2]));
+            }
+            return 1;
+        }
+        if (m.id == kMsgNone) return 1;
+        return skel_impact(d, m, 0);
+    }
     if (m.id == kMsgNone) return 1;
     if (m.id == kMsgEnter) {
         anim_call(d, 0, kAstro_Hover, 0, kStAstronautCombat);
@@ -806,6 +849,23 @@ int state_astronaut_combat(Drone& d, const Msg& m) {
         d.flags |= flag::kAware;
         return 1;
     case kMsgTick:
+        if (d.skin_hash == kDrakeSpacesuit) {
+            const auto* bond = d.sys->world().player(0);
+            if (!bond || !bond->alive() || !bond->enabled()) return 1;
+            d.opponent = TargetRef::player(0);
+            d.opp_pos = bond->eye();
+            const Vec3 delta = d.opp_pos - d.pos;
+            const float distance = length(delta);
+            snap_yaw(d, std::atan2(delta[0], delta[2]));
+            const bool approach = distance > 15.0f;
+            const bool retreat = distance < 9.0f;
+            d.fly_velocity = normalised(delta) * (approach ? 3.6f : retreat ? -3.6f : 0.0f);
+            anim_call(d, 0, approach ? kAstro_MoveForward : retreat ? kAstro_MoveBack : kAstro_Hover);
+            if (!d.fire_lock && d.now() >= d.last_shot_time + d.seconds(2.5f) &&
+                d.sys->collision().line_of_sight(d.pos, d.opp_pos, pick::kIgnoreGhost))
+                weap::fire_weapon(d);
+            return 1;
+        }
         if (!d.opponent.valid()) return 1;
         set_angle_to_obj(d, d.opponent, 0.0f);
         if (d.opp_dist > 8.0f) d.set_state(kStAstronautCombatMove);
@@ -815,6 +875,7 @@ int state_astronaut_combat(Drone& d, const Msg& m) {
         }
         return 1;
     default:
+        if (d.skin_hash == kDrakeSpacesuit) return skel_impact(d, m, 0);
         return skeleton(d, m);
     }
 }
@@ -837,11 +898,17 @@ int state_astronaut_combat_move(Drone& d, const Msg& m) {
 }
 
 int state_space_drake(Drone& d, const Msg& m) {
-    if (m.id == kMsgNone || m.id == kMsgEnter || m.id == kMsgTick) {
-        d.set_state(kStAstronautCombat);
+    if (m.id == kMsgEnter) {
+        d.ghost = true;  // This standing actor is replaced when the shuttle cue releases the boss.
+        stand_idle_anim(d, false);
         return 1;
     }
-    return skeleton(d, m);
+    if (m.id == kMsgTick) {
+        if (sp_of(d).channels.on(10)) d.set_state(kStDeleteMe);
+        else stand_idle_anim(d, true);
+        return 1;
+    }
+    return m.id == kMsgNone;
 }
 
 // ---- framework leftovers: DeleteMe / FailMission / JustStand / testers / HangUp / WaitForever ----

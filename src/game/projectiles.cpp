@@ -11,6 +11,7 @@ namespace nf {
 namespace {
 
 constexpr float kPi = 3.14159265358979f;
+constexpr int kDrakeRocket = 48;
 
 Vec3 normalized(const Vec3& v) {
     const float l = length(v);
@@ -261,6 +262,10 @@ WeaponSystem::SegmentHit WeaponSystem::trace_segment(const World& world, const V
         // gondola's glass. The world-water exclusion applies only to the static sweep.
         if (auto h = moving->ray(from, to, pick & ~pick::kIgnoreMaterial10);
             h && (!best.world || h->dist < best.t * len)) apply_surface(*h);
+    }
+    if (mission_targets_) {
+        if (auto h = mission_targets_->ray(from, to, pick); h && (!best.world || h->dist < best.t * len))
+            apply_surface(*h);
     }
     if (const auto* scenery = world.objects().scenery()) {
         if (auto h = scenery->ray(from, to, pick); h && (!best.world || h->dist < best.t * len)) {
@@ -537,6 +542,15 @@ bool WeaponSystem::step_projectile(Projectile& b, World& world, FrameTiming timi
         const float c = std::cos(pitch);
         b.dir = {std::sin(yaw) * c, std::sin(pitch), std::cos(yaw) * c};
     }
+    if (def.id == kDrakeRocket && tuning_.mode == GameMode::SinglePlayer && b.owner >= World::kMaxPlayers) {
+        if (const Player* bond = world.player(0); bond && bond->alive()) {
+            const Vec3 heading = normalized(bond->pos - b.pos);
+            // Bullet_homing applies a proportional correction capped per axis.
+            Vec3 correction = (heading - b.dir) * .0333f;
+            for (float& component : correction) component = std::clamp(component, -.01f, .01f);
+            b.dir = normalized(b.dir + correction * mul);
+        }
+    }
     if ((def.flags2 & wf2::kGravity) && !b.resting) {
         // dir = normalise(dir * speed + WldGravity * dt^2), with speed in units per 60 Hz frame.
         const float dt = timing.rec();
@@ -552,6 +566,22 @@ bool WeaponSystem::step_projectile(Projectile& b, World& world, FrameTiming timi
     const Vec3 to = b.pos + b.dir * step;
     const SegmentHit hit =
         trace_segment(world, b.pos, to, b.owner, victims, (def.flags2 & wf2::kSolidWater) != 0, b.ignored_target);
+    if (b.owner == 0 && (def.id == 50 || def.id == 51) && tuning_.mode == GameMode::SinglePlayer) {
+        Projectile* intercepted = nullptr;
+        float nearest = hit.t;
+        for (Projectile& rocket : projectiles_) {
+            if (rocket.weapon != kDrakeRocket || rocket.owner < World::kMaxPlayers || rocket.delete_me) continue;
+            if (const auto t = ray_sphere(b.pos, to - b.pos, rocket.pos, .35f); t && *t < nearest) {
+                nearest = *t;
+                intercepted = &rocket;
+            }
+        }
+        if (intercepted) {
+            intercepted->delete_me = true;
+            explode_at(intercepted->pos, table_.weapon(kDrakeRocket), b.owner, intercepted->damage_scale);
+            return false;
+        }
+    }
     if ((def.flags2 & wf2::kLaserBeam) != 0) {
         const Vec3 right = normalized(cross(Vec3{0, 1, 0}, b.dir));
         events_.beams.push_back({b.pos + right * .14f + Vec3{0, -.17f, 0},

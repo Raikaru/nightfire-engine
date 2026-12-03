@@ -17,6 +17,16 @@
 
 namespace nf {
 
+namespace {
+constexpr std::uint32_t kShuttleBayLift = 0x060009e9;
+constexpr float kShuttleBayLiftLanding = 548.0f;
+constexpr std::size_t kShuttleBayLiftReplacementStream = 8;
+constexpr std::uint32_t kSpaceStation = 0x0700001b;
+constexpr std::uint32_t kSpaceCouplingCollider = 0x02000a41;
+constexpr float kSpaceCouplingOpen = 641;
+constexpr std::array<float, 3> kSpaceCouplingStops{650, 665, 680};
+}  // namespace
+
 MissionSystem::MissionSystem(Level& level, std::uint32_t level_id, const MissionEntry& entry, WeaponSystem& weapons,
                              sp::SpSystem* sp)
     : level_(level), level_id_(level_id), entry_(entry), weapons_(weapons), sp_(sp),
@@ -31,6 +41,36 @@ MissionSystem::MissionSystem(Level& level, std::uint32_t level_id, const Mission
         if (o.channel != 0) channels_.set(int(o.channel), o.init != 0);
     }
     objects_->build();
+    weapons_.set_mission_targets(objects_->mission_targets());
+    if (level_id_ == kSpaceStation && level_.map()) {
+        const auto& placements = level_.placements();
+        const auto& statics = level_.map()->chunk.statics;
+        for (std::size_t i = 0; i < placements.size(); ++i) {
+            const auto& entry = statics[placements[i].instance];
+            if (entry.object_class() == 0x38) {
+                space_laser_overload_ = SpaceLaserOverload{float(entry.param(3)),
+                    std::uint16_t(entry.param(7)), entry.param(2)};
+            }
+            if (entry.object_class() != 0x39 || entry.param(4) < 1 || entry.param(4) > space_missiles_.size())
+                continue;
+            auto& missile = space_missiles_[entry.param(4) - 1];
+            missile.placement = i;
+            missile.deploy = entry.param(0);
+            missile.launch = entry.param(1);
+            missile.divert = entry.param(2);
+            missile.delay = float(entry.param(3));
+            missile.launch_result = std::uint16_t(entry.param(5));
+            missile.disabled_result = std::uint16_t(entry.param(6));
+            missile.start = std::uint16_t(entry.param(7));
+        }
+        for (const auto& placed : placements) {
+            const auto& entry = statics[placed.instance];
+            // Reusable ScriptPlayers park their disarm tracks on the missile's exposure channel.
+            if (entry.object_class() != 0xd9 || entry.param(7) != 20 ||
+                entry.param(9) < 31 || entry.param(9) > 38) continue;
+            space_missiles_[entry.param(9) - 31].coupling = entry.param(0);
+        }
+    }
     if ((level_id_ == 0x07000008 || level_id_ == 0x0700000b) && level_.map()) {
         const auto& map = level_.map()->chunk;
         auto tracks = parse_path_data(map);
@@ -101,7 +141,10 @@ void MissionSystem::drop_drone_weapon(drone::Drone& d) {
         if (ref->model >= models.size() || std::uint32_t(models[ref->model].hash) != hash) return;
         objects_->add_weapon_drop({ref->chunk, ref->model, SIZE_MAX, transform}, item, rounds);
     };
-    add(weapon.base, drone::weap::drop_rounds(weapon));
+    // Rook fires the NPC-only Samurai burst. Drop the campaign weapon that
+    // shares its model so Bond can carry it into the silos.
+    const bool rook_samurai = level_id_ == 0x07000014 && d.skin_hash == 0x05000066 && id == 110;
+    add(rook_samurai ? 51 : weapon.base, drone::weap::drop_rounds(weapon));
     // AIMS-20 also drops its grenade ammunition as a separate item.
     if (weapon.base == 26) {
         const auto& ammo = table.weapon(27);
@@ -273,6 +316,8 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
                        weapons_.hurt_player(slot, dmg, type, -1);
                    }, &world.collision(), moving_geometry_);
     objects_->update_weapon_drops(touchers, dt, weapons_, world.collision(), moving_geometry_);
+    const auto& weapon_events = previous_weapon_events ? *previous_weapon_events : weapons_.events();
+    if (level_id_ == kSpaceStation) update_space_station(weapon_events, timing);
     // Touch and switch triggers can start a cutscene before the same frame's AI update.
     // Apply its time-zero locks before guards react to Bond entering the trigger.
     start_ready_scripts(world);
@@ -292,6 +337,7 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
         // The bridge and terminal also use their actual mesh collision.
         if (level_id_ == 0x0700000b && (p->id() == 0x06000037 || p->id() == 0x06000035)) continue;
         if (level_id_ == 0x0700004a) continue;  // the lift has a rideable collision mesh
+        if (level_id_ == 0x07000016 && p->id() == kShuttleBayLift) continue;  // parented meshes below
         for (const auto& e : p->entities()) {
             SpObjects::ScriptEntity se;
             se.hash = e.hash;
@@ -301,7 +347,6 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
         }
     }
     objects_->update_script_entities(script_ents);
-    const auto& weapon_events = previous_weapon_events ? *previous_weapon_events : weapons_.events();
     update_escape_copter(world, weapon_events, timing);
     update_moving_geometry(world);
     update_script_models(world, weapon_events);
@@ -613,6 +658,72 @@ void MissionSystem::update_shaft_charge(const WeaponEvents& events, float frames
     }
 }
 
+void MissionSystem::update_space_station(const WeaponEvents& events, FrameTiming timing) {
+    if (state_ != State::Playing) return;
+    if (space_laser_overload_ && channel(space_laser_overload_->start)) {
+        auto& overload = *space_laser_overload_;
+        overload.delay -= timing.rec();
+        if (overload.delay <= 0) {
+            play_script(overload.script);
+            space_laser_overload_.reset();
+        }
+    }
+    using State = SpaceMissile::State;
+    for (std::size_t index = 0; index < space_missiles_.size(); ++index) {
+        auto& missile = space_missiles_[index];
+        if (missile.deploy == 0 || missile.state == State::Resolved) continue;
+        const auto& origin = level_.placements()[missile.placement].transform;
+        if (missile.state == State::Idle) {
+            if (!channel(missile.start)) continue;
+            missile.delay -= timing.rec();
+            if (missile.delay > 0) continue;
+            missile.flight = play_script(missile.deploy, false, origin);
+            missile.state = State::Deploying;
+        }
+        if (missile.state == State::Deploying) {
+            if (!missile.mechanism && missile.coupling && channel(std::uint16_t(31 + index)))
+                missile.mechanism = play_script(missile.coupling, false, origin);
+            if (missile.target && missile.mechanism && missile.mechanism->staged() &&
+                std::ranges::any_of(events.impacts, [&](const ImpactEvent& hit) {
+                    return hit.shooter == 0 && hit.placement == *missile.target &&
+                        (hit.weapon == 50 || hit.weapon == 51);
+                })) {
+                ++missile.hits;
+                missile.mechanism->resume();
+            }
+            const bool disabled = missile.hits == kSpaceCouplingStops.size();
+            if (!disabled && missile.flight && missile.flight->time() < missile.flight->duration()) continue;
+            if (missile.flight) missile.flight->stop();
+            if (index == 3) {  // Bay four's deployment timer starts a separate visual track.
+                for (auto& script : players_)
+                    if (script->id() == 0x06000928 && script->playing()) script->stop();
+            }
+            if (!disabled && missile.mechanism) missile.mechanism->stop();
+            missile.flight = play_script(disabled ? missile.divert : missile.launch, false, origin);
+            missile.state = State::Resolving;
+        }
+        if (missile.flight && missile.flight->time() < missile.flight->duration()) continue;
+        missile.state = State::Resolved;
+        if (missile.hits == kSpaceCouplingStops.size()) {
+            set_channel(missile.disabled_result, 1);
+        } else {
+            set_channel(missile.launch_result, 1);
+            fail_mission(0x0200005a);
+        }
+    }
+}
+
+std::array<std::uint8_t, 10> MissionSystem::space_lamps() const {
+    std::array<std::uint8_t, 10> lamps{};
+    for (std::size_t index = 0; index < space_missiles_.size(); ++index) {
+        const auto& missile = space_missiles_[index];
+        if (missile.state == SpaceMissile::State::Deploying) lamps[index] = 1;
+        if (missile.state == SpaceMissile::State::Resolving || missile.state == SpaceMissile::State::Resolved)
+            lamps[index] = missile.hits == kSpaceCouplingStops.size() ? 2 : 3;
+    }
+    return lamps;
+}
+
 void MissionSystem::update_script_models(World& world, const WeaponEvents& events) {
     script_models_.clear();
     objects_->append_weapon_drops(script_models_);
@@ -659,11 +770,45 @@ void MissionSystem::update_script_models(World& world, const WeaponEvents& event
         moving_geometry_->move_model(handle, transform);
     };
     bool gondola_present = false;
+    drone::Drone* shuttle_lift_rider = nullptr;
+    if (sp_ && level_id_ == 0x07000016) {
+        const auto& drones = sp_->sp_drones();
+        const auto rider = std::ranges::find_if(drones, [](drone::Drone* d) {
+            return d->alive() && sp::sx(*d).static_index == 287;
+        });
+        if (rider != drones.end()) {
+            shuttle_lift_rider = *rider;
+            shuttle_lift_rider->riding_scripted_platform = false;
+        }
+    }
     const auto& chunks = level_.chunks();
+    for (auto& missile : space_missiles_) missile.target.reset();
     for (std::size_t i = 0; i < players_.size(); ++i) {
         const auto& script = players_[i];
         const bool gondola = script->id() == 0x0600004c;
+        const bool shuttle_lift = level_id_ == 0x07000016 && script->id() == kShuttleBayLift;
         for (const auto& entity : script->entities()) {
+            SpaceMissile* coupling = nullptr;
+            if (level_id_ == kSpaceStation && entity.hash == kSpaceCouplingCollider) {
+                auto found = std::ranges::find_if(space_missiles_, [&](const SpaceMissile& m) {
+                    return m.mechanism == script.get() && m.state == SpaceMissile::State::Deploying;
+                });
+                if (found == space_missiles_.end()) continue;
+                coupling = &*found;
+            }
+            const bool descending_car = shuttle_lift && entity.stream < kShuttleBayLiftReplacementStream;
+            // After the final scene, the original keeps the replacement car at the upper landing.
+            if (descending_car && channel(27)) continue;
+            if (descending_car && entity.stream == 1 && shuttle_lift_rider && script->time() > 0) {
+                constexpr float deck_y = -1.865f;
+                auto& rider = *shuttle_lift_rider;
+                rider.pos = transform_point(entity.transform, {-.027f, deck_y, -.069f}) +
+                            Vec3{0, rider.stand_height, 0};
+                rider.velocity = rider.fall_velocity = {};
+                rider.on_ground = true;
+                // Let the channel-gated state run while hidden so it can release the rider.
+                rider.riding_scripted_platform = !rider.hidden;
+            }
             if (gondola && entity.stream == 20 &&
                 (entity.hash == 0x0200037a || entity.hash == 0x02000431)) {
                 // The intact and damaged shells share the same deck, but swap collision models
@@ -758,7 +903,12 @@ void MissionSystem::update_script_models(World& world, const WeaponEvents& event
                     }
                 }
             }
-            script_models_.push_back({ref->chunk, rendered_model, 0, entity.transform});
+            if (!coupling) script_models_.push_back({ref->chunk, rendered_model, 0, entity.transform});
+            if (level_id_ == kSpaceStation && (entity.hash == 0x020007f9 || entity.hash == 0x0200098b) &&
+                std::ranges::any_of(space_missiles_, [&](const SpaceMissile& missile) {
+                    return missile.mechanism && missile.mechanism->time() >= kSpaceCouplingOpen &&
+                        (missile.flight == script.get() || (missile.deploy == 0x06000a30 && script->id() == 0x06000928));
+                })) continue;  // The hatch's closed collision shell covers the exposed coupling.
             if (chunks[ref->chunk].chunk.models[rendered_model].collision.empty() ||
                 (entity.kind != 0x31 && entity.kind != 0x20 && entity.kind != 0x2f && !destructible)) continue;
 
@@ -771,6 +921,7 @@ void MissionSystem::update_script_models(World& world, const WeaponEvents& event
             if (added) moving_geometry_->add_model(level_, collider.handle, ref->chunk, rendered_model, entity.transform);
             else move_collider(collider.handle, entity.transform);
             moving_geometry_->set_model_enabled(collider.handle, true);
+            if (coupling) coupling->target = collider.handle;
             if (escape_copter_ && script.get() == escape_copter_->flight && entity.hash == escape_copter_->hull_model)
                 escape_copter_->hull = EscapeCopter::Hull{collider.handle, script_models_.back()};
         }
@@ -831,7 +982,24 @@ void MissionSystem::start_ready_scripts(World& world) {
             if (active && a.staged->time() >= 31) a.staged->pause();
             continue;
         }
+        if (level_id_ == kSpaceStation && a.hash == 0x06000818) {
+            if (!a.staged && can_trigger)
+                a.staged = play_script(a.hash, true, level_.placements()[a.placement].transform);
+            if (a.staged && channels_.on(a.trigger_channel) && can_trigger) {
+                if (a.staged->time() >= a.staged->duration()) a.staged->stage();
+                if (a.staged->staged()) a.staged->resume();
+            }
+            continue;
+        }
         if (a.started) continue;
+        if (level_id_ == kSpaceStation && a.hash == 0x060007fd) {
+            if (can_trigger && channel(a.trigger_channel) && channel(30)) {
+                const auto& placement = level_.placements()[a.placement];
+                const auto& anchor = level_.map()->chunk.statics[placement.instance];
+                a.started = play_script(anchor.param(1), false, placement.transform) != nullptr;
+            }
+            continue;
+        }
         // Both shaft bomb scenes use staging sets in world space. Their marker
         // positions only trigger playback, including the nested digit and FX tracks.
         const bool shaft_bomb_scene = level_id_ == 0x0700004a &&
@@ -935,6 +1103,20 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
     for (auto& p : players_) {
         const bool garage_lift = level_id_ == 0x07000009 && (p->id() == 0x0600007d || p->id() == 0x0600007e);
         const bool shaft_lift = level_id_ == 0x0700004a && p->id() == 0x06000571;
+        const bool shuttle_lift = level_id_ == 0x07000016 && p->id() == kShuttleBayLift;
+        if (level_id_ == kSpaceStation) {
+            const auto mechanism = std::ranges::find_if(space_missiles_, [&](const SpaceMissile& m) {
+                return m.mechanism == p.get() && m.hits < kSpaceCouplingStops.size();
+            });
+            if (mechanism != space_missiles_.end()) {
+                if (p->playing() && !p->staged()) {
+                    const float stop = kSpaceCouplingStops[mechanism->hits];
+                    p->tick(std::min(frames, stop - p->time()));
+                    if (p->time() >= stop) p->pause();
+                }
+                continue;
+            }
+        }
         if (garage_lift && !p->staged()) {
             // Event 3 in each lift track holds at the garage landing until Action.
             const float landing = p->time() < 531 ? 531.0f : 1080.0f;
@@ -944,6 +1126,10 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
         } else if (shaft_lift && !shaft_charge_disarmed_) {
             constexpr float satchel_stop = 1611;
             p->tick(std::min(frames, satchel_stop - p->time()));
+        } else if (shuttle_lift && !p->staged()) {
+            // Event 3 holds both the landed car and the replacement at this cue.
+            p->tick(std::min(frames, kShuttleBayLiftLanding - p->time()));
+            if (p->time() >= kShuttleBayLiftLanding) p->pause();
         } else if (p->playing()) {
             p->tick(frames);
         }
@@ -978,6 +1164,16 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
         for (const auto& l : p->take_lights()) lights_.push_back({l.pos, l.intensity, l.type});
     }
     apply_script_locks(world);
+    if (level_id_ == 0x07000016 && state_ == State::Playing && channels_.on(27) &&
+        !channels_.on(144) && !player_disabled_) {
+        // Kiko's runner normally trips the launch threshold. Keep the retail
+        // five-second window if the NPC cannot reach her marker.
+        kiko_escape_elapsed_ += frames;
+        if (channels_.on(123) || kiko_escape_elapsed_ >= 5 * FrameTiming::kReferenceHz) {
+            set_channel(99, 1);
+            fail_mission(0x02000059);  // Mission Failed - Kiko Escaped
+        }
+    }
     if (world.player(0) && !world.player(0)->alive() && state_ == State::Playing) {
         state_ = State::Failed;  // `byte_26FCF0` (`Player_CheckForDeath`): fail label 0x04000034
         state_timer_ = 240;

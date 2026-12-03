@@ -14,24 +14,11 @@ std::string_view trim(std::string_view s) {
     return s;
 }
 
-// Section name of the level group ReadTuningVars switches to; empty = no group (the .sdata defaults stay).
-std::string_view section_for(std::uint32_t level) {
-    if (level >= 0x7000001 && level <= 0x7000004) return "ESTATE";
-    if (level >= 0x7000005 && level <= 0x7000008) return "CASTLE";
-    if (level >= 0x7000009 && level <= 0x700000b) return "TOWER1";
-    if (level == 0x700000c || level == 0x700000d) return "POWERSTATION";
-    if ((level >= 0x7000011 && level <= 0x7000013) || level == 0x700004a) return "TOWER2";
-    if (level >= 0x7000014 && level <= 0x7000016) return "EVILBASE";
-    if (level == 0x700001b) return "SPACESTATION";
-    if ((level >= 0x7000021 && level <= 0x7000029) || level == 0x700004b || level == 0x700004c) return "MULTIPLAYER";
-    return {};
-}
-
 }  // namespace
 
 DroneTuning DroneTuning::load(std::string_view text, std::uint32_t level_id) {
     DroneTuning t;
-    const std::string_view section = section_for(level_id);
+    const std::string_view section = level_tuning_section(level_id);
     if (section.empty()) return t;
     bool active = false;
     while (!text.empty()) {

@@ -104,6 +104,7 @@ struct TriggerObject {
     std::uint32_t level_id = 0;     // LoadLevel destination (params 48/52 combined [INFERENCE])
     std::uint32_t script_hash = 0;  // MoviePlayer script to play
     bool once_fired = false;        // TouchOnce latch
+    bool momentary = false;        // clear before sampling all plates on this channel
     bool touched = false;           // touch state last tick (rising edges)
     std::uint32_t value = 0;        // SS value channel (param 3): out |= channels[value]
 };
@@ -272,6 +273,7 @@ public:
     void advance_security_feed();
     void close_security_feed() { viewed_sensor_.reset(); }
     void add_fuse_colliders(CollisionWorld& collision) const;
+    const CollisionWorld* mission_targets() const { return mine_targets_ ? &*mine_targets_ : nullptr; }
     void append_fuse_models(std::vector<Placement>& draws, const CharacterBank& bank) const;
     bool keypad_open() const { return active_keypad_.has_value(); }
     void cancel_keypad() { active_keypad_.reset(); }
@@ -378,6 +380,7 @@ private:
         std::uint16_t gate_channel = 0;
         float damage = 10, radius = 2;
         std::uint32_t script = 0;  // mines: explosion script hash (p5); 0 = weapon default
+        bool uses_trigger_mesh = false;
         bool spent = false;  // mines: detonated once, then hidden
     };
     struct Switch {
@@ -421,6 +424,7 @@ private:
     std::array<float, 3> placement_pos(std::size_t placement) const;
     void object_bounds(std::size_t placement, std::array<float, 3>& mn, std::array<float, 3>& mx) const;
     const TriggerObject* load_door_at(const Vec3& center, float radius) const;
+    bool activate_load_level(const TriggerObject& trigger, bool signalled);
     bool touch_test(std::size_t placement, const Toucher& t) const;
     bool use_door(DoorObject& d, const Vec3& from);  // `Door_Activate` toggle/deny for one use edge
     void set_door_target(DoorObject& door, bool open, const Vec3& from);
@@ -485,6 +489,7 @@ private:
     bool sensor_enabled(const Sensor& sensor) const;
     std::optional<std::size_t> security_monitor_at(const Vec3& center, float radius, const Vec3& actor) const;
     std::vector<Searchlight> searchlights_;
+    std::optional<CollisionWorld> mine_targets_;
     std::vector<bool> trigger_meshes_;
     std::vector<Turret> turrets_;
     std::vector<Volume> volumes_;

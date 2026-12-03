@@ -169,6 +169,7 @@ public:
     void set_bank(CharacterBank* bank) { bank_ = bank; }
     void set_drone_system(const drone::DroneSystem* drones) { drones_ = drones; }   // threat gate for idle fidgets; null = none
     void set_match_rules(MatchRules* rules) { rules_ = rules; }
+    void set_mission_targets(const CollisionWorld* targets) { mission_targets_ = targets; }
     using SceneryHit = std::function<void(std::size_t placement, float damage, std::uint16_t weapon_class, int attacker)>;
     using SceneryBlast = std::function<void(const Vec3& position, float radius, float damage, int attacker)>;
     void set_scenery_callbacks(SceneryHit hit, SceneryBlast blast) {
@@ -345,6 +346,7 @@ private:
     CharacterBank* bank_ = nullptr;
     const drone::DroneSystem* drones_ = nullptr;   // threat gate for idle fidgets (Bots-2 any_visible_threat)
     MatchRules* rules_ = nullptr;
+    const CollisionWorld* mission_targets_ = nullptr;  // shot-only geometry owned by the mission
     LagCompProvider lag_comp_provider_;
     LagCompVolumes active_lag_comp_{};
     std::array<std::unique_ptr<PlayerWeapons>, World::kMaxPlayers> players_;

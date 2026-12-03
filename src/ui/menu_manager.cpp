@@ -727,13 +727,15 @@ void MenuManager::draw(Renderer& renderer, TextRenderer& text) const {
         int layer;
         std::size_t order;
         bool start_page;
+        bool credits_page;
     };
     std::vector<Item> items;
     std::size_t order = 0;
     for (const auto& p : pages_) {
         if (p->state == 1) continue;
         for (const auto& c : p->controls)
-            for (const DrawCmd& d : c->cmds) items.push_back({&d, d.layer, order++, p->self->id == 0x40000009});
+            for (const DrawCmd& d : c->cmds)
+                items.push_back({&d, d.layer, order++, p->id == 0x40000009, p->id == 0x40000030});
     }
     // Lower layers are in front (the fade label of layer 20 covers the layer 25 controls).
     std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.layer > b.layer; });
@@ -741,7 +743,7 @@ void MenuManager::draw(Renderer& renderer, TextRenderer& text) const {
         const DrawCmd& d = *it.cmd;
         const float x = d.is_text ? d.x : d.dst.x;
         const float y = d.is_text ? d.y : d.dst.y;
-        const bool top_chrome = y >= 24.0f && y <= 72.0f;
+        const bool top_chrome = !it.credits_page && y >= 24.0f && y <= 72.0f;
         const bool left_anchor = x < 256.0f;
         if (d.is_text) {
             TextStyle st = d.style;

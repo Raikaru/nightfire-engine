@@ -39,6 +39,7 @@ public:
     // Consumes the option at argv[i] (and its values, advancing i). Returns false if it is not a drone option.
     bool parse(int argc, char** argv, int& i);
     bool enabled() const { return !spawns_.empty() || probe_ || sp_; }
+    int difficulty() const { return difficulty_; }
 
     // Creates the DroneSystem (added to `world` after the weapons), the nav network and the demo drones.
     // With --sp also creates the single-player layer (SpSystem: placed NPCs, spawners, cover) ahead of it.

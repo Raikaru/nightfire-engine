@@ -569,6 +569,7 @@ void usage(const char* prog) {
                  "  --checkpoint truck|library|safe|gondola: start an Exchange debug checkpoint.\n"
                  "  --checkpoint mayhew-escort|mayhew-computer|geishas|pond|dragon-safe|servants|assassin: start a Double Cross debug checkpoint.\n"
                  "  --checkpoint phoenix-stairwell|phoenix-stair-exit|phoenix-offices|phoenix-shaft|phoenix-lobby: start a Phoenix Fire debug checkpoint.\n"
+                 "  --checkpoint countdown-rook: start Countdown at the Rook encounter.\n"
                  "  --drive alps --checkpoint garage|forest|gate|bridge|chalet|pursuit|lower-forest: start Alpine Escape there.\n"
                  "  --drive alps2 --checkpoint start|village|market|bridge-jump|ice-lake|airstrip: start Enemies Vanquished there.\n"
                  "  --drive paris --checkpoint helicopter|chase|roadblock|quays|final-pursuit: start Paris Prelude there.\n",

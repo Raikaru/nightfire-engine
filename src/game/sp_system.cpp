@@ -463,6 +463,7 @@ void SpSystem::tick(nf::World& world, nf::FrameTiming) {
             if (s.alive == 0) s.spawning = true;   // (levels 0x700000c/d also play sfx 0xd6 + rand(2) on refills)
         }
         if (!s.spawning) continue;
+        const bool scripted_drake = lvl == 0x0700001b && s.def.group == 7;
         // DroneSpawner_SpawnDrone 0x137cb0 for the first empty slot
         for (int& slot : s.slots) {
             if (slot != 0) continue;
@@ -473,7 +474,7 @@ void SpSystem::tick(nf::World& world, nf::FrameTiming) {
             for (std::size_t t = 0; t < s.templates.size(); ++t) {
                 const Vec3& tp = s.templates[t]->spec.pos;
                 const float d2 = player ? dot(player->pos - tp, player->pos - tp) : 1000.0f;
-                const bool far_enough = s.first_wave || s.def.min_distance * s.def.min_distance <= d2;
+                const bool far_enough = scripted_drake || s.first_wave || s.def.min_distance * s.def.min_distance <= d2;
                 if (far_enough && s.template_spawned[t] == 0) {
                     if (--pick == -1) {
                         chosen = t;
@@ -483,7 +484,7 @@ void SpSystem::tick(nf::World& world, nf::FrameTiming) {
             }
             if (chosen != SIZE_MAX) {
                 const PlacedNpc& tpl = *s.templates[chosen];
-                if (s.first_wave || !position_visible(world, tpl.spec.pos)) {
+                if (scripted_drake || s.first_wave || !position_visible(world, tpl.spec.pos)) {
                     Drone* d = spawn_npc(tpl.spec, tpl.static_index, nullptr, int(si), int(chosen));
                     if (d) {
                         ++s.template_spawned[chosen];

@@ -16,6 +16,19 @@ std::string_view trim(std::string_view s) {
 
 }  // namespace
 
+std::string_view level_tuning_section(std::uint32_t level_id) {
+    if (level_id >= 0x07000001 && level_id <= 0x07000004) return "ESTATE";
+    if (level_id >= 0x07000005 && level_id <= 0x07000008) return "CASTLE";
+    if (level_id >= 0x07000009 && level_id <= 0x0700000b) return "TOWER1";
+    if (level_id == 0x0700000c || level_id == 0x0700000d) return "POWERSTATION";
+    if ((level_id >= 0x07000011 && level_id <= 0x07000013) || level_id == 0x0700004a) return "TOWER2";
+    if (level_id >= 0x07000014 && level_id <= 0x07000016) return "EVILBASE";
+    if (level_id == 0x0700001b) return "SPACESTATION";
+    if ((level_id >= 0x07000021 && level_id <= 0x07000029) || level_id == 0x0700004b || level_id == 0x0700004c)
+        return "MULTIPLAYER";
+    return {};
+}
+
 void DamageTuning::load(std::string_view text, std::string_view section) {
     bool active = false;
     while (!text.empty()) {

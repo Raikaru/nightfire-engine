@@ -64,6 +64,7 @@ public:
     enum class VisionMode : std::uint8_t { Off, NightSight, XRay };
     VisionMode vision_mode() const { return vision_mode_; }
     float vision_charge() const { return vision_charge_; }
+    std::array<std::uint8_t, 10> space_lamps() const;
     bool object_visible(const SpObjects::DrawOverride& draw) const {
         return !draw.night_sight_only || vision_mode_ == VisionMode::NightSight;
     }
@@ -209,6 +210,7 @@ private:
     void update_vision(World& world, float frames);
     void drop_drone_weapon(drone::Drone& drone);
     void update_escape_copter(World& world, const WeaponEvents& events, FrameTiming timing);
+    void update_space_station(const WeaponEvents& events, FrameTiming timing);
 
     Level& level_;
     std::uint32_t level_id_ = 0;
@@ -249,12 +251,32 @@ private:
     CollisionWorld* moving_geometry_ = nullptr;
     std::vector<Placement> script_models_;
     std::uint16_t script_exit_channel_ = 0;
+    float kiko_escape_elapsed_ = 0;
     float shaft_charge_remaining_ = 30 * FrameTiming::kReferenceHz;
     float shaft_charge_heat_ = 0;
     float shaft_charge_lift_height_ = 0;
     float shaft_charge_display_frames_ = 0;
     bool shaft_charge_disarmed_ = false;
     bool shaft_charge_collision_ = false;
+    struct SpaceMissile {
+        enum class State { Idle, Deploying, Resolving, Resolved };
+        State state = State::Idle;
+        std::size_t placement = 0;
+        float delay = 0;
+        std::uint16_t start = 0, launch_result = 0, disabled_result = 0;
+        std::uint32_t deploy = 0, launch = 0, divert = 0, coupling = 0;
+        CutscenePlayer* flight = nullptr;
+        CutscenePlayer* mechanism = nullptr;
+        std::optional<std::size_t> target;
+        std::size_t hits = 0;
+    };
+    std::array<SpaceMissile, 8> space_missiles_{};
+    struct SpaceLaserOverload {
+        float delay;
+        std::uint16_t start;
+        std::uint32_t script;
+    };
+    std::optional<SpaceLaserOverload> space_laser_overload_;
     struct CeilingGun {
         std::size_t placement = 0;
         std::uint16_t wake_channel = 0;

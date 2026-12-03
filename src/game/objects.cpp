@@ -42,7 +42,17 @@ float dist2(const std::array<float, 3>& a, const std::array<float, 3>& b) {
 // (232) and movies (244) carry authored box volumes like the other triggers).
 constexpr std::uint32_t kCountdownBase = 0x07000014;
 constexpr std::uint16_t kControlCenterEntered = 8;
-constexpr std::uint16_t kReturnToCorridor = 12;
+constexpr std::uint16_t kRookScene = 9;
+constexpr std::array<std::uint16_t, 6> kCountdownReturnPlates{12, 15, 17, 18, 33, 42};
+constexpr std::uint16_t kRookDeployment = 74;
+constexpr std::uint16_t kRookApproach = 13;
+constexpr std::uint16_t kRookDefeated = 84;
+constexpr std::uint32_t kDeltaSector = 0x07000015;
+constexpr std::uint32_t kOmegaSector = 0x07000016;
+constexpr std::uint16_t kOmegaReached = 142;
+constexpr std::uint16_t kOmegaControlConsole = 36;
+constexpr std::uint16_t kKikoHandoff = 27;
+constexpr std::uint16_t kKikoStop = 144;
 constexpr std::uint16_t kControlCenterSealed = 72;
 constexpr std::uint16_t kControlCenterReleased = 133;
 constexpr std::uint16_t kGeneratorPowerCut = 140;
@@ -91,8 +101,9 @@ void SpObjects::build() {
     if (!map) return;
     const bool phoenix_upper = level_id_ == 0x07000011;
     const bool phoenix_office = level_id_ == 0x07000012;
-    const bool tower_keypads = level_id_ == 0x0700000a || level_id_ == 0x0700000b || phoenix_upper || phoenix_office;
-    if (tower_keypads) {
+    const bool keypad_level = level_id_ == 0x0700000a || level_id_ == 0x0700000b || phoenix_upper ||
+        phoenix_office || level_id_ == kDeltaSector;
+    if (keypad_level) {
         // Locks_Init builds four-digit codes from a mission seed. Keep the
         // code stream separate from the simulation's shared RNG.
         GameRng codes(game_rng().seed_x(), game_rng().seed_y());
@@ -104,6 +115,11 @@ void SpObjects::build() {
         transient_channels_[kExecutiveLaserTest] = true;
     }
     if (phoenix_office) transient_channels_[135] = true;
+    if (level_id_ == kOmegaSector) {
+        // The launch track pulses the blast volume and reuses the lift controls.
+        for (unsigned channel : {80u, 141u, 148u, 243u})
+            transient_channels_[channel] = true;
+    }
     for (std::size_t i = 0; i < level_.placements().size(); ++i) {
         const Placement& p = level_.placements()[i];
         if (p.instance >= map->statics.size()) continue;
@@ -137,7 +153,9 @@ void SpObjects::build() {
             // Nightshift uses Door_IsLocked's active-unlock channel polarity.
             d.lock_requires_signal = level_id_ >= 0x07000009 && level_id_ <= 0x0700000b && d.lock_channel != 0;
             if ((phoenix_upper && (d.lock_channel == 18 || d.lock_channel == 90)) ||
-                (phoenix_office && d.lock_channel == 10))
+                (phoenix_office && d.lock_channel == 10) ||
+                (level_id_ == kCountdownBase && d.lock_channel == kRookDefeated) ||
+                ((level_id_ == kDeltaSector || level_id_ == kOmegaSector) && d.lock_channel != 0))
                 d.lock_requires_signal = true;
             d.open_sound = uparam16(s, 5);
             d.close_sound = uparam16(s, 6);
@@ -194,8 +212,12 @@ void SpObjects::build() {
                 t.type = 1;
                 t.gate_channel = kGeneratorPowerCut;
             }
-            if (level_id_ == kCountdownBase && t.out_channel == kReturnToCorridor && t.type == 2)
-                transient_channels_[kReturnToCorridor] = true;
+            if (level_id_ == kCountdownBase && t.type == 2 && (t.touch_mask & 8) &&
+                std::find(kCountdownReturnPlates.begin(), kCountdownReturnPlates.end(), t.out_channel) !=
+                    kCountdownReturnPlates.end()) {
+                t.momentary = true;
+                transient_channels_[t.out_channel] = true;
+            }
             if (level_id_ == 0x0700000b && t.out_channel == 53 && (t.touch_mask & 4))
                 t.gate_channel = 79;
             if (phoenix_office && t.out_channel == 73 && (t.touch_mask & 4))
@@ -222,6 +244,12 @@ void SpObjects::build() {
                 t.inputs[1] = 35;
             if (phoenix_office && t.level_id == 0x0700004a)
                 t.inputs[2] = 77;
+            if (level_id_ == kCountdownBase && t.level_id == kDeltaSector)
+                t.touch_mask = 4;  // Delta is an Action exit with no separate activation switch.
+            if (level_id_ == kDeltaSector && t.level_id == kOmegaSector) {
+                if (t.inputs[0] == 0) t.touch_mask = 4;
+                t.inputs[1] = t.inputs[2] = kOmegaReached;
+            }
             if (phoenix_upper && t.level_id == 0x07000012) {
                 // The overlapping channel-30 load point shows a false denial on approach.
                 // The visible stairwell door is the exit operated by Action.
@@ -325,7 +353,8 @@ void SpObjects::build() {
             const bool control_center_prop = (instance >= 387 && instance <= 388) ||
                 (instance >= 400 && instance <= 404) || instance == 787 ||
                 (instance >= 826 && instance <= 828) || (instance >= 1009 && instance <= 1011);
-            if (level_id_ == kCountdownBase && control_center_prop) {
+            const bool rook_corridor_blast = instance == 923 || instance == 925;
+            if (level_id_ == kCountdownBase && (control_center_prop || rook_corridor_blast)) {
                 b.sound = 0;  // p4 is a filter mask for this class.
                 b.signal_frames = float(uparam(s, 6)) * FrameTiming::kReferenceHz;
                 b.blast_radius = float(uparam(s, 5)) * .01f;
@@ -403,11 +432,13 @@ void SpObjects::build() {
             turrets_.push_back(t);
             break;
         }
-        case 228: {  // Hurt volumes: damage = p0 per tick while inside (kill-planes: p0 = 6)
+        case 228: {  // Hurt_Create: p0 type, p1 damage, p2 enable channel.
             Volume v;
             v.placement = i;
             v.kind = cls;
-            v.damage = float(std::int32_t(uparam(s, 0)));
+            v.uses_trigger_mesh = level_id_ == kDeltaSector || level_id_ == kOmegaSector;
+            v.gate_channel = v.uses_trigger_mesh ? uparam16(s, 2) : 0;
+            v.damage = float(std::int32_t(uparam(s, v.uses_trigger_mesh ? 1 : 0)));
             if (!(v.damage > 0)) v.damage = 6.0f;
             v.radius = 2.0f;
             volumes_.push_back(v);
@@ -422,6 +453,13 @@ void SpObjects::build() {
             v.damage = mine_param_float(std::int32_t(uparam(s, 0)));
             v.radius = mine_param_float(std::int32_t(uparam(s, 1)));
             v.script = uparam(s, 5);
+            v.uses_trigger_mesh = level_id_ == kDeltaSector;
+            if (v.uses_trigger_mesh) {
+                // The map model has a material-6 mine casing and a separate,
+                // much larger trip volume. Only the casing stops bullets.
+                if (!mine_targets_) mine_targets_.emplace();
+                mine_targets_->add_model(level_, i, p.chunk, p.model, p.transform, 6);
+            }
             volumes_.push_back(v);
             break;
         }
@@ -430,12 +468,12 @@ void SpObjects::build() {
             if (channel != 0 && channel < 256 && uparam(s, 3) != 0)
                 q_worm_computers_.push_back({i, channel});
             const auto code = uparam16(s, 0);
-            if (tower_keypads && code > 0 && code < keypad_codes_.size() && uparam(s, 3) == 0)
+            if (keypad_level && code > 0 && code < keypad_codes_.size() && uparam(s, 3) == 0)
                 code_readers_.push_back({i, code, channel});
             break;
         }
         case 46:  // Lock_Create: p0 = lock type, p1 = key, p5 = unlocked channel
-            if (tower_keypads && uparam(s, 0) == 0 && uparam16(s, 5) != 0 &&
+            if (keypad_level && uparam(s, 0) == 0 && uparam16(s, 5) != 0 &&
                 uparam16(s, 1) < keypad_codes_.size()) {
                 // Lock_Create applies the inverse of the editor rotation.
                 // Use the same matrix for rendering, Action and gadget hits.
@@ -444,6 +482,8 @@ void SpObjects::build() {
                 const Mat4 pose = instance_transform(fixture);
                 const Vec3 face = transform_point(pose, {0, 0, .04f});
                 keypads_.push_back({i, uparam16(s, 5), uparam16(s, 1), pose, face});
+                if (level_id_ == kDeltaSector && difficulty_ == 1 && uparam(s, 6) != 0)
+                    channels_.set(uparam16(s, 5), true);
                 break;
             }
             if (uparam(s, 0) == 1) {
@@ -530,6 +570,9 @@ void SpObjects::build() {
             break;
         }
         case 217: {  // SP_CreateScriptPlayer: hash = p0, mode = p2, trigger = p6
+            // The missile controller owns the coupling's three staged hit reactions.
+            if (level_id_ == 0x0700001b && uparam(s, 7) == 20 &&
+                uparam(s, 9) >= 31 && uparam(s, 9) <= 38) break;
             ScriptPlayerAnchor sp;
             sp.placement = i;
             sp.hash = uparam(s, 0);
@@ -541,6 +584,25 @@ void SpObjects::build() {
             // SP_LoadScript immediately starts an autonomous mode-8 anchor with the loop bit.
             sp.repeat = mode == 8 && sp.flags == 0 && sp.trigger_channel == 0;
             sp.auto_play = mode == 1 || sp.repeat;
+            if (level_id_ == 0x0700001b) {
+                if (sp.hash == 0x06000645 && uparam(s, 1) == 0x060008ce)
+                    sp.hash = uparam(s, 1);  // reflector breaks apart when the overload fires
+                if (sp.hash == 0x06000928) sp.auto_play = false;  // bay four's deployment track
+                if (sp.hash == 0x06000a31) {
+                    sp.auto_play = false;
+                    sp.trigger_channel = uparam16(s, 9);  // the next attack waits for the first wave
+                }
+            }
+            if (level_id_ == kOmegaSector) {
+                // These tracks are posed at load, then wait for the launch or lift cue.
+                if (sp.hash == 0x0600090a || sp.hash == 0x060009e9) {
+                    sp.auto_play = false;
+                    sp.preload = true;
+                }
+                // Mode 8 picks the alternate exhaust track for the actual launch burn.
+                if (sp.hash == 0x0600090c && uparam(s, 1) == 0x060008bc)
+                    sp.hash = uparam(s, 1);
+            }
             const auto scale = uparam(s, 10);
             if (sp.repeat && scale != 0) sp.translation_scale = float(scale) * 0.01f;
             // SP_Update state 1 writes the switch on Action. Param 4 controls
@@ -1120,7 +1182,10 @@ bool SpObjects::use_switch(Switch& sw) {
     const std::uint32_t cls = s ? s->object_class() : 0;
     if (cls == 41) {  // `Switch_Activate`: use toggles the channel (gated)
         if (sw.gate != 0 && channels_.on(int(sw.gate))) return false;
-        if (level_id_ == 0x0700000b && sw.channel == 9) {
+        if (level_id_ == kOmegaSector && sw.channel == kKikoStop) {
+            if (!channels_.on(kKikoHandoff)) return false;
+            channels_.set(sw.channel, true);
+        } else if (level_id_ == 0x0700000b && sw.channel == 9) {
             channels_.set(sw.channel, true);
         } else if (level_id_ == 0x07000009 && sw.channel == kOfficeLaserTest) {
             const bool start = !channels_.on(sw.channel);
@@ -1237,7 +1302,8 @@ bool SpObjects::activate_at(const Vec3& center, float radius, std::optional<Vec3
         return true;
     }
     if (const auto* door = load_door_at(center, radius)) {
-        channels_.set(door->inputs[0], true);
+        if (door->inputs[0] != 0) channels_.set(door->inputs[0], true);
+        else activate_load_level(*door, false);
         return true;
     }
     for (auto& trigger : triggers_) {
@@ -1258,6 +1324,14 @@ bool SpObjects::activate_at(const Vec3& center, float radius, std::optional<Vec3
     if (level_id_ == 0x0700000b) {
         for (auto& sw : switches_) {
             if (sw.channel == 9 && dist2(center, placement_pos(sw.placement)) < radius * radius)
+                return use_switch(sw);
+        }
+    }
+    if (level_id_ == kOmegaSector && channels_.on(kKikoHandoff)) {
+        // The final switch sits alongside a door. A probe aimed at the
+        // switch must reach it before the broad door query can take Action.
+        for (auto& sw : switches_) {
+            if (sw.channel == kKikoStop && dist2(center, placement_pos(sw.placement)) < radius * radius)
                 return use_switch(sw);
         }
     }
@@ -1539,6 +1613,24 @@ void SpObjects::set_link_byte(const std::array<float, 3>& pos, std::uint8_t valu
     }
 }
 
+bool SpObjects::activate_load_level(const TriggerObject& trigger, bool signalled) {
+    const auto requirement = trigger.out_channel;
+    if (requirement != 0 && !channels_.on(int(requirement))) {
+        // Bond can reach the Delta vestibule without crossing the A5 plate.
+        // After Rook's deployment scene, trying the hatch calls him over too.
+        if (level_id_ == kCountdownBase && trigger.level_id == kDeltaSector) {
+            if (channels_.on(kRookDeployment)) channels_.set(kRookApproach, true);
+            else if (channels_.on(kControlCenterReleased)) channels_.set(kRookScene, true);
+        }
+        texts_.push_back({0x02000021, 180, 1});  // "you can't leave yet"
+        return false;
+    }
+    exit_channel_ = trigger.inputs[signalled ? 2 : 1];
+    if (exit_channel_ != 0) channels_.set(exit_channel_, true);
+    load_level_ = trigger.level_id;
+    return true;
+}
+
 std::uint32_t SpObjects::take_load_level() {
     const std::uint32_t out = load_level_;
     load_level_ = 0;
@@ -1731,7 +1823,8 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
                     d.locked_shown = false;
                     // Both secure-room leaves are linked to the card reader and
                     // share a channel even though their authored origins are zero.
-                    if (d.auto_door && (near || (!d.drone_only && d.group == 1))) d.opening = true;
+                    const bool control_exit = level_id_ == kOmegaSector && d.lock_channel == kOmegaControlConsole;
+                    if (d.auto_door && (near || control_exit || (!d.drone_only && d.group == 1))) d.opening = true;
                 }
                 if (use_near(d.placement, 2.5f)) use_door(d, center);
             } else if (d.locked_shown) {  // frozen by the denied path; the unlock channel releases it
@@ -1819,6 +1912,10 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
         draws_.push_back(dr);
         hides_.push_back(d.placement);
     }
+    // Clear before sampling so paired volumes on the same channel OR together.
+    // Returning through them after the sabotage produces a fresh edge.
+    for (const auto& trigger : triggers_)
+        if (trigger.momentary) channels_.set(int(trigger.out_channel), false);
     // ---- touch triggers ----
     for (TriggerObject& t : triggers_) {
         if (t.gate_channel != 0 && !channels_.on(int(t.gate_channel))) continue;
@@ -1833,7 +1930,8 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
         bool player_touch = (t.touch_mask & 8) != 0 &&
             (mesh_trigger && has_capsule ? touched_meshes[t.placement] : touching(t.placement, true));
         if (!player_touch && (t.touch_mask & 8) != 0 &&
-            (t.type == 2 || level_id_ == 0x0700004a || level_id_ == 0x07000014) && mesh_trigger) {
+            (t.type == 2 || level_id_ == 0x0700004a || level_id_ == kCountdownBase ||
+             level_id_ == kDeltaSector || level_id_ == kOmegaSector) && mesh_trigger) {
             // A capsule wholly inside a touch volume may miss every boundary triangle.
             player_touch = std::any_of(touchers.begin(), touchers.end(), [&](const Toucher& actor) {
                 return actor.is_player && inside_volume(actor);
@@ -1878,10 +1976,7 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
             const bool ss = t.value != 0 || t.rate != 0;
             bool out = touch;
             if (ss && t.value != 0 && channels_.on(int(t.value))) out = true;
-            // Bond crosses this plate on the way in, then again on the way out.
-            // The sequenced mux needs a fresh edge after the power feeds are cut.
-            const bool return_plate = level_id_ == kCountdownBase && t.out_channel == kReturnToCorridor;
-            if (t.out_channel != 0 && (out || return_plate)) channels_.set(int(t.out_channel), out);
+            if (out && t.out_channel != 0) channels_.set(int(t.out_channel), true);
             if (ss && out && !was && t.rate != 0) {
                 const auto pp = placement_pos(t.placement);
                 sounds_.push_back({std::uint32_t(t.rate), pp, true});
@@ -1898,22 +1993,7 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
             const std::uint16_t cond = t.inputs[0];
             const bool signalled = channels_.on(cond);
             if (!signalled && (!touch || (cond != 0 && !trigger_meshes_[t.placement]))) break;
-            const std::uint16_t need = t.out_channel;  // editor param 1 (blocker A)
-            if (need != 0 && !channels_.on(int(need))) {
-                texts_.push_back({0x02000021, 180, 1});  // "you can't leave yet"
-                t.cooldown = 90;
-                break;
-            }
-            if (signalled) {
-                const std::uint16_t done = t.inputs[2];  // editor param 4 (D)
-                exit_channel_ = done;
-                if (done != 0) channels_.set(int(done), true);
-            } else {
-                const std::uint16_t out = t.inputs[1];  // editor param 3 (C)
-                exit_channel_ = out;
-                if (out != 0) channels_.set(int(out), true);
-            }
-            load_level_ = t.level_id;
+            if (!activate_load_level(t, signalled)) t.cooldown = 90;
             break;
         }
         case 13:  // MoviePlayer: touch or gate edge plays the script
@@ -1957,6 +2037,8 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
             }
             break;
         case 4: {  // Trigger_MultiplexSIn: all on, each input may precede its predecessor by at most four ticks.
+            if (level_id_ == kCountdownBase && (m.out_channel == kRookScene || m.out_channel == kRookApproach) &&
+                channels_.on(int(m.out_channel))) break;  // one-shot encounter stages, including hatch Action
             bool ordered = m.inputs[0] != 0;
             std::uint64_t previous = 0;
             for (const std::uint16_t ch : m.inputs) {
@@ -2325,26 +2407,59 @@ void SpObjects::tick_damage(const std::vector<Toucher>& touchers, const WeaponEv
     }
     // Hurt volumes and mines.
     for (Volume& v : volumes_) {
-        if (v.kind == 254 && v.spent) continue;
+        if (v.kind == 254 && v.spent) {
+            hides_.push_back(v.placement);
+            continue;
+        }
         if (v.gate_channel != 0 && !channels_.on(int(v.gate_channel))) continue;
         const auto pp = placement_pos(v.placement);
+        const auto detonate = [&](int attacker) {
+            v.spent = true;
+            hides_.push_back(v.placement);
+            if (mine_targets_) mine_targets_->set_model_enabled(v.placement, false);
+            if (weapons) {
+                // Use the shared blast visual, sound and chain reaction.
+                WeaponDef def = weapons->table().weapon(55);
+                def.blast_radius = v.radius;
+                def.damage = v.damage;
+                weapons->explode_at(pp, def, attacker, 1.0f, v.script);
+            }
+        };
+        if (v.kind == 254 && v.uses_trigger_mesh && weapons) {
+            const auto shot = std::ranges::find_if(weapon_events.impacts, [&](const ImpactEvent& hit) {
+                return hit.placement == v.placement && !hit.on_body &&
+                    hit.weapon > 0 && hit.weapon < WeaponTable::kWeaponCount &&
+                    weapons->table().weapon(hit.weapon).damage > 0.0f;
+            });
+            if (shot != weapon_events.impacts.end()) {
+                detonate(shot->shooter);
+                continue;
+            }
+            if (std::ranges::any_of(weapon_events.explosions, [&](const ExplosionEvent& e) {
+                    return dist2(e.position, pp) < e.radius * e.radius;
+                })) {
+                detonate(-1);
+                continue;
+            }
+        }
         for (const Toucher& t : touchers) {
             if (!t.is_player || t.slot < 0) continue;
-            if (dist2(pp, t.pos) > v.radius * v.radius) continue;
-            if (v.kind == 254) {  // mine: one blast through the shared path, then gone
-                // `Mine_Update` ~ `Explode_Create`: authored radius/damage with falloff,
-                // shake, boom and chain-detonation; Remote Mine row for the sound flag and
-                // kill credit, world attacker (an environment kill in MP).
-                v.spent = true;
-                hides_.push_back(v.placement);
-                if (weapons) {
-                    WeaponDef def = weapons->table().weapon(55);
-                    def.blast_radius = v.radius;
-                    def.damage = v.damage;
-                    weapons->explode_at(pp, def, -1, 1.0f, v.script);
-                } else if (hurt) {
-                    hurt(t.slot, v.damage, DamageType::Bullet, pp);
+            if (v.uses_trigger_mesh) {
+                if (t.capsule && trigger_meshes_[v.placement]) {
+                    auto capsule = *t.capsule;
+                    capsule.hit = hitflag::kNoPushOut;
+                    const auto hits = trigger_volumes_.cylinder(capsule).hits;
+                    if (std::ranges::none_of(hits, [&](const auto& hit) { return hit.placement == v.placement; }))
+                        continue;
+                } else if (!touch_test(v.placement, t)) {
+                    continue;
                 }
+            } else if (dist2(pp, t.pos) > v.radius * v.radius) {
+                continue;
+            }
+            if (v.kind == 254) {  // mine: one blast through the shared path, then gone
+                detonate(-1);
+                if (!weapons && hurt) hurt(t.slot, v.damage, DamageType::Bullet, pp);
                 break;  // one blast per mine (`Mine_Update` dies with obj+254 |= 1)
             } else {  // hurt volume: damage per tick while inside
                 if (!hurt) continue;

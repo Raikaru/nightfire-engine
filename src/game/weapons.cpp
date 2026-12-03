@@ -894,7 +894,7 @@ void WeaponSystem::weapon_firing(int slot, PlayerWeapons& p, World& world, Frame
         if (held && (p.anim_state == WeaponAnim::Idle || p.anim_state == WeaponAnim::Firing)) {
             const Player& player = *world.player(slot);
             const Vec3 from = player.eye();
-            const Vec3 end = from + view_forward(player.yaw, player.view_pitch()) * d.range;
+            const Vec3 end = from + player.view_direction() * d.range;
             const auto hit = trace_segment(world, from, end, slot, collect_victims(world));
             events_.decryptor_uses.push_back({from, hit.world || hit.victim >= 0 ? hit.point : end, d.id});
         }
@@ -975,8 +975,10 @@ Vec3 WeaponSystem::aim_direction(int slot, const World& world) const {
     const PlayerWeapons* p = state(slot);
     // Player_GetAimingPoint: while hip-firing with a lock, the shot follows the auto-aim cursor
     // (Check_AutoAim steers BLData+288/+292, lock_yaw/lock_pitch here); aiming or unlocked = body forward.
-    if (!p || p->aim || p->lock_victim < 0) return view_forward(pl->yaw, pl->view_pitch());
-    return view_forward(pl->yaw + p->lock_yaw, pl->view_pitch() + p->lock_pitch);
+    // In zero gravity the view comes from the full body rotation. The scalar yaw
+    // tracks turns about the body's up axis and can differ greatly from the view heading.
+    if (!p || p->aim || p->lock_victim < 0) return pl->view_direction();
+    return view_forward(pl->view_yaw() + p->lock_yaw, pl->view_pitch() + p->lock_pitch);
 }
 
 void WeaponSystem::update_autoaim(int slot, PlayerWeapons& p, World& world) {
@@ -1002,7 +1004,7 @@ void WeaponSystem::update_autoaim(int slot, PlayerWeapons& p, World& world) {
     else if (tuning_.difficulty == 3 || tuning_.difficulty == 4) diff_mul = autoaim_.hard;
     if (grapple) diff_mul = 1.0f;
     const Vec3 eye = pl->eye();
-    const float yaw = pl->yaw, pitch = pl->view_pitch();
+    const float yaw = pl->view_yaw(), pitch = pl->view_pitch();
     float best = autoaim_.range;   // Check_AutoAim scans under the range; nearer wins, ties re-tested
     int best_id = -1;
     float best_yaw = 0, best_pitch = 0;
@@ -1056,7 +1058,7 @@ void WeaponSystem::update_target(int slot, PlayerWeapons& p, World& world) {
     Player* pl = world.player(slot);
     if (!pl || !pl->alive()) return;
     const Vec3 head = pl->eye();
-    const Vec3 fwd = view_forward(pl->yaw, pl->view_pitch());
+    const Vec3 fwd = pl->view_direction();
     const SegmentHit hit = trace_segment(world, head, head + fwd * 50.0f, slot, collect_victims(world));
     if (hit.victim < 0) return;
     // Enemy gate (MP_areObjectsOnSameTeam / hostile flag). The original also consults friendly fire and
@@ -1077,14 +1079,14 @@ void WeaponSystem::init_bullet(int slot, PlayerWeapons& p, World& world) {
     if (d.id == 88 && tuning_.mode == GameMode::SinglePlayer) {
         // PCQWorm_Update reacts to this gadget only. Use its stock two-metre range and clip
         // the interaction to the nearest wall, moving object, or character.
-        const Vec3 end = head + view_forward(pl->yaw, pl->view_pitch()) * d.range;
+        const Vec3 end = head + pl->view_direction() * d.range;
         const auto hit = trace_segment(world, head, end, slot, collect_victims(world));
         events_.q_worm_uses.push_back({head, hit.world || hit.victim >= 0 ? hit.point : end});
         return;
     }
     // The watch follows the reticle when cutting small targets and ignores combat auto-aim.
     const bool cutting_beam = (d.flags2 & wf2::kLaserBeam) != 0;
-    const Vec3 fwd = cutting_beam ? view_forward(pl->yaw, pl->view_pitch()) : aim_direction(slot, world);
+    const Vec3 fwd = cutting_beam ? pl->view_direction() : aim_direction(slot, world);
     const float reach = 1000.0f;
     Vec3 origin = head;
     // Launcher midpoint (Player_WeaponInitBullet): haveModel starts as def+220 != 0 and is cleared for base
@@ -1094,8 +1096,9 @@ void WeaponSystem::init_bullet(int slot, PlayerWeapons& p, World& world) {
                           d.base != 1 && d.base != 82 && d.base != 84 && d.base != 88 && d.base != 89 &&
                           d.base != 91;
     if (launcher && !cutting_beam) {   // midpoint of the head and the gun bone
-        const Vec3 left = {std::cos(pl->yaw), 0.0f, -std::sin(pl->yaw)};
-        origin = head + fwd * 0.5f + left * -0.1f + Vec3{0, -0.15f, 0};
+        const auto axes = pl->view_axes();
+        const Vec3 up = pl->matrix_driven() ? axes[1] : Vec3{0, 1, 0};
+        origin = head + fwd * 0.5f - axes[0] * 0.1f - up * 0.15f;
     }
     // Taser gate (ids 74/76): the ray must strike a combatant within range or the shot never spawns: the
     // round is refunded (clamped to the clip) instead of leaking a projectile into the air. Valid shots
@@ -1110,7 +1113,18 @@ void WeaponSystem::init_bullet(int slot, PlayerWeapons& p, World& world) {
     }
     // Player_GetAimingPoint: the crosshair point (world hit, else far along the view axis).
     Vec3 aim = head + fwd * reach;
-    if (auto h = world.collision().ray(head, aim, pick::kIgnoreGhost | pick::kIgnoreMaterial10)) aim = h->point;
+    constexpr unsigned aim_mask = pick::kIgnoreGhost | pick::kIgnoreMaterial10;
+    if (auto h = world.collision().ray(head, aim, aim_mask)) aim = h->point;
+    if (launcher && pl->matrix_driven()) {
+        if (const auto* moving = world.objects().moving_meshes()) {
+            if (auto h = moving->ray(head, aim, pick::kIgnoreGhost)) aim = h->point;
+        }
+    }
+    // Converge the muzzle on small mission targets that are under the reticle.
+    if (mission_targets_) {
+        if (auto h = mission_targets_->ray(head, aim, aim_mask)) aim = h->point;
+    }
+    if (launcher && pl->matrix_driven() && dot(aim - origin, fwd) <= 0.0f) origin = head;
     Shooter s;
     s.id = slot;
     s.origin = origin;
