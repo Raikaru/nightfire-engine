@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <string>
 
 namespace nf {
 
@@ -10,5 +11,10 @@ namespace nf {
 // models and parses the camera/attribute text files. Prints a per-archive summary and returns the number of
 // failures (0 = everything decoded). Skipped with a note when the gamedir has no DRIVING directory.
 std::size_t validate_driving(const std::filesystem::path& gamedir);
+
+// Prints a driving mission's script as stored in its track file: every trigger, rule and event list, with
+// event ids resolved to class names (driving/event_names.hpp) and `sr` references resolved to their names.
+// `level` is a command-line level name (alps, paris, ...). Returns 0 on success.
+int dump_driving_script(const std::filesystem::path& gamedir, const std::string& level);
 
 }  // namespace nf

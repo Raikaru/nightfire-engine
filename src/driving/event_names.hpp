@@ -1,0 +1,265 @@
+#pragma once
+
+#include <iterator>
+#include <string_view>
+
+namespace nf::driving {
+
+// Event ids of the driving game's registry (RegisterEvent: constructor callbacks at DRIVING.ELF 0x36fda0,
+// reference-resolve callbacks at 0x32bc20, 285 slots each). The name of an id is the class its constructor
+// callback builds, read from that class's run-time type information in the shipped executable.
+constexpr std::string_view event_name(unsigned id) {
+    switch (id) {
+    case 1: return "EAIUpdate";
+    case 2: return "EAudioUpdate";
+    case 4: return "ERenderFrame";
+    case 5: return "ESimFrameUpdate";
+    case 6: return "ESimEndFrame";
+    case 8: return "ECameraUpdate";
+    case 9: return "EPlayEffect";
+    case 10: return "EFireWeapon";
+    case 11: return "EHideInstance";
+    case 12: return "EShowInstance";
+    case 13: return "ERandomExplosion";
+    case 16: return "EAnimUpdate";
+    case 17: return "EPlayActorEffect";
+    case 19: return "EEndMission";
+    case 20: return "EStreamEvent";
+    case 22: return "EStartMission";
+    case 23: return "EHideInstanceStatic";
+    case 24: return "EShowInstanceStatic";
+    case 25: return "EPowerUp";
+    case 26: return "ESpawnSimplePhysics";
+    case 27: return "ESpawnSmackable";
+    case 28: return "ESpawnTraffic";
+    case 29: return "EFESimFrameUpdate";
+    case 31: return "EMuzzleFlash";
+    case 32: return "EKillObject";
+    case 33: return "ESpawnExplosion";
+    case 35: return "EWakeupSmackable";
+    case 36: return "EPlaySystemAnim";
+    case 38: return "ESetAFXMode";
+    case 39: return "EActorMuzzleFlash";
+    case 40: return "ECallStage";
+    case 41: return "EChangeStage";
+    case 42: return "EControlToCPU";
+    case 43: return "EControlToPlayer";
+    case 44: return "EDisplayText";
+    case 45: return "EPlayerLose";
+    case 46: return "EPlayerWin";
+    case 47: return "ESetTimer";
+    case 48: return "EStartTimer";
+    case 49: return "EStopTimer";
+    case 53: return "EDisableTrigger";
+    case 54: return "EEnableTrigger";
+    case 55: return "EAutoDrive";
+    case 56: return "EPowerUpAmmo";
+    case 57: return "EPowerUpBraking";
+    case 58: return "EPowerUpHealth";
+    case 59: return "EPowerUpInvulnerable";
+    case 60: return "EPowerUpMultiDamage";
+    case 61: return "EPowerUpTopSpeed";
+    case 62: return "EPowerUpTimer";
+    case 63: return "EPlayCameraAnim";
+    case 65: return "EAICommand";
+    case 66: return "EActivateAIElement";
+    case 67: return "EDeactivateAIElement";
+    case 68: return "EEndCameraAnim";
+    case 69: return "ESetObjective";
+    case 70: return "EPause";
+    case 72: return "EExit";
+    case 73: return "ERestart";
+    case 74: return "EResume";
+    case 75: return "EExit";
+    case 76: return "ESetAutoDriveCamOff";
+    case 77: return "ESetAutoDriveCamOn";
+    case 78: return "ESetVideo";
+    case 79: return "ESetVideo";
+    case 81: return "EScheduleEvent";
+    case 82: return "EFireEventList";
+    case 96: return "ESapphirePole";
+    case 97: return "EPlayCarCameraAnim";
+    case 98: return "EResetPlayerCar";
+    case 99: return "ESpawnDramaticSmackable";
+    case 100: return "EFailMissionObjective";
+    case 101: return "EPassMissionObjective";
+    case 103: return "ELetterBoxOff";
+    case 104: return "ELetterBoxOn";
+    case 105: return "ELetterBoxOff";
+    case 106: return "ELetterBoxOff";
+    case 107: return "EPlayPOVDeath";
+    case 108: return "EAutoDriveSpeedChange";
+    case 109: return "ESetWaypoint";
+    case 110: return "EPathSetThrottleStatic";
+    case 111: return "EPathSetThrottleDynamic";
+    case 112: return "ESetSimRate";
+    case 113: return "EPathSetAccelerationDynamic";
+    case 114: return "EPathSetAccelerationStatic";
+    case 115: return "EPathSetDesiredThrottleDynamic";
+    case 116: return "EPathSetDesiredThrottleStatic";
+    case 117: return "EPathSetAccelDelayDynamic";
+    case 118: return "EPathSetAccelDelayStatic";
+    case 119: return "EPathSetAccelDelayDynamic";
+    case 120: return "EChangeMaxTraffic";
+    case 121: return "EKickObject";
+    case 122: return "EKickObject";
+    case 123: return "EHitWindow";
+    case 125: return "ETwoWheelsOff";
+    case 126: return "ETwoWheelsOn";
+    case 127: return "ECall911";
+    case 128: return "EStartEffect";
+    case 129: return "EStopEffect";
+    case 130: return "ESetCollisionGeometry";
+    case 131: return "EAddScoreAction";
+    case 132: return "EAddScoreObjective";
+    case 133: return "EAddScoreAction";
+    case 134: return "EPlaySound";
+    case 135: return "EInfraRedOff";
+    case 136: return "EInfraRedOn";
+    case 137: return "EInfraRedOff";
+    case 138: return "EPowerUpShield";
+    case 139: return "EInfraRedOff";
+    case 140: return "EResetPlayerCarPos";
+    case 141: return "ESpawnForceEffect";
+    case 142: return "EPathSetRunningDynamic";
+    case 143: return "EPathSetRunningStatic";
+    case 144: return "EAIElementFireOff";
+    case 145: return "EAIElementFireOn";
+    case 148: return "ESpawnSentry";
+    case 149: return "EDisablePowerUp";
+    case 150: return "EEnablePowerUp";
+    case 151: return "ESpawnSentry";
+    case 152: return "EPathSetTimeDynamic";
+    case 153: return "EPathSetTimeStatic";
+    case 154: return "ESpawnExplosionStatic";
+    case 155: return "EAutoDriveSteering";
+    case 156: return "EAutoDriveSteering";
+    case 157: return "ESetRenderVariation";
+    case 158: return "ECinematicCamera";
+    case 159: return "EAIElementSetAccuracy";
+    case 160: return "EAIElementSetAccuracy";
+    case 161: return "EKillAIElement";
+    case 162: return "EDamagePlayer";
+    case 163: return "EKillAIElement";
+    case 164: return "EPlaySoundPos";
+    case 165: return "EPlaySoundPos";
+    case 166: return "EStopSoundPos";
+    case 167: return "EStopSoundPos";
+    case 168: return "ESetAreaBrightness";
+    case 169: return "ESetAreaBrightness";
+    case 170: return "EInflictDamage";
+    case 171: return "EFireTriggerSpeedCondition";
+    case 172: return "EFireTriggerSpeedCondition";
+    case 173: return "ESuppressEffect";
+    case 174: return "ESuppressEffect";
+    case 175: return "EStartTimedAction";
+    case 176: return "EStopTimedAction";
+    case 177: return "EStartTimedAction";
+    case 178: return "EAbortCinematic";
+    case 179: return "EMaybeActivateAIElement";
+    case 180: return "EDropMine";
+    case 181: return "ESentryMuzzleFlash";
+    case 182: return "ELavaHaze";
+    case 183: return "EShake";
+    case 184: return "E007Logo";
+    case 185: return "EIncMagicCounter";
+    case 186: return "EDisplayObjectiveText";
+    case 187: return "EKillSentry";
+    case 188: return "ESetVisualDamage";
+    case 189: return "EKickAIElement";
+    case 190: return "ESetJumpGravity";
+    case 191: return "EScaleFieldOfView";
+    case 192: return "ESetSpecialWeapon";
+    case 193: return "EButtonMsgOff";
+    case 194: return "EButtonMsgOn";
+    case 196: return "ENuclearBlast";
+    case 197: return "EBeginDownloadCode";
+    case 198: return "EAIElementSetCharParams";
+    case 199: return "EAIElementSetVehicleParams";
+    case 200: return "ESetMagicCounter";
+    case 201: return "ESetMagicCounterThreshold";
+    case 202: return "EControlToSpline";
+    case 203: return "EFireRandomTrigger";
+    case 204: return "EPlayCameraSpline";
+    case 207: return "EChangeCarCameraView";
+    case 209: return "ESetNextAISpline";
+    case 210: return "EScaleFog";
+    case 212: return "EClearBitMagicCounter";
+    case 213: return "EClearProgrammerEvent";
+    case 214: return "ESetBitMagicCounter";
+    case 215: return "EPathChangeThrottleStatic";
+    case 216: return "EPathMultiplyThrottleStatic";
+    case 217: return "EPathChangeThrottleDynamic";
+    case 218: return "EPathMultiplyThrottleDynamic";
+    case 219: return "EEndCarStop";
+    case 220: return "EForceCarStop";
+    case 221: return "ESetSubRollDirection";
+    case 222: return "Event";
+    case 223: return "EInsertObjective";
+    case 224: return "EPassObjective";
+    case 225: return "EObjectiveAdd";
+    case 226: return "EObjectiveFail";
+    case 227: return "EObjectiveInsert";
+    case 228: return "EObjectivePass";
+    case 229: return "EObjectiveSetCurrent";
+    case 230: return "EObjectiveSetIncomplete";
+    case 231: return "EObjectiveDisplayText";
+    case 232: return "ESetRecSpeedOffset";
+    case 233: return "ESetAutoDriveCamOffMovie";
+    case 234: return "ESetAutoDriveCamOnMovie";
+    case 235: return "ESetMissionMessage";
+    case 239: return "EEndControlToSpline";
+    case 240: return "ECustomTransition";
+    case 241: return "ESetAudioMix";
+    case 242: return "ECameraLockOn";
+    case 244: return "ERevertAudioMix";
+    case 245: return "ESetAvoidZone";
+    case 246: return "ECameraZoom";
+    case 247: return "ERollSub";
+    case 248: return "EGadgetOff";
+    case 249: return "EGadgetOn";
+    case 250: return "EPlayGiottoEffect";
+    case 251: return "ECameraShake";
+    case 252: return "ESwitchEffectOff";
+    case 253: return "ESwitchEffectOn";
+    case 254: return "ESetTerrain";
+    case 255: return "ESetCreakLevel";
+    case 256: return "ESetFrameAnimationTime";
+    case 257: return "ESetCullDistanceFactor";
+    case 258: return "ESetNextPath";
+    case 259: return "ESetSubtitle";
+    case 260: return "ETimerDrawOff";
+    case 261: return "ETimerDrawOn";
+    case 263: return "EForceNearPedRespawn";
+    case 264: return "EAIElementSetWakeRange";
+    case 265: return "ETargetBeaconOnOff";
+    case 266: return "EResetAudioMix";
+    case 267: return "EProfileMissionSection";
+    case 268: return "EPlayerSetImmunity";
+    case 269: return "EUnloadWeapon";
+    case 270: return "EPathSFX";
+    case 271: return "EPathSFXUpdate";
+    case 272: return "ESwitchStingerChannel";
+    case 273: return "EReleaseStream";
+    case 275: return "EAwardHitToPlayer";
+    case 276: return "EAwardKillToPlayer";
+    case 277: return "EAIElementSetNonScoreable";
+    case 278: return "EBashCarAlongObjectAxis";
+    case 279: return "ESetReflectiveObject";
+    case 281: return "ESetRecordedGameTime";
+    default: return {};
+    }
+}
+
+// Rule types of SMissionRule::Instantiate (DRIVING.ELF 0x209390, jump table 0x3979a0): the first word of a
+// `Rule` record selects the condition class that decides when the rule's event list runs.
+constexpr std::string_view rule_name(unsigned type) {
+    constexpr std::string_view names[] = {
+        "SRuleAlways", "SRuleAmmo", "SRuleDamage", "SRuleDeath", "SRuleHealth", "SRulePIP", "SRuleProg",
+        "SRuleRange", "SRuleSpeed", "SRuleTimer", "SRuleProperty", "SRuleCollision", "SRulePlayerDir",
+        "SRuleDifficulty", "SRuleProgCounter",
+    };
+    return type < std::size(names) ? names[type] : std::string_view{};
+}
+
+}  // namespace nf::driving

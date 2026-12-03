@@ -25,7 +25,7 @@ rule/event classes. Parsed structurally by `src/driving/mission_data.cpp`
 | `ps` | 32 B | Opaque ped-spawn data (stride-32 records; MIS01's first slots are zeros, other tracks carry small nonzero headers like `01 ff`). Validated structurally only. |
 | `pt` | count=2 | Patrol/ped paths (19/26/14/44/13/32/35/14 records). |
 | `wn` | variable | `AICharacterEnemyWindow` sniper spots (94/101/81/114/96/47/14/81; counted only). |
-| `el` | (group 495) | Mission elements: `{u16,'el'}`-addressable event instances with `{u16,'sr'}` links to game objects. The `E*` event factory (id → class) is not reversed; `Mission` implements trigger/objective semantics functionally (below). |
+| `el` | (group 495) | Mission elements: `{u16,'el'}`-addressable event instances with `{u16,'sr'}` links to game objects. The `E*` event ids are decoded in `src/driving/event_names.hpp` (see `docs/status.md`) and `nfdump drive-script <level>` prints each list; `Mission` still implements trigger/objective semantics functionally (below), not by running the events. |
 | `sr` | (group 495) | Namespace strings resolving every `{u16,'sr'}` link. |
 | `el` (cont.) | | `chain_from()` (dead-end jump ≤150 m) is only a fallback; routing uses `walk_from()`. |
 

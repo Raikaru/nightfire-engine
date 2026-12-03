@@ -142,6 +142,74 @@ hand now supports the crossbow in that frame.
 Input script note: `--inputs` lines are `<tick> <hex pad word> rx ry lx ly`; the word is active-high,
 `0008` is fire. Emptying the clip is the easy way to force a reload headlessly.
 
+## Driving missions: how the original runs them (2026-12-03, survey only)
+
+The driving game is data-driven. `DRIVING/DRIVING.SYM` (585 KB, dated 2002-10-14) lists about 12,700
+C++ symbols including `SMissionManager` (92 methods), `SMissionRule`, `WTriggerManager`, `WTrigger`,
+`EventManager`, `RegisterEvent` (an event id to name and constructor registry: `fgEventName`,
+`fgMakeEventCallbacks`) and 223 event classes (`ESpawnVehicle`, `EObjectivePass`, `EFireEventList`,
+`EControlToSpline`, `EHideInstance`, `EPlayCameraSpline`, ...), plus the AI character state machines
+(`AICharacterEnemySnow::DoArming/DoAiming/DoFiring/...`).
+
+The port parses the mission records (`MSet`, `AIEl`, `AISp`, triggers, rules, `el`, `sr`) but, in the
+words of `docs/driving-missions.md`, "the `E*` event factory (id -> class) is not reversed; `Mission`
+implements trigger/objective semantics functionally". Alpine Escape is `src/driving/alpine_escape.cpp`
+(1,181 lines) with 19 hardcoded map instance numbers and world positions and about 134 mission-specific
+references in `mission.cpp` and `session_drive.cpp`.
+
+The symbol file's addresses do not match the shipped `DRIVING.ELF`: it is from a larger development
+build (code up to about `0x383c80`; the shipped code ends near `0x32b000`). Matching the two function
+lists by order and size places about 5,500 of 9,600 names, but a size match alone is not proof: it put
+`RegisterEvent::ResolveEvent` on a maths routine. Treat a size-aligned address as a hint and confirm it.
+
+What does give certain names is run-time type information, which the shipped executable keeps. Each
+class has a name string (`14EFireEventList`), a type-info function that loads it, and a vtable whose
+second word points at that function. 391 class names and 365 vtables were recovered this way.
+
+### Event registry (decoded)
+
+- `RegisterEvent::LookupEvent` is at `0x1757b8` and returns `table[id]` from `0x36fda0`: 285 constructor
+  callbacks. `RegisterEvent::ResolveEvent` is at `0x1757d8`, table `0x32bc20`: 285 callbacks that turn an
+  event's `sr` references into pointers. The debug name table is stripped from the shipped build.
+- Each constructor callback builds one event class, identified by the vtable it installs. All 237
+  registered ids are named in `src/driving/event_names.hpp` (11 `EHideInstance`, 19 `EEndMission`,
+  32 `EKillObject`, 46 `EPlayerWin`, 65 `EAICommand`, 66 `EActivateAIElement`, 202 `EControlToSpline`,
+  204 `EPlayCameraSpline`, ...).
+- The port had treated 0xcc (204) as a player placement; it is `EPlayCameraSpline`. 0xca (202) is
+  `EControlToSpline`.
+
+### Rule types (decoded)
+
+`SMissionRule::Instantiate` is at `0x209390` with a jump table at `0x3979a0`. The first word of a `Rule`
+record selects the condition class: 0 Always, 1 Ammo, 2 Damage, 3 Death, 4 Health, 5 PIP, 6 Prog,
+7 Range, 8 Speed, 9 Timer, 10 Property, 11 Collision, 12 PlayerDir, 13 Difficulty, 14 ProgCounter. The
+constructors are at `0x209d60` .. `0x20aec8`; what each reads from the record is not decoded yet.
+
+### Script dump
+
+`nfdump <gamedir> drive-script <level>` prints a mission's triggers, rules and event lists with event
+and rule names and `sr` references resolved. Counts, with no unregistered event id on any mission:
+
+| Level | Triggers | Rules | Event lists |
+|---|---|---|---|
+| paris | 754 | 114 | 868 |
+| alps (Alpine Escape) | 297 | 101 | 398 |
+| alps2 | 324 | 80 | 404 |
+| underwater | 226 | 176 | 402 |
+| jungle1 | 128 | 49 | 177 |
+| jungle2 | 128 | 26 | 154 |
+| jungle3 | 23 | 31 | 54 |
+| race | 232 | 14 | 246 |
+
+Alpine Escape uses 60 event types. The most frequent: `EActivateAIElement` 59, `EPlaySystemAnim` 54,
+`EKillAIElement` 49, `EAutoDriveSpeedChange` 47, `EWakeupSmackable` 46, `ESpawnExplosionStatic` 38,
+`EAICommand` 36, `EAIElementFireOff` 35, `EPlaySoundPos` 29, `EDeactivateAIElement` 27. 62 of its 101
+rules are timers.
+
+Not done: the argument layout of each event (the dump prints raw words, guessing float or integer), the
+fields each rule class reads, trigger flag bits, and an interpreter that runs any of it. One oddity:
+`el#307` on alps reports zero events although a timer rule points at it.
+
 ## Done, but simplified or inferred
 
 - **Fuse boxes outside Countdown.** The original (`FuseBox_Create` `0x1b0448`, `FuseBox_Update`
