@@ -352,6 +352,7 @@ struct Args {
     int logic_hz = 60;
     std::string shot;
     int lighting = -1;
+    std::string debug;   // --debug mission,collision,markers,kill=N
     std::string inputs;
     std::string press;
     std::optional<std::uint32_t> first_page;  // start on a menu page, skipping title/movie navigation
@@ -462,6 +463,7 @@ bool parse_args(int argc, char** argv, Args& a) {
             if (mode != "original" && mode != "enhanced") throw std::runtime_error("--lighting must be original or enhanced");
             a.lighting = mode == "enhanced";
         }
+        else if (v == "--debug") need(a.debug);
         else if (v == "--inputs") need(a.inputs);
         else if (v == "--press") need(a.press);
         else if (v == "--page" && i + 1 < argc)
@@ -556,7 +558,7 @@ std::vector<nf::net::MatchConfig> make_host_rotation(const AppContext& ctx, cons
 void usage(const char* prog) {
     std::fprintf(stderr,
                  "usage: %s [<gamedir>] [--mission level.bin [--difficulty 0|1|2] [--channel CH=VAL]] [--mp MAP_OPTS] "
-                 "[--drive name [--car name]] [--movie hexid] [--logic-hz 30|60] [--lighting original|enhanced] [--frames N] [--shot out.bmp] "
+                 "[--drive name [--car name]] [--movie hexid] [--logic-hz 30|60] [--lighting original|enhanced] [--debug LIST] [--frames N] [--shot out.bmp] "
                  "[--inputs file] [--press a,b,...] [--page 0x40000002] [--size WIDTHxHEIGHT] [--mute] [--give ID] "
                  "[--prompts ps|xbox|keyboard] [--virtual-pads xbox,ps,...] [--hold pad0:r1,...]\n"
                  "[--local-players 1..4] [--net-sim-loss 0..100] [--net-sim-latency ms] [--net-sim-jitter] joins a network server.\n"
@@ -565,6 +567,9 @@ void usage(const char* prog) {
                  "  --online-master IPv4[:port] adds the registry to that join screen; --listen-port and "
                  "--host-time-limit configure a listen host.\n"
                  "  --mp options: nfgame set (--mode/--players/--bots/--frag-limit/--time-limit/--weapons/...).\n"
+                 "  --debug mission,collision,markers,kill=N: start with the F7 / F8 / F9 overlays on; kill=N kills the\n"
+                 "    NPCs within 40 m at logic tick N. In a mission F9 shows lights, start points, NPC and pickup\n"
+                 "    placements; F10 kills the NPC under the crosshair.\n"
                  "  --give ID: debug equip (scoped-capture hook): give + select the weapon at session start.\n"
                  "  --checkpoint truck|library|safe|gondola: start an Exchange debug checkpoint.\n"
                  "  --checkpoint mayhew-escort|mayhew-computer|geishas|pond|dragon-safe|servants|assassin: start a Double Cross debug checkpoint.\n"
@@ -606,6 +611,16 @@ int run(int argc, char** argv) {
     }
     cfg.logic_hz = args.logic_hz;
     cfg.lighting_override = args.lighting;
+    for (std::string_view rest = args.debug; !rest.empty();) {
+        const auto comma = rest.find(',');
+        const std::string_view token = rest.substr(0, comma);
+        rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+        if (token == "mission") cfg.sp_debug_mission = true;
+        else if (token == "collision") cfg.sp_debug_collision = true;
+        else if (token == "markers") cfg.sp_debug_markers = true;
+        else if (token.starts_with("kill=")) cfg.sp_debug_kill_tick = std::atol(std::string(token.substr(5)).c_str());
+        else throw std::runtime_error("--debug takes mission, collision, markers, kill=N");
+    }
     if (args.password.size() > nf::net::kMaxPasswordBytes)
         throw std::runtime_error("--password is limited to 64 bytes");
     if (args.browse_lan || args.browse_master || !args.direct_lookup.empty()) {
@@ -783,6 +798,7 @@ int run(int argc, char** argv) {
             char bin[16];
             std::snprintf(bin, sizeof(bin), "%08x.bin", r.next_level);
             launch = SpLaunch{bin, launch.difficulty, {}, -1, r.inventory, r.entry_channel, r.bond_count};
+            launch.carried_channels = r.carried_channels;
             launch.stats = r.stats;
             launch.play_frames = r.play_frames;
             launch.section_load = r.section_load;
@@ -869,6 +885,7 @@ int run(int argc, char** argv) {
     std::uint32_t pending_level = 0;  // nonzero: skip the frontend and launch this sp_level id
     MissionSystem::Inventory pending_inventory;
     std::uint16_t pending_entry = 0;
+    std::optional<MissionSystem::ChannelTable> pending_channels;
     std::uint32_t pending_bond_count = 0;
     int pending_difficulty = cfg.difficulty + 1;
     PlrStats pending_stats;
@@ -882,6 +899,7 @@ int run(int argc, char** argv) {
             pending_level = r.next_level;
             pending_inventory = r.inventory;
             pending_entry = r.entry_channel;
+            pending_channels = r.carried_channels;
             pending_bond_count = r.bond_count;
             pending_stats = r.stats;
             pending_play_frames = r.play_frames;
@@ -1154,6 +1172,7 @@ int run(int argc, char** argv) {
         launch.stats = std::exchange(pending_stats, {});
         launch.play_frames = std::exchange(pending_play_frames, 0);
         launch.section_load = std::move(pending_section_load);
+        launch.carried_channels = std::exchange(pending_channels, std::nullopt);
         pending_inventory = {};
         pending_entry = 0;
         pending_bond_count = 0;

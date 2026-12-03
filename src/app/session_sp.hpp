@@ -37,6 +37,8 @@ struct SpLaunch {
     PlrStats stats{};
     std::uint64_t play_frames = 0;
     std::shared_ptr<SectionLoad> section_load{};
+    // Switch channels of the section just left (same mission); empty on a fresh start.
+    std::optional<MissionSystem::ChannelTable> carried_channels{};
 };
 
 std::optional<SpLaunch> checkpoint_launch(std::string_view key, int difficulty);
@@ -60,6 +62,8 @@ struct SpResult {
     PlrStats stats{};
     std::uint64_t play_frames = 0;
     std::shared_ptr<SectionLoad> section_load{};
+    // Switch channels of the section just left (same mission); empty on a fresh start.
+    std::optional<MissionSystem::ChannelTable> carried_channels{};
 };
 
 struct SpHeadless {

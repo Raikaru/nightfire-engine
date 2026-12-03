@@ -42,10 +42,15 @@ struct HeldWeapon {
 };
 // Third-person mesh and animated grip for the drone's current equipment.
 std::optional<HeldWeapon> held_weapon(const Drone& d);
+// The same pose for a given weapon row, whether or not the drone still holds it.
+std::optional<HeldWeapon> weapon_pose(const Drone& d, const WeaponDef& weapon);
 // Where bullets leave the drone (weapon datum, else the right hand height on the torso).
 Vec3 muzzle_position(const Drone& d);
 // DroneWeap_DropWeapon: selected weapon bone transformed to world space, or obj+0x30 if ray-blocked.
 Vec3 drop_position(const Drone& d, std::uint8_t bone);
+// World matrix the dropped pickup starts from (Pickup_CreateSimple takes the gun matrix): the held weapon's
+// pose when the skin has a grip for it, placed at drop_position.
+Mat4 drop_transform(const Drone& d, const WeaponDef& weapon);
 int drop_rounds(const WeaponDef& weapon);
 // Drone_ModBulletDamage: multiplier on the damage of this drone's bullets.
 float bullet_damage_scale(const Drone& d);

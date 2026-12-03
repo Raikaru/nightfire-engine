@@ -21,6 +21,12 @@ constexpr Vec3 kAlly{0.33f, 0.91f, 1.0f};
 constexpr Vec3 kNeutral{1.0f, 0.86f, 0.4f};
 constexpr ui::TextStyle kSmall{.font = 2, .drop_shadow = true, .scale_x = 0.82f, .scale_y = 0.82f};
 
+// Text colours are 0xRRGGBBAA with 0x80 as full scale.
+constexpr std::uint32_t text_color(const Vec3& c) {
+    const auto channel = [](float v) { return std::uint32_t(std::clamp(v, 0.0f, 1.0f) * 128.0f); };
+    return channel(c[0]) << 24 | channel(c[1]) << 16 | channel(c[2]) << 8 | 0x80u;
+}
+
 const char* state_name(MissionSystem::State state) {
     using enum MissionSystem::State;
     switch (state) {
@@ -98,8 +104,11 @@ void SpDebugOverlay::draw_collision(const drone::DroneSystem& drones, const Mat4
                             : d->side == drone::kSideFriend ? kAlly : kNeutral;
         capsule(volume.a, volume.b, volume.radius, color);
     }
-    if (lines_.empty()) return;
+    flush(view_projection);
+}
 
+void SpDebugOverlay::flush(const Mat4& view_projection) {
+    if (lines_.empty()) return;
     using namespace gl;
     if (!program_) {
         program_ = compile_program(R"(#version 330 core
@@ -137,6 +146,121 @@ void SpDebugOverlay::draw_collision(const drone::DroneSystem& drones, const Mat4
     glBindBuffer(GL_ARRAY_BUFFER, vbo_);
     glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(lines_.size() * sizeof(Vertex)), lines_.data(), GL_STREAM_DRAW);
     glDrawArrays(GL_LINES, 0, GLsizei(lines_.size()));
+}
+
+void SpDebugOverlay::draw_markers(std::span<const DebugMarker> markers, const Mat4& view_projection, const Vec3& eye) {
+    constexpr float pi = std::numbers::pi_v<float>;
+    constexpr float kLabelRange = 20.0f;
+    constexpr std::size_t kMaxLabels = 48;
+    lines_.clear();
+    labels_.clear();
+    const auto line = [&](const Vec3& from, const Vec3& to, const Vec3& color) {
+        lines_.push_back({from, color});
+        lines_.push_back({to, color});
+    };
+    for (const DebugMarker& m : markers) {
+        const Vec3& p = m.position;
+        switch (m.shape) {
+        case DebugMarker::Shape::Cross:
+            for (int axis = 0; axis < 3; ++axis) {
+                Vec3 arm{};
+                arm[std::size_t(axis)] = m.size;
+                line(p - arm, p + arm, m.color);
+            }
+            break;
+        case DebugMarker::Shape::Sphere: {
+            constexpr int sides = 24;
+            for (int plane = 0; plane < 3; ++plane) {
+                const std::size_t u = std::size_t(plane), v = std::size_t((plane + 1) % 3);
+                Vec3 previous = p;
+                previous[u] += m.size;
+                for (int i = 1; i <= sides; ++i) {
+                    const float t = float(i) * (2 * pi / sides);
+                    Vec3 next = p;
+                    next[u] += m.size * std::cos(t);
+                    next[v] += m.size * std::sin(t);
+                    line(previous, next, m.color);
+                    previous = next;
+                }
+            }
+            for (int axis = 0; axis < 3; ++axis) {   // the centre, visible when the sphere is larger than the view
+                Vec3 arm{};
+                arm[std::size_t(axis)] = 0.12f;
+                line(p - arm, p + arm, m.color);
+            }
+            break;
+        }
+        case DebugMarker::Shape::Post: {
+            const Vec3 foot = p - Vec3{0, m.size, 0};
+            const Vec3 ahead{std::sin(m.yaw), 0, std::cos(m.yaw)}, side{std::cos(m.yaw), 0, -std::sin(m.yaw)};
+            line(foot, p, m.color);
+            line(foot - side * 0.25f, foot + side * 0.25f, m.color);
+            const Vec3 tip = p + ahead * 0.6f;
+            line(p, tip, m.color);
+            line(tip, tip - ahead * 0.18f + side * 0.12f, m.color);
+            line(tip, tip - ahead * 0.18f - side * 0.12f, m.color);
+            break;
+        }
+        }
+        if (m.label.empty()) continue;
+        const float distance = length(p - eye);
+        if (distance > kLabelRange) continue;
+        const Mat4& vp = view_projection;
+        const float w = vp[3] * p[0] + vp[7] * p[1] + vp[11] * p[2] + vp[15];
+        if (w < 0.05f) continue;
+        const float x = (vp[0] * p[0] + vp[4] * p[1] + vp[8] * p[2] + vp[12]) / w;
+        const float y = (vp[1] * p[0] + vp[5] * p[1] + vp[9] * p[2] + vp[13]) / w;
+        if (std::abs(x) > 1.0f || std::abs(y) > 1.0f) continue;
+        labels_.push_back({x, y, distance, m.color, m.label});
+    }
+    std::sort(labels_.begin(), labels_.end(), [](const Label& a, const Label& b) { return a.distance < b.distance; });
+    // Nearest first; a label that would sit on top of a nearer one is dropped (its wireframe stays).
+    std::vector<Label> kept;
+    for (Label& label : labels_) {
+        if (kept.size() == kMaxLabels) break;
+        const float half_width = 0.012f * float(label.text.size());
+        if (std::none_of(kept.begin(), kept.end(), [&](const Label& other) {
+                return std::abs(other.y - label.y) < 0.055f &&
+                       std::abs(other.x - label.x) < half_width + 0.012f * float(other.text.size());
+            }))
+            kept.push_back(std::move(label));
+    }
+    labels_ = std::move(kept);
+    flush(view_projection);
+}
+
+void SpDebugOverlay::draw_marker_labels(ui::Renderer& ui, ui::TextRenderer& text) {
+    const float width = ui.canvas_width(), left = (ui::kScreenW - width) * 0.5f;
+    auto style = kSmall;
+    style.scale_x = style.scale_y = 0.7f;
+    style.align = ui::Align::Center;
+    // Farthest first, so nearer labels end up on top.
+    for (auto it = labels_.rbegin(); it != labels_.rend(); ++it) {
+        style.color = text_color(it->color);
+        const float x = left + (it->x * 0.5f + 0.5f) * width;
+        const float y = (0.5f - it->y * 0.5f) * ui::kScreenH - 6.0f;
+        text.draw(x, y, it->text, style);
+    }
+}
+
+void SpDebugOverlay::draw_marker_legend(ui::Renderer& ui, ui::TextRenderer& text, bool below_collision_legend) {
+    const std::pair<std::string_view, std::uint32_t> labels[] = {
+        {"F9  World markers", kSmall.color}, {"Map light", text_color(marker::kMapLight)},
+        {"Live light", text_color(marker::kLiveLight)}, {"Start", text_color(marker::kStart)},
+        {"NPC", text_color(marker::kNpc)}, {"Spawner", text_color(marker::kSpawner)},
+        {"Pickup", text_color(marker::kPickup)}, {"F10 kills the aimed-at NPC", kSmall.color},
+    };
+    constexpr float left = 16, gap = 10;
+    const float top = below_collision_legend ? 35.0f : 11.0f;
+    float width = 6;
+    for (const auto& [label, color] : labels) width += text.measure(label, kSmall).width + gap;
+    ui.fill({left, top, width, 22}, {7, 12, 17, 110});
+    float x = left + 8;
+    auto style = kSmall;
+    for (const auto& [label, color] : labels) {
+        style.color = color;
+        x += text.draw(x, top + 14, label, style).width + gap;
+    }
 }
 
 void SpDebugOverlay::draw_collision_legend(ui::Renderer& ui, ui::TextRenderer& text) {

@@ -19,18 +19,21 @@ namespace nf {
 
 namespace {
 constexpr std::uint32_t kShuttleBayLift = 0x060009e9;
-constexpr float kShuttleBayLiftLanding = 548.0f;
 constexpr std::size_t kShuttleBayLiftReplacementStream = 8;
 constexpr std::uint32_t kSpaceStation = 0x0700001b;
 constexpr std::uint32_t kSpaceCouplingCollider = 0x02000a41;
 constexpr float kSpaceCouplingOpen = 641;
-constexpr std::array<float, 3> kSpaceCouplingStops{650, 665, 680};
+constexpr std::size_t kSpaceCouplingHits = 3;   // each coupling script holds three times (event 3)
 }  // namespace
 
 MissionSystem::MissionSystem(Level& level, std::uint32_t level_id, const MissionEntry& entry, WeaponSystem& weapons,
-                             sp::SpSystem* sp)
+                             sp::SpSystem* sp, const ChannelTable* carried)
     : level_(level), level_id_(level_id), entry_(entry), weapons_(weapons), sp_(sp),
       objects_(std::make_unique<SpObjects>(level, level_id, channels_, sp ? sp->config().difficulty : 2)) {
+    // Channels of the earlier sections come first: Mission_Init leaves them alone and only presets
+    // this section's objectives over them.
+    if (carried)
+        for (int ch = 1; ch < 256; ++ch) channels_.set(ch, (*carried)[std::size_t(ch)] != 0);
     // `Mission_Init`: objectives start announced or waiting; channels preset from +13.
     for (const MissionObjective& o : entry_.objectives) {
         Objective obj;
@@ -117,6 +120,20 @@ MissionSystem::MissionSystem(Level& level, std::uint32_t level_id, const Mission
 
 MissionSystem::~MissionSystem() = default;
 
+MissionSystem::ChannelTable MissionSystem::channel_table() const {
+    ChannelTable table{};
+    for (int ch = 1; ch < 256; ++ch) table[std::size_t(ch)] = channels_.on(ch);
+    // Trigger_Update consumes the channel that fired the load, so it does not arrive set. Clearing it
+    // in the live table does not hold, because the drone layer's copy writes it back each tick.
+    table[objects_->consumed_exit_channel()] = 0;
+    return table;
+}
+
+void MissionSystem::set_section_handoffs(std::map<std::uint32_t, std::uint16_t> handoffs) {
+    section_handoffs_ = handoffs;
+    objects_->set_section_handoffs(std::move(handoffs));
+}
+
 void MissionSystem::drop_drone_weapon(drone::Drone& d) {
     const int id = std::exchange(d.weapon, 0);
     if (id <= 0 || id >= WeaponTable::kWeaponCount) return;
@@ -124,15 +141,8 @@ void MissionSystem::drop_drone_weapon(drone::Drone& d) {
     const WeaponDef& weapon = table.weapon(id);
     if (weapon.pickup_celglist == 0) return;
 
-    const Vec3 origin = drone::weap::drop_position(d, weapon.drop_bone);
-    auto floor = d.sys->collision().point_on_floor(origin, 1.0f);
-    if (moving_geometry_) {
-        const auto moving_floor = moving_geometry_->point_on_floor(origin, 1.0f);
-        if (moving_floor && (!floor || (*moving_floor)[1] > (*floor)[1])) floor = moving_floor;
-    }
-    const Vec3 pos = floor.value_or(origin);
-    Mat4 transform = identity();
-    std::copy(pos.begin(), pos.end(), transform.begin() + 12);
+    // The pickup starts at the gun's pose in the hand and falls from there (SpObjects::fall_weapon_drop).
+    const Mat4 transform = drone::weap::drop_transform(d, weapon);
     const auto add = [&](int item, int rounds) {
         const auto hash = table.weapon(item).pickup_celglist;
         const auto ref = d.sys->bank().find_model(hash);
@@ -141,10 +151,13 @@ void MissionSystem::drop_drone_weapon(drone::Drone& d) {
         if (ref->model >= models.size() || std::uint32_t(models[ref->model].hash) != hash) return;
         objects_->add_weapon_drop({ref->chunk, ref->model, SIZE_MAX, transform}, item, rounds);
     };
-    // Rook fires the NPC-only Samurai burst. Drop the campaign weapon that
-    // shares its model so Bond can carry it into the silos.
-    const bool rook_samurai = level_id_ == 0x07000014 && d.skin_hash == 0x05000066 && id == 110;
-    add(rook_samurai ? 51 : weapon.base, drone::weap::drop_rounds(weapon));
+    // Pickup_CreateSimple (0x18f348): the NPC-only variants 106 and 110 drop as the campaign weapon 51,
+    // and these ids never leave a pickup.
+    int item = weapon.base;
+    if (item == 106 || item == 110) item = 51;
+    const bool no_pickup = item == 1 || item == 69 || item == 71 || item == 80 || item == 81 || item == 83;
+    const int rounds = drone::weap::drop_rounds(weapon);   // the draw happens before the pickup is refused
+    if (!no_pickup) add(item, rounds);
     // AIMS-20 also drops its grenade ammunition as a separate item.
     if (weapon.base == 26) {
         const auto& ammo = table.weapon(27);
@@ -691,7 +704,7 @@ void MissionSystem::update_space_station(const WeaponEvents& events, FrameTiming
                 ++missile.hits;
                 missile.mechanism->resume();
             }
-            const bool disabled = missile.hits == kSpaceCouplingStops.size();
+            const bool disabled = missile.hits == kSpaceCouplingHits;
             if (!disabled && missile.flight && missile.flight->time() < missile.flight->duration()) continue;
             if (missile.flight) missile.flight->stop();
             if (index == 3) {  // Bay four's deployment timer starts a separate visual track.
@@ -704,7 +717,7 @@ void MissionSystem::update_space_station(const WeaponEvents& events, FrameTiming
         }
         if (missile.flight && missile.flight->time() < missile.flight->duration()) continue;
         missile.state = State::Resolved;
-        if (missile.hits == kSpaceCouplingStops.size()) {
+        if (missile.hits == kSpaceCouplingHits) {
             set_channel(missile.disabled_result, 1);
         } else {
             set_channel(missile.launch_result, 1);
@@ -719,7 +732,7 @@ std::array<std::uint8_t, 10> MissionSystem::space_lamps() const {
         const auto& missile = space_missiles_[index];
         if (missile.state == SpaceMissile::State::Deploying) lamps[index] = 1;
         if (missile.state == SpaceMissile::State::Resolving || missile.state == SpaceMissile::State::Resolved)
-            lamps[index] = missile.hits == kSpaceCouplingStops.size() ? 2 : 3;
+            lamps[index] = missile.hits == kSpaceCouplingHits ? 2 : 3;
     }
     return lamps;
 }
@@ -1106,30 +1119,23 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
         const bool shuttle_lift = level_id_ == 0x07000016 && p->id() == kShuttleBayLift;
         if (level_id_ == kSpaceStation) {
             const auto mechanism = std::ranges::find_if(space_missiles_, [&](const SpaceMissile& m) {
-                return m.mechanism == p.get() && m.hits < kSpaceCouplingStops.size();
+                return m.mechanism == p.get() && m.hits < kSpaceCouplingHits;
             });
             if (mechanism != space_missiles_.end()) {
-                if (p->playing() && !p->staged()) {
-                    const float stop = kSpaceCouplingStops[mechanism->hits];
-                    p->tick(std::min(frames, stop - p->time()));
-                    if (p->time() >= stop) p->pause();
-                }
+                if (p->playing() && !p->staged()) p->tick_to_hold(frames);
                 continue;
             }
         }
         if (garage_lift && !p->staged()) {
             // Event 3 in each lift track holds at the garage landing until Action.
-            const float landing = p->time() < 531 ? 531.0f : 1080.0f;
-            p->tick(std::min(frames, landing - p->time()));
-            if (p->time() == 1080) p->stage();
-            else if (p->time() == landing) p->pause();
+            if (!p->tick_to_hold(frames) && p->time() >= p->duration()) p->stage();
         } else if (shaft_lift && !shaft_charge_disarmed_) {
-            constexpr float satchel_stop = 1611;
-            p->tick(std::min(frames, satchel_stop - p->time()));
+            // Event 3 holds the car beside the satchel charge until it is disarmed.
+            p->tick(std::max(0.0f, std::min(frames, p->first_hold() - p->time())));
         } else if (shuttle_lift && !p->staged()) {
             // Event 3 holds both the landed car and the replacement at this cue.
-            p->tick(std::min(frames, kShuttleBayLiftLanding - p->time()));
-            if (p->time() >= kShuttleBayLiftLanding) p->pause();
+            p->tick(std::max(0.0f, std::min(frames, p->first_hold() - p->time())));
+            if (p->time() >= p->first_hold()) p->pause();
         } else if (p->playing()) {
             p->tick(frames);
         }
@@ -1436,9 +1442,12 @@ void MissionSystem::load_level(std::uint32_t id) {
     if (level_id_ == 0x0700004a && id == 0x0720004a) {
         // The shaft finale uses a special reset-map target. The disc's next
         // gameplay archive is the Phoenix Fire lobby.
-        set_channel(74, 1);
-        script_exit_channel_ = 74;
         id = 0x07000013;
+    }
+    // A script-driven section change hands off like a load point does.
+    if (const auto handoff = section_handoffs_.find(id); handoff != section_handoffs_.end()) {
+        set_channel(handoff->second, 1);
+        script_exit_channel_ = handoff->second;
     }
     pending_level_ = id;
 }

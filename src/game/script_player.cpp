@@ -32,10 +32,18 @@ CutscenePlayer::CutscenePlayer(const CutsceneBin* bin, std::uint32_t id, Host* h
     for (const CutsceneScript& s : bin->scripts) {
         Stream st;
         st.cmds = decode_stream(s);
+        for (const ScriptCommand& c : st.cmds) {
+            if (c.op != std::uint8_t(CutsceneOp::Event) || c.payload.size() < 2 || c.payload[1] != 3 || c.time <= 1) continue;
+            const bool timed = c.payload[0] > 0 && c.payload.size() >= 6 &&
+                (c.payload[2] | c.payload[3] | c.payload[4] | c.payload[5]) != 0;
+            if (!timed) holds_.push_back(c.time);
+        }
         st.entity_first = s.id;
         st.entity_last = s.flags;
         streams_.push_back(std::move(st));
     }
+    std::sort(holds_.begin(), holds_.end());
+    holds_.erase(std::unique(holds_.begin(), holds_.end()), holds_.end());
 }
 
 void CutscenePlayer::play(bool fast) {
@@ -63,6 +71,19 @@ void CutscenePlayer::play(bool fast) {
     locks_player_ = false;
     locks_drones_ = false;
     handoff_.reset();
+}
+
+float CutscenePlayer::next_hold() const {
+    const auto next = std::upper_bound(holds_.begin(), holds_.end(), time_);
+    return next == holds_.end() ? end_time_ : *next;
+}
+
+bool CutscenePlayer::tick_to_hold(float frames) {
+    const float hold = next_hold();
+    tick(std::min(frames, hold - time_));
+    if (time_ < hold || hold >= end_time_) return false;
+    pause();
+    return true;
 }
 
 void CutscenePlayer::stage() {

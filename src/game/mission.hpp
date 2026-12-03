@@ -69,8 +69,15 @@ public:
         return !draw.night_sight_only || vision_mode_ == VisionMode::NightSight;
     }
 
+    // The 256 switch channels as bytes. ResetMap_GameInit (0x1d5080) only clears the table on a fresh
+    // mission start, so every channel survives into the next section of the same mission.
+    using ChannelTable = std::array<std::uint8_t, 256>;
+    ChannelTable channel_table() const;
+    // Channel set when a load point leaves for `level` without naming one of its own (see the definition
+    // of SpObjects::activate_load_level).
+    void set_section_handoffs(std::map<std::uint32_t, std::uint16_t> handoffs);
     MissionSystem(Level& level, std::uint32_t level_id, const MissionEntry& entry, WeaponSystem& weapons,
-                  sp::SpSystem* sp = nullptr);
+                  sp::SpSystem* sp = nullptr, const ChannelTable* carried = nullptr);
     ~MissionSystem() override;
 
     void set_hooks(Hooks hooks) { hooks_ = std::move(hooks); }
@@ -219,6 +226,7 @@ private:
     sp::SpSystem* sp_ = nullptr;
     Hooks hooks_;
     sp::SwitchChannels channels_;
+    std::map<std::uint32_t, std::uint16_t> section_handoffs_;
     std::unique_ptr<SpObjects> objects_;
     struct Objective {
         MissionObjective def;

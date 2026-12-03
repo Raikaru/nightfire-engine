@@ -4,6 +4,8 @@
 #include "app/campaign_results.hpp"
 #include "app/movie.hpp"
 #include "app/sp_debug.hpp"
+#include "game/sp_state_ids.hpp"
+#include "game/drone_sm.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -289,6 +291,7 @@ struct SpSession::Impl {
     std::map<std::pair<std::uint32_t, std::uint32_t>, std::unique_ptr<CharacterInstance>> script_characters;
     std::unique_ptr<drone::DroneRenderer> drone_renderer;
     SpDebugOverlay debug_overlay;
+    long debug_tick = 0;
     ViewModel previous_viewmodel{};
     MenuFile level_menu;
     bool has_level_menu = false;
@@ -392,9 +395,22 @@ struct SpSession::Impl {
         const std::size_t placed = spsys->spawn_placed();
 
         // Mission flow (Scripting): objectives, movers, cutscenes and success/failure.
-        for (const MissionEntry& entry : load_mission_data(ctx.action_elf)) {
+        const auto mission_rows = load_mission_data(ctx.action_elf);
+        for (const MissionEntry& entry : mission_rows) {
             if (entry.level != level_id) continue;
-            auto mission = std::make_unique<MissionSystem>(*level, level_id, entry, *weapons, spsys);
+            auto mission = std::make_unique<MissionSystem>(*level, level_id, entry, *weapons, spsys,
+                                                           launch.carried_channels ? &*launch.carried_channels : nullptr);
+            // Sections whose opening objective waits on one of this section's objectives.
+            std::map<std::uint32_t, std::uint16_t> handoffs;
+            for (const MissionEntry& other : mission_rows) {
+                if (other.base != entry.base || other.level == entry.level || other.objectives.empty()) continue;
+                const auto wanted = other.objectives.front().channel2;
+                if (wanted != 0 && wanted != 255 &&
+                    std::any_of(entry.objectives.begin(), entry.objectives.end(),
+                                [&](const MissionObjective& o) { return o.channel == wanted; }))
+                    handoffs[other.level] = wanted;
+            }
+            mission->set_section_handoffs(std::move(handoffs));
             for (const auto& [hash, data] : bank->cutscenes()) {
                 try {
                     mission->add_scripts({{hash, parse_cutscene_bin(data)}});
@@ -645,6 +661,112 @@ struct SpSession::Impl {
         return button != 0 ? button : std::uint16_t(kPadCross);
     }
 
+    // Debug: lethal damage to the NPC nearest the crosshair, or to every NPC within 40 m.
+    void debug_kill(bool everyone) {
+        if (!drones || !world->player(0)) return;
+        const Player& player = *world->player(0);
+        const Vec3 eye = player.eye(), aim = player.view_direction();
+        int best = -1;
+        float best_angle = 0.2f;   // radians off the crosshair
+        std::vector<int> victims;
+        for (const auto& d : drones->drones()) {
+            if (!d->alive() || d->hidden) continue;
+            const Vec3 to = d->pos - eye;
+            const float distance = length(to);
+            if (distance < 1e-3f) continue;
+            if (everyone) {
+                if (distance < 40.0f) victims.push_back(d->id);
+                continue;
+            }
+            const float angle = std::acos(std::clamp(dot(to, aim) / distance, -1.0f, 1.0f));
+            if (distance < 80.0f && angle < best_angle) {
+                best_angle = angle;
+                best = d->id;
+            }
+        }
+        if (best >= 0) victims.push_back(best);
+        for (const int id : victims) {
+            drone::DroneHit hit;
+            hit.damage = 100000.0f;
+            hit.attacker = 0;
+            hit.direction = aim;
+            for (const auto& d : drones->drones())
+                if (d->id == id) hit.point = d->pos;
+            drones->hurt_drone(id, hit);
+        }
+    }
+
+    // World points for the F9 overlay.
+    std::vector<DebugMarker> collect_debug_markers() const {
+        using Shape = DebugMarker::Shape;
+        std::vector<DebugMarker> out;
+        char text[96];
+        // Lights baked into the map (block 0x26): they light characters and add surface detail.
+        for (const MapLight& l : bank->lights()) {
+            const float peak = std::max({l.color[0], l.color[1], l.color[2], 1e-3f});
+            const Vec3 tint{l.color[0] / peak, l.color[1] / peak, l.color[2] / peak};
+            std::snprintf(text, sizeof(text), "LIGHT r%.1f  %.2f %.2f %.2f", l.radius, l.color[0], l.color[1], l.color[2]);
+            const Vec3 color{marker::kMapLight[0] * (0.4f + 0.6f * tint[0]), marker::kMapLight[1] * (0.4f + 0.6f * tint[1]),
+                             marker::kMapLight[2] + (1.0f - marker::kMapLight[2]) * tint[2] * 0.6f};
+            out.push_back({l.position, 0.2f, color, Shape::Cross, 0, text});
+        }
+        // Lights alive this frame: muzzle flashes, explosions, script lights. Drawn at their reach.
+        for (const WorldLight& l : effects->world_lights()) {
+            std::snprintf(text, sizeof(text), "LIVE LIGHT r%.1f", l.radius);
+            out.push_back({l.position, l.radius, marker::kLiveLight, Shape::Sphere, 0, text});
+        }
+        for (const SpawnPoint& spawn : find_spawn_points(*level)) {
+            if (spawn.kind != SpawnPoint::Kind::SinglePlayer) continue;
+            std::snprintf(text, sizeof(text), "START %s  type %u", spawn.model.c_str(), unsigned(spawn.start_type));
+            out.push_back({spawn.position, 1.0f, marker::kStart, Shape::Post, spawn.yaw, text});
+        }
+        if (spsys) {
+            const auto& placed = spsys->level();
+            for (const auto& npc : placed.npcs) {
+                const bool present = placed.placed_at(npc, spsys->config().difficulty);
+                std::snprintf(text, sizeof(text), "NPC #%u skin %08X%s%s", unsigned(npc.static_index), unsigned(npc.spec.skin),
+                              npc.group() ? "  grp " : "", npc.group() ? std::to_string(npc.group()).c_str() : "");
+                std::string label = text;
+                if (npc.spec.start_channel) label += "  wait CH " + std::to_string(npc.spec.start_channel);
+                if (!present) label += "  (harder only)";
+                out.push_back({npc.spec.pos, 1.0f, present ? marker::kNpc : marker::kNpc * 0.5f, Shape::Post, npc.spec.yaw,
+                               std::move(label)});
+            }
+            for (const auto& spawner : placed.spawners) {
+                std::snprintf(text, sizeof(text), "SPAWNER grp %u  mode %u  max %u  on CH %u", unsigned(spawner.group),
+                              unsigned(spawner.mode), unsigned(spawner.max_alive), unsigned(spawner.activate_channel));
+                out.push_back({spawner.pos, 1.0f, marker::kSpawner, Shape::Post, spawner.yaw, text});
+            }
+        }
+        // Live NPCs: what they are doing right now.
+        if (drones) {
+            for (const auto& d : drones->drones()) {
+                if (!d->alive() || d->hidden) continue;
+                std::string_view name = sp::st::state_name(d->state());
+                if (name.empty()) name = drone::state_name(d->state());
+                std::snprintf(text, sizeof(text), "%.*s (%02X)  hp %.0f  wpn %d", int(name.size()), name.data(),
+                              unsigned(d->state()), d->health, d->weapon);
+                out.push_back({d->pos + Vec3{0, 0.95f, 0}, 0.08f, marker::kNpc, Shape::Cross, 0, text});
+            }
+        }
+        if (mission_sys) {
+            static constexpr const char* kKinds[] = {"WEAPON", "AMMO", "KEY", "ARMOUR", "OBJECTIVE", "HEALTH", "007 TOKEN"};
+            for (const auto& p : mission_sys->objects().pickup_info()) {
+                const char* kind = p.kind < std::size(kKinds) ? kKinds[p.kind] : "PICKUP";
+                std::string label = p.dropped ? "DROPPED" : kind;
+                if (p.kind <= 1 && p.arg0 > 0 && p.arg0 < WeaponTable::kWeaponCount) {
+                    const auto name = ctx.assets.strings.label(weapons->table().weapon(int(p.arg0)).name_label);
+                    label += name.empty() ? " #" + std::to_string(p.arg0) : " " + std::string(name);
+                    label += " x" + std::to_string(p.arg1);
+                }
+                if (p.taken) label += " (taken)";
+                out.push_back({p.position, 0.3f, p.taken ? marker::kPickup * 0.45f : marker::kPickup, Shape::Sphere, 0,
+                               std::move(label)});
+            }
+        }
+        return out;
+    }
+
     bool tick_world(PadState pad) {
         if (mission_won) pad = compensate_sticks(PadState{});
         bool skipped = false;
@@ -690,6 +812,7 @@ struct SpSession::Impl {
         if (drone_renderer && drones) drone_renderer->capture_previous(*drones);
         if (weapons) previous_viewmodel = weapons->viewmodel(0);
         const Vec3 previous_pos = world->player(0)->pos;
+        if (user_config.sp_debug_kill_tick >= 0 && debug_tick++ == user_config.sp_debug_kill_tick) debug_kill(true);
         world->tick(pads, timing);
         if (mission_sys) {
             const auto collected = mission_sys->objects().take_bond_pickups();
@@ -1048,6 +1171,10 @@ struct SpSession::Impl {
         }
         if (user_config.sp_debug_collision && drones)
             debug_overlay.draw_collision(*drones, renderer->view_projection(wc, aspect));
+        if (user_config.sp_debug_markers) {
+            const auto markers = collect_debug_markers();
+            debug_overlay.draw_markers(markers, renderer->view_projection(wc, aspect), wc.eye);
+        }
         gl::set_alpha_to_coverage(false);
         gl::set_enhanced_pass(false);
         if (postfx) postfx->end({gv.x, gl_y, gv.w, gv.h});
@@ -1134,6 +1261,10 @@ struct SpSession::Impl {
                       ui::TextStyle{.font = 2, .drop_shadow = true, .align = ui::Align::Right});
         }
         if (user_config.sp_debug_collision) SpDebugOverlay::draw_collision_legend(ui, text);
+        if (user_config.sp_debug_markers) {
+            debug_overlay.draw_marker_labels(ui, text);
+            SpDebugOverlay::draw_marker_legend(ui, text, user_config.sp_debug_collision);
+        }
         if (user_config.sp_debug_mission)
             SpDebugOverlay::draw_mission(ui, text, ctx.assets.strings, level_id, mission_sys);
         ui.end();
@@ -1286,6 +1417,7 @@ struct SpSession::Impl {
                         mission_sys->exit_channel(), plr_.bond_count()};
         result.stats = plr_;
         result.play_frames = play_frames;
+        result.carried_channels = mission_sys->channel_table();
         return result;
     }
 
@@ -1441,6 +1573,10 @@ SpResult SpSession::run_interactive() {
                 s.user_config.sp_debug_mission = !s.user_config.sp_debug_mission;
             else if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_F8)
                 s.user_config.sp_debug_collision = !s.user_config.sp_debug_collision;
+            else if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_F9)
+                s.user_config.sp_debug_markers = !s.user_config.sp_debug_markers;
+            else if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_F10)
+                s.debug_kill(false);
             else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && !captured) {
                 captured = SDL_SetWindowRelativeMouseMode(s.window.sdl(), true);
                 s.pad.set_captured(captured);

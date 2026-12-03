@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -115,7 +116,9 @@ struct DoorObject {
     std::size_t placement = 0;
     std::uint16_t unlock_channel = 0;
     std::uint16_t lock_channel = 0;
-    bool lock_requires_signal = false;
+    bool player_blocked = false;   // p11: a player's Action is ignored (no sound)
+    bool was_locked = false, lock_known = false;  // unlock edge, per door
+    float rattle_cooldown = 0;     // frames until the locked sound may repeat
     std::uint16_t group = 0;
     std::uint16_t open_sound = 0, close_sound = 0, locked_sound = 0;
     std::uint16_t open_signal = 0, cut_signal = 0; // signal-operated track / laser lock
@@ -135,7 +138,6 @@ struct DoorObject {
     bool auto_door = false;  // opens on proximity (`obj+244 & 2`, data: p0 = 2)
     bool drone_only = false;  // shaft ambush doors respond to a guard on the landing
     bool hold_open = false;  // Door_Update flags 0x20 skips the idle close timer
-    bool fixed_closed = false;  // decorative leaf, with solid collision but no activation
     std::uint16_t flags = 0;        // param 0 (door mode bits)
     float idle_frames = 0;          // open frames with nobody near (auto-close)
     std::array<float, 3> last_max{};  // mover displacement tracking
@@ -248,6 +250,14 @@ public:
     void update_weapon_drops(const std::vector<Toucher>& touchers, float dt_frames, WeaponSystem& weapons,
                              const CollisionWorld& world, const CollisionWorld* moving);
     void append_weapon_drops(std::vector<Placement>& models) const;
+    // Debug overlay: every pickup placement and live weapon drop.
+    struct PickupInfo {
+        Vec3 position{};
+        std::uint16_t kind = 0;        // PickupObj::kind; drops report 0 (weapon)
+        std::uint32_t arg0 = 0, arg1 = 0;
+        bool taken = false, dropped = false;
+    };
+    std::vector<PickupInfo> pickup_info() const;
     unsigned take_bond_pickups() { const auto count = bond_pickups_; bond_pickups_ = 0; return count; }
     std::optional<Vec3> update_searchlights(const std::vector<Toucher>& touchers, const CollisionWorld& world,
                                            float frames, const CollisionWorld* moving = nullptr);
@@ -306,6 +316,8 @@ public:
     // LoadLevel/MoviePlayer requests (level id / script hash, 0 = none).
     std::uint32_t take_load_level();
     std::uint16_t exit_channel() const { return exit_channel_; }
+    std::uint16_t consumed_exit_channel() const { return consumed_exit_channel_ < 256 ? consumed_exit_channel_ : 0; }
+    void set_section_handoffs(std::map<std::uint32_t, std::uint16_t> handoffs) { section_handoffs_ = std::move(handoffs); }
     std::uint32_t take_movie();
 
     // Validation: per-class placement counts + issues (unknown classes, dangling params).
@@ -414,6 +426,11 @@ private:
         float reach;
         int weapon, rounds;
         float remaining;
+        // Pickup_Update state 0: the pickup falls from the hand until a floor ray stops it.
+        Vec3 min{}, max{};         // model-space box
+        Vec3 velocity{};           // units/s
+        int flat_axis = 1;         // thinnest box axis; it turns to face up so the gun ends lying on its side
+        bool grounded = false, settled = false;
     };
     struct StaticNote {  // ambience/visual/static: kept for census + renderer only
         std::size_t placement = 0;
@@ -425,6 +442,7 @@ private:
     void object_bounds(std::size_t placement, std::array<float, 3>& mn, std::array<float, 3>& mx) const;
     const TriggerObject* load_door_at(const Vec3& center, float radius) const;
     bool activate_load_level(const TriggerObject& trigger, bool signalled);
+    void fall_weapon_drop(WeaponDrop& drop, float dt, const CollisionWorld& world, const CollisionWorld* moving) const;
     bool touch_test(std::size_t placement, const Toucher& t) const;
     bool use_door(DoorObject& d, const Vec3& from);  // `Door_Activate` toggle/deny for one use edge
     void set_door_target(DoorObject& door, bool open, const Vec3& from);
@@ -481,7 +499,9 @@ private:
     std::optional<std::size_t> viewed_sensor_;
     struct FuseBox {
         std::size_t placement;
-        std::uint16_t green, alarm;
+        std::uint16_t green, alarm;            // p1 / p2: set when wire group 0 / 1 is cut
+        std::uint16_t green_done, alarm_done;  // p3 / p4: second channel of each group
+        bool wired;                            // the Countdown cabinet, whose two wires are modelled
         bool green_cut = false, alarm_cut = false;
     };
     std::vector<FuseBox> fuse_boxes_;
@@ -521,6 +541,8 @@ private:
     std::unordered_map<std::size_t, ScriptSolid> script_solids_;
     std::uint32_t load_level_ = 0, movie_ = 0;
     std::uint16_t exit_channel_ = 0;
+    std::uint16_t consumed_exit_channel_ = 0;   // the channel that fired the load point
+    std::map<std::uint32_t, std::uint16_t> section_handoffs_;   // destination level -> channel
     unsigned bond_pickups_ = 0;
     std::array<std::uint8_t, 256> prev_{};  // channel snapshot for rising edges
     std::array<std::uint64_t, 256> channel_activated_{};

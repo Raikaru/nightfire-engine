@@ -279,9 +279,14 @@ bool ready2fire(Drone& d) {
 
 // ---- firing ---------------------------------------------------------------------------------------------------------
 std::optional<HeldWeapon> held_weapon(const Drone& d) {
-    if (!d.character || d.weapon_dropped) return std::nullopt;
+    if (d.weapon_dropped) return std::nullopt;
     const WeaponDef* weapon = weapon_def(d);
-    if (!weapon || weapon->pickup_celglist == 0 || weapon->pickup_celglist == 0xFFFFFFFFu) return std::nullopt;
+    return weapon ? weapon_pose(d, *weapon) : std::nullopt;
+}
+
+std::optional<HeldWeapon> weapon_pose(const Drone& d, const WeaponDef& held) {
+    const WeaponDef* weapon = &held;
+    if (!d.character || weapon->pickup_celglist == 0 || weapon->pickup_celglist == 0xFFFFFFFFu) return std::nullopt;
 
     // AnimObjectDraw -> AnimDatumGetWeaponInfo binds the third-person model
     // at the weapon's datum ID in the animated palette.
@@ -340,6 +345,19 @@ Vec3 drop_position(const Drone& d, std::uint8_t bone) {
     }
     if (d.sys && d.sys->collision().ray(origin, pos, 0x125)) return origin;
     return pos;
+}
+
+Mat4 drop_transform(const Drone& d, const WeaponDef& weapon) {
+    const std::uint8_t bone = weapon.drop_bone;
+    Mat4 world = identity();
+    if (const auto held = weapon_pose(d, weapon)) {
+        const float s = std::sin(d.yaw), c = std::cos(d.yaw);
+        const Mat4 body{c, 0, -s, 0,   0, 1, 0, 0,   s, 0, c, 0,   0, 0, 0, 1};
+        world = mul(body, held->transform);
+    }
+    const Vec3 pos = drop_position(d, bone);
+    std::copy(pos.begin(), pos.end(), world.begin() + 12);
+    return world;
 }
 
 int drop_rounds(const WeaponDef& weapon) {

@@ -78,6 +78,14 @@ public:
     void inherit_locks(bool player_locked, bool drones_locked);
     float time() const { return time_; }  // SCRIPTINFO+160, 60 Hz frames
     float duration() const { return end_time_; }
+    // Script event 3 with no argument holds the script (Script_EventHandler sets SCRIPTINFO+156) until
+    // SP_UnPause: a switch channel, Action, or enough hit damage on the script's object. This is the
+    // time of the next such hold after the current frame, or duration() when there is none. Holds in
+    // the first frame are the "wait to be started" form and are not reported.
+    float next_hold() const;
+    float first_hold() const { return holds_.empty() ? end_time_ : holds_.front(); }
+    // Advances by `frames` but not past the next hold; returns true (and pauses) on reaching it.
+    bool tick_to_hold(float frames);
 
     // Advances every stream by `frames` (60 Hz frames; one 30 Hz tick = 2.0).
     void tick(float frames);
@@ -190,6 +198,7 @@ private:
     float translation_scale_ = 1.0f;
     bool playing_ = false;
     bool staged_ = false;
+    std::vector<float> holds_;   // sorted times of the argument-less event 3 commands after frame 1
     bool repeat_ = false;
     bool detach_entities_ = false;
     Mat4 origin_ = identity();

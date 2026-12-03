@@ -76,6 +76,8 @@ struct AppConfig {
     // Debug display preferences for the current run, retained across map transitions.
     bool sp_debug_mission = false;
     bool sp_debug_collision = false;
+    bool sp_debug_markers = false;      // F9 / --debug markers: lights, start points, NPC and pickup placements
+    long sp_debug_kill_tick = -1;       // --debug kill=N: kill every NPC within 40 m at logic tick N (headless tests)
 };
 
 std::filesystem::path config_path();
