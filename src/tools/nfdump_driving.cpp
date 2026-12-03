@@ -1,6 +1,7 @@
 #include "tools/nfdump_driving.hpp"
 
 #include <map>
+#include <vector>
 #include <cstring>
 #include <cmath>
 #include <algorithm>
@@ -140,21 +141,50 @@ int dump_driving_script(const std::filesystem::path& gamedir, const std::string&
     for (const CarpEntry* x : carp.find("Trgr")) {
         const Bytes b = carp.payload(*x, x->size);
         for (std::size_t k = 0; k + 64 <= b.size(); k += 64, ++index) {
-            std::printf("trigger %3zu  pos (%.1f %.1f %.1f) radius %.1f flags 0x%08x  half (%.1f %.1f %.1f)  events %s\n", index,
-                        f32(b, k), f32(b, k + 4), f32(b, k + 8), f32(b, k + 12), u32(b, k + 16), f32(b, k + 0x2C),
-                        f32(b, k + 0x14), f32(b, k + 0x3C), describe(u32(b, k + 0x18)).c_str());
+            // WTrigger::FireEvents (0x22c890): bit 0 of the halfword at +18 is "enabled"; with bit 1 set
+            // the trigger disables itself after firing.
+            const std::uint32_t flags = u32(b, k + 16);
+            std::printf("trigger %3zu  pos (%.1f %.1f %.1f) radius %.1f  half (%.1f %.1f %.1f)  %s%s flags 0x%08x  ->  %s\n", index,
+                        f32(b, k), f32(b, k + 4), f32(b, k + 8), f32(b, k + 12), f32(b, k + 0x2C), f32(b, k + 0x14),
+                        f32(b, k + 0x3C), flags & 0x10000 ? "on" : "off", flags & 0x20000 ? " once" : "", flags,
+                        describe(u32(b, k + 0x18)).c_str());
         }
     }
     index = 0;
     for (const CarpEntry* x : carp.find("Rule")) {
         const Bytes b = carp.payload(*x, x->size);
         for (std::size_t k = 0; k + 32 <= b.size(); k += 32, ++index) {
-            const std::string_view rule = driving::rule_name(u32(b, k));
-            std::printf("rule %3zu  %-16s a %s  b %s  events %s  params", index,
-                        rule.empty() ? "(unknown type)" : std::string(rule).c_str(), describe(u32(b, k + 4)).c_str(),
-                        describe(u32(b, k + 8)).c_str(), describe(u32(b, k + 12)).c_str());
-            for (std::size_t i = 0; i < 4; ++i) std::printf(" %s", describe(u32(b, k + 16 + 4 * i)).c_str());
-            std::printf("\n");
+            // SMissionRule (0x209318) and DoRule (0x2096d0): word 1 holds three flags, word 2 the stage the
+            // rule belongs to, word 3 the event list. An enabled rule runs its list when its test differs
+            // from the negate flag, and a once rule then disables itself.
+            const std::uint32_t type = u32(b, k), flags = u32(b, k + 4), stage = u32(b, k + 8);
+            const std::string_view rule = driving::rule_name(type);
+            std::printf("rule %3zu  stage %-3s %s%s%s  ", index, stage == 0xFFFFFFFFu ? "any" : std::to_string(stage).c_str(),
+                        flags & 1 ? "on" : "off", flags & 2 ? " once" : "", flags & 4 ? " negated" : "");
+            const std::uint32_t p0 = u32(b, k + 16), p1 = u32(b, k + 20), p2 = u32(b, k + 24), p3 = u32(b, k + 28);
+            const auto target = [&] {   // SMissionRuleTarget (0x209738): kind 4 carries a reference
+                return "target kind " + std::to_string(p0) + (p0 == 4 ? " " + describe(p1) : std::string{});
+            };
+            switch (type) {
+            case 0: std::printf("SRuleAlways"); break;
+            case 6: std::printf("SRuleProg(programmer event %u)", p0); break;
+            case 9: {   // SRuleTimer (0x20a858, test 0x20a940): the timer's seconds cross the threshold
+                float seconds;
+                std::memcpy(&seconds, &p2, 4);
+                std::printf("SRuleTimer(timer %u %s %g s)", p0, p1 ? "rises past" : "falls below", seconds);
+                break;
+            }
+            case 13: std::printf("SRuleDifficulty(%u)", p0); break;
+            case 14: std::printf("SRuleProgCounter(counter %u, %d, %d)", p0, std::int32_t(p1), std::int32_t(p2)); break;
+            case 2: case 3: case 4: case 7: case 8: case 10: case 11: case 12:
+                std::printf("%s(%s, %s, %s)", std::string(rule).c_str(), target().c_str(), describe(p2).c_str(),
+                            describe(p3).c_str());
+                break;
+            default:
+                std::printf("%s(%s, %s, %s, %s)", rule.empty() ? "(unknown type)" : std::string(rule).c_str(),
+                            describe(p0).c_str(), describe(p1).c_str(), describe(p2).c_str(), describe(p3).c_str());
+            }
+            std::printf("  ->  %s\n", describe(u32(b, k + 12)).c_str());
         }
     }
     std::map<std::uint32_t, std::size_t> used;
@@ -168,14 +198,49 @@ int dump_driving_script(const std::filesystem::path& gamedir, const std::string&
         for (std::size_t i = 0; i < count; ++i) {
             const std::size_t header = 16 + i * 16;
             const std::uint32_t id = u32(b, header), length = u32(b, header + 4), relative = u32(b, header + 8);
-            const std::string_view name = driving::event_name(id);
+            const driving::EventInfo* info = driving::event_info(id);
             ++used[id];
-            std::printf("    %3u %-28s", id, name.empty() ? "(unregistered)" : std::string(name).c_str());
+            std::printf("    %3u %s(", id, info ? std::string(info->name).c_str() : "(unregistered)");
             if (relative <= b.size() - header && length <= b.size() - (header + relative)) {
                 const Bytes args = b.subspan(header + relative, length);
-                for (std::size_t o = 0; o + 4 <= args.size(); o += 4) std::printf(" %s", describe(u32(args, o)).c_str());
+                // Parameter types from the symbol file label the fields when they line up one to one.
+                std::vector<std::string_view> types;
+                if (info && !info->context && info->params.find("...") == std::string_view::npos) {
+                    std::string_view rest = info->params;
+                    while (!rest.empty()) {
+                        const auto comma = rest.find(", ");
+                        types.push_back(rest.substr(0, comma));
+                        rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 2);
+                    }
+                    if (types.size() != info->fields.size()) types.clear();
+                }
+                const std::string_view fields = info ? info->fields : std::string_view{};
+                bool first = true;
+                for (std::size_t o = 4, field = 0; o + 4 <= args.size(); o += 4, ++field) {
+                    const std::uint32_t word = u32(args, o);
+                    std::string text;
+                    const char kind = field < fields.size() ? fields[field] : '+';
+                    char number[48];
+                    if (kind == 'f') {
+                        float value;
+                        std::memcpy(&value, &word, 4);
+                        std::snprintf(number, sizeof(number), "%g", value);
+                        text = number;
+                    } else if (kind == 'i') {
+                        std::snprintf(number, sizeof(number), std::int32_t(word) > -65536 && std::int32_t(word) < 1000000 ? "%d" : "0x%08x",
+                                      word);
+                        text = number;
+                    } else {
+                        text = describe(word);
+                        if (kind == '+') text = "+" + text;   // past the fields the constructor callback reads
+                    }
+                    if (field < types.size()) text = std::string(types[field]) + " " + text;
+                    std::printf("%s%s", first ? "" : ", ", text.c_str());
+                    first = false;
+                }
+                std::printf(")%s", info && info->context ? "  [also uses the firing context]" : "");
             } else {
-                std::printf(" (arguments out of range: length %u offset %u)", length, relative);
+                std::printf(" arguments out of range: length %u offset %u)", length, relative);
             }
             if (u32(b, header + 12) != 0) std::printf("   [header word 3 = 0x%x]", u32(b, header + 12));
             std::printf("\n");

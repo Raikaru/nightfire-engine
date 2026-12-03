@@ -206,9 +206,42 @@ Alpine Escape uses 60 event types. The most frequent: `EActivateAIElement` 59, `
 `EAICommand` 36, `EAIElementFireOff` 35, `EPlaySoundPos` 29, `EDeactivateAIElement` 27. 62 of its 101
 rules are timers.
 
-Not done: the argument layout of each event (the dump prints raw words, guessing float or integer), the
-fields each rule class reads, trigger flag bits, and an interpreter that runs any of it. One oddity:
-`el#307` on alps reports zero events although a timer rule points at it.
+### How a script runs (read from the shipped code)
+
+- **Event lists.** A list is a count, then 16-byte headers `{event id, length, offset to the record}`.
+  `WTrigger::FireEvents` (`0x22c890`) and `SMissionRule::RunEvents` (`0x2095f8`) walk the headers and call
+  the id's constructor callback with the record. Before a list runs they clear and fill a 100-byte
+  firing context at `0x32e708`: +0 the instance that hit the trigger, +16 the trigger's position and
+  radius, +48 the trigger, +56 and +60 two caller arguments, +68 onward the player's state.
+- **Events act when destroyed.** The callback only constructs the event into a queue; the action is in
+  the destructor (`EHideInstance`'s destructor at `0x14f168` sets bit 0 of the instance's flag byte).
+- **Triggers.** The halfword at +18 holds bit 0 = enabled and bit 1 = disable after firing.
+- **Rules.** `SMissionRule` (`0x209318`) reads three flags from word 1 (bit 0 enabled, bit 1 once, bit 2
+  negated), the stage from word 2 (`0xffffffff` = any; alps uses stages 1 to 28, matching its
+  `ECallStage` / `EChangeStage` values) and the event list from word 3. `DoRule` (`0x2096d0`): an enabled
+  rule runs its list when its test result differs from the negate flag, and a once rule then disables
+  itself.
+- **Timer rule.** `SRuleTimer` (`0x20a858`, test `0x20a940`) reads timer index, direction and seconds. It
+  fires when the timer's time crosses the threshold: rising past it when direction is non-zero, falling
+  below it when zero. Timers live in the mission manager, 24 bytes each from +336.
+- **Rule targets.** Rules about an object build an `SMissionRuleTarget(kind, reference)` (`0x209738`);
+  kind 4 carries a reference (an AI element in every alps use).
+
+### Argument layouts (decoded)
+
+`src/driving/event_names.hpp` holds, for all 237 events, the field layout of the record (integer, float
+or reference per 4-byte word, read from how the constructor callback loads it and which fields the
+resolve callback fixes up), whether the event also reads the firing context, and the constructor's
+parameter types from the symbol file. For 144 events the complete signature has the same number of
+parameters as the record has fields; the 11 complete signatures that differ are all events that take
+extra arguments from the firing context. The rest have signatures cut at 63 characters.
+
+Field layouts for the 15 rule types were read the same way and the dump prints them.
+
+Not done: what each field means beyond its type (for example `EPlaySoundPos`'s three trailing numbers,
+or the comparison and value words of `SRuleHealth` and `SRuleProgCounter`), the other trigger flag
+bits, and an interpreter. Some second references of `EActivateAIElement` print as unresolved `sr#N`.
+The earlier oddity is explained: the alps rules that point at empty event lists are disabled rules.
 
 ## Done, but simplified or inferred
 
