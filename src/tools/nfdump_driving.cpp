@@ -306,7 +306,7 @@ int run_driving_script(const std::filesystem::path& gamedir, const std::string& 
     log.script = &script;
     std::printf("== %s: %zu triggers, %zu rules, %zu event lists; firing trigger %d, then %.0f s\n", level.c_str(),
                 script.triggers().size(), script.rules().size(), script.lists().size(), trigger, seconds);
-    script.start();
+    script.start(log);
     if (trigger >= 0) script.fire_trigger(std::size_t(trigger), log);
     int stage = script.stage();
     for (int tick = 0; tick < int(seconds * 60.0f); ++tick) {

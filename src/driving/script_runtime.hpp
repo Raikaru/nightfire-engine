@@ -38,9 +38,23 @@ struct ScriptEvent {
 struct ScriptTrigger {
     Vec3 pos{}, right{}, forward{}, half{};
     float radius = 0;
-    std::uint32_t flags = 0;       // bit 16 enabled, bit 17 disable after firing
+    std::uint32_t flags = 0;       // the word at +0x10: shape in byte 1, the flag halfword in the top half
     int list = -1;
     bool enabled() const { return flags & 0x10000; }
+    // 1 oriented box (base at `pos`, `half` holds the full width, height and depth), 2 sphere,
+    // 3 upright cylinder of `radius` and height `half[1]`.
+    unsigned shape() const { return (flags >> 8) & 0xff; }
+    // Halfword +0x12: 0x1 enabled, 0x2 disable after firing, 0x800 only when moving along `forward`,
+    // 0x1000 box tilts with its axes, 0x2000 never tested. 0x4 / 0x8 / 0x40 select which vehicles fire it
+    // (kToucher*), 0x10 / 0x80 characters, 0x200 the third object table, 0xC0 shots.
+    unsigned bits() const { return flags >> 16; }
+};
+
+// A vehicle offered to the triggers each tick (the objects of WTriggerManager's first pass, 0x22d240).
+struct ScriptToucher {
+    Vec3 pos{}, velocity{};
+    float radius = 0;                    // bounding radius (obj+124)
+    Vec3 right{1, 0, 0}, up{0, 1, 0}, forward{0, 0, 1}, half{};   // its box, for box triggers
 };
 
 struct ScriptRule {
@@ -74,8 +88,16 @@ public:
 
     explicit ScriptRuntime(const CarpFile& track);
 
-    // SMissionManager::Start: rules begin to run. Stage starts at 0.
-    void start() { running_ = true; }
+    // Trigger type bits for `touch`. Which vehicle class each bit means is inferred: 225 of the 297 Alpine
+    // triggers carry 0x4, so that is taken to be the player's vehicle.
+    static constexpr unsigned kToucherPlayer = 0x4, kToucherAi = 0x8, kToucherOther = 0x40;
+
+    // Rules begin to run and the load-time pass (0x22cd30) fires every trigger whose list holds
+    // EStartMission. Stage starts at 0.
+    void start(Host& host);
+    // WTriggerManager's per-frame vehicle pass (0x22d240 with the test at 0x22eb28): fires every enabled
+    // trigger of type `type` that the vehicle touches.
+    void touch(const ScriptToucher& vehicle, unsigned type, Host& host);
     // WTrigger::FireEvents for trigger `index`, if it is enabled.
     void fire_trigger(std::size_t index, Host& host);
     // One simulation tick of `seconds`: advances the timers, runs SMissionManager::ProcessRules and drains

@@ -22,8 +22,10 @@ constexpr Vec3 kDoorRight{0.5f, 0, -0.866f};
 constexpr float kAimRange = 120.0f;
 constexpr float kAcquireDot = 0.993f;  // about seven degrees
 constexpr float kReleaseDot = 0.978f;
-// The two triggers placed on the sled's starting point: EStartMission and the opening event list.
-constexpr std::size_t kStartTriggers[] = {214, 215};
+// The sled as the script's triggers see it. The original reads the radius and box from the vehicle's
+// physics data, which is not decoded; these are the port's measurements of the model.
+constexpr float kSledTriggerRadius = 1.5f;
+constexpr Vec3 kSledTriggerHalf{0.6f, 0.6f, 1.5f};
 constexpr float kHeadOnSeconds = 3.4f;
 constexpr float kGateCutSeconds = 3.8f;
 constexpr float kSceneFps = 30.0f;
@@ -204,10 +206,10 @@ AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const Mi
         {.position={1631.3f,-172.8f,272.8f}, .destination={1633.0f,-172.8f,274.1f}, .health=30},
         {.position={1637.0f,-164.4f,283.7f}, .destination={1637.0f,-164.4f,281.7f}, .health=36},
     };
-    // A fresh start runs the opening from the disc's mission script, which brings its own soldiers into the
-    // garage. Checkpoint starts skip the opening and keep the staged waves.
+    // A fresh start runs the disc's mission script, which places and wakes its own soldiers all along the
+    // course. Checkpoint starts cannot restore the script's state yet and keep the staged waves.
     const bool scripted = checkpoint == DrivingCheckpoint::Garage;
-    if (scripted) guards_.erase(guards_.begin(), guards_.begin() + 3);
+    if (scripted) guards_.clear();
     // The pursuit sleds enter from different sides of the trail and trade
     // positions as the player reaches the culvert.
     guards_.push_back({.health=60, .sled=true, .lane=-3.1f, .lead=12.0f});
@@ -275,6 +277,11 @@ void AlpineEscape::event(const ScriptEvent& event, bool) {
         } else if (script_sounds_) {
             damage_guard(*guard, guard->health, {}, *script_sounds_);
         }
+    } else if (name == "EAIElementFireOff" || name == "EAIElementFireOn") {
+        const ScriptArg* target = arg(0, Kind::AiElement);
+        if (Guard* guard = target ? soldier(target->index) : nullptr) guard->hold_fire = name == "EAIElementFireOff";
+    } else if (name == "EPlayerSetImmunity") {
+        if (!event.args.empty()) immune_ = event.args[0].as_int() != 0;
     } else if (name == "EPlaySystemAnim") {
         // The instance reference ends in the record's byte offset; records are 64 bytes.
         const ScriptArg* target = arg(2, Kind::Instance);
@@ -997,8 +1004,6 @@ float AlpineEscape::tick_guards(const DriveSession& session, std::vector<SoundEv
             continue;
         }
         if (clock_ < g.appears_at) continue;
-        // The staged waves outside wait until the scripted garage stand is over.
-        if (script_ && stage_ == Stage::Garage && g.element < 0 && !g.sled) continue;
         if (g.sled) {
             const bool was_active = g.active;
             if (i == chalet_pursuer_) {
@@ -1058,7 +1063,7 @@ float AlpineEscape::tick_guards(const DriveSession& session, std::vector<SoundEv
         GroundHit ground;
         if (session.collision().ground_below(g.position + kUp * 0.8f, ground) &&
             std::abs(ground.point[1] - g.position[1]) < 1.8f) g.position[1] = ground.point[1];
-        if (clock_ >= g.fire_at && distance < 48.0f && !exterior() && visible(session, aim_point(g))) {
+        if (clock_ >= g.fire_at && !g.hold_fire && distance < 48.0f && !exterior() && visible(session, aim_point(g))) {
             g.fire_at = clock_ + 1.2f;
             sounds.push_back({"SFX_par_hmachgun1", g.position, 0.37f});
             damage += gate_waiting() ? 0.95f : distance < 24.0f ? 2.2f : 0.75f;
@@ -1196,13 +1201,19 @@ float AlpineEscape::tick(const PadState& pad, DriveSession& session, std::vector
     const bool grate_was_intact = !grate_broken_;
     blasts_.clear();
     token_notice_ = std::max(0.0f, token_notice_ - kStep);
-    // Only the opening is on the script so far: it stops once the sled is clear of the garage.
-    if (script_ && (stage_ == Stage::Garage || stage_ == Stage::Escape)) {
+    if (script_) {
         script_sounds_ = &sounds;
-        if (starting) {
-            script_->start();
-            for (const std::size_t trigger : kStartTriggers) script_->fire_trigger(trigger, *this);
-        }
+        if (starting) script_->start(*this);
+        const Vec3 forward = session.player_forward();
+        ScriptToucher sled;
+        sled.pos = session.player_position();
+        sled.velocity = forward * speed_;
+        sled.radius = kSledTriggerRadius;
+        sled.forward = forward;
+        sled.right = unit(cross(kUp, forward));
+        sled.up = cross(sled.forward, sled.right);
+        sled.half = kSledTriggerHalf;
+        script_->touch(sled, ScriptRuntime::kToucherPlayer, *this);
         script_->tick(kStep, *this);
         script_sounds_ = nullptr;
     }
@@ -1270,7 +1281,8 @@ float AlpineEscape::tick(const PadState& pad, DriveSession& session, std::vector
         sounds.push_back({"SFX_pickuparmor", kRavineArmor, 0.85f});
     }
     const float guard_damage = tick_guards(session, sounds);
-    const float damage = guard_damage + tick_helicopter_attack(session, sounds);
+    float damage = guard_damage + tick_helicopter_attack(session, sounds);
+    if (immune_) damage = 0;
     if (exterior()) update_camera(session);
     took_damage_ = damage > 0;
     const float absorbed = std::min(armor_points_, damage);

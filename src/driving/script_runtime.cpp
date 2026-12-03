@@ -239,6 +239,81 @@ void ScriptRuntime::run_list(int list, Host& host) {
     for (const ScriptEvent& event : lists_[std::size_t(list)]) construct(event, host);
 }
 
+void ScriptRuntime::start(Host& host) {
+    running_ = true;
+    for (std::size_t i = 0; i < triggers_.size(); ++i) {
+        const int list = triggers_[i].list;
+        if (list < 0 || std::size_t(list) >= lists_.size()) continue;
+        if (std::ranges::any_of(lists_[std::size_t(list)], [](const ScriptEvent& e) { return e.id == 22; }))
+            fire_trigger(i, host);
+    }
+}
+
+namespace {
+
+// Separating-axis test of two oriented boxes: centres, unit axes and half-extents.
+bool boxes_overlap(const Vec3& ca, const Vec3 (&a)[3], const Vec3& ha, const Vec3& cb, const Vec3 (&b)[3],
+                   const Vec3& hb) {
+    float r[3][3], ar[3][3];
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            r[i][j] = dot(a[i], b[j]);
+            ar[i][j] = std::abs(r[i][j]) + 1e-5f;
+        }
+    const Vec3 d = cb - ca;
+    const float t[3] = {dot(d, a[0]), dot(d, a[1]), dot(d, a[2])};
+    for (int i = 0; i < 3; ++i)
+        if (std::abs(t[i]) > ha[i] + hb[0] * ar[i][0] + hb[1] * ar[i][1] + hb[2] * ar[i][2]) return false;
+    for (int j = 0; j < 3; ++j)
+        if (std::abs(t[0] * r[0][j] + t[1] * r[1][j] + t[2] * r[2][j]) >
+            ha[0] * ar[0][j] + ha[1] * ar[1][j] + ha[2] * ar[2][j] + hb[j]) return false;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            const int i1 = (i + 1) % 3, i2 = (i + 2) % 3, j1 = (j + 1) % 3, j2 = (j + 2) % 3;
+            const float ra = ha[i1] * ar[i2][j] + ha[i2] * ar[i1][j];
+            const float rb = hb[j1] * ar[i][j2] + hb[j2] * ar[i][j1];
+            if (std::abs(t[i2] * r[i1][j] - t[i1] * r[i2][j]) > ra + rb) return false;
+        }
+    return true;
+}
+
+// WTrigger's vehicle test (0x22eb28).
+bool touches(const ScriptTrigger& t, const ScriptToucher& v) {
+    const Vec3 d = t.pos - v.pos;
+    const float reach = (v.radius + t.radius) * (v.radius + t.radius);
+    const bool heading = !(t.bits() & 0x800) || dot(t.forward, v.velocity) >= 0;
+    const float height = t.half[1];
+    switch (t.shape()) {
+    case 2:
+        return dot(d, d) < reach && heading;
+    case 3:
+        return d[0] * d[0] + d[2] * d[2] < reach && heading &&
+               t.pos[1] <= v.pos[1] + v.radius && v.pos[1] - v.radius < t.pos[1] + height;
+    case 1: {
+        if (!(d[0] * d[0] + d[2] * d[2] < reach && heading)) return false;
+        const Vec3 up = t.bits() & 0x1000 ? cross(t.forward, t.right) : Vec3{0, 1, 0};
+        const Vec3 trigger_axes[3] = {t.right, up, t.forward};
+        const Vec3 vehicle_axes[3] = {v.right, v.up, v.forward};
+        return boxes_overlap(t.pos + up * (height * 0.5f), trigger_axes,
+                             {t.half[0] * 0.5f, height * 0.5f, t.half[2] * 0.5f}, v.pos, vehicle_axes, v.half);
+    }
+    default:
+        return false;   // the original reports an unsupported shape
+    }
+}
+
+}  // namespace
+
+void ScriptRuntime::touch(const ScriptToucher& vehicle, unsigned type, Host& host) {
+    for (std::size_t i = 0; i < triggers_.size(); ++i) {
+        const ScriptTrigger& t = triggers_[i];
+        // The gate every pass shares (0x22d4b4): enabled, not 0x2000, of this type. Bit 0x400 only blocks
+        // while the manager's word +8 is zero, and load sets that word to 1.
+        if (!t.enabled() || (t.bits() & 0x2000) || !(t.bits() & type)) continue;
+        if (touches(t, vehicle)) fire_trigger(i, host);
+    }
+}
+
 void ScriptRuntime::fire_trigger(std::size_t index, Host& host) {
     if (index >= triggers_.size()) return;
     ScriptTrigger& t = triggers_[index];

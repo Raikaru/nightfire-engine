@@ -330,8 +330,58 @@ Inferred or missing, in order of how much they matter:
   not read from data. Instance 3355 (40 s, with `SFX_dooropen`) is a door the port does not animate.
 - Not handled yet: `EStreamEvent("NIS", "garagedeux")`, audio mixes, `EDisablePowerUp`, objectives,
   `ESetAutoDriveCamOn`, the gondola throttle.
-- Triggers are fired by number at the start only. Firing them from the sled's position needs the trigger
-  volume test (`WTrigger`), which is the next step and what puts the rest of the course on the script.
+- (Superseded below: triggers now fire from the sled's position.)
+
+### How triggers fire (read from the shipped code) and the whole Alpine course on the script
+
+`WTriggerManager`'s per-frame driver is `0x22f0c0`. It runs four passes over four object tables, each with
+its own test, and every pass shares one gate (`0x22d4b4`): enabled (`0x1`), not `0x2000`, and the trigger's
+type bits match the object's class. Flag bits are in the halfword at +0x12; the shape is the byte at +0x11.
+
+| Pass | Function / test | Type bits | Test |
+|---|---|---|---|
+| vehicles | `0x22d240` / `0x22eb28` | `0x4`, `0x8`, `0x40` by object class | by shape, below |
+| second table (characters?) | `0x22dae8` / `0x22eec0` | `0x10`, `0x8`, `0x40`, `0x80` | cylinder only |
+| third table | `0x22d5a8` | `0x200` | cylinder with the object's own radius |
+| segments (shots?) | `0x22def0` / `0x22e3a0` | `0xC0` player, `0x40` others | previous-to-current segment against the shape |
+
+Vehicle test, with R the vehicle's radius: shape 2 is a sphere (3D distance < R + radius); shape 3 an upright
+cylinder (XZ distance < R + radius, and vertical overlap with `pos.y .. pos.y + height`); shape 1 passes the
+same XZ pre-check, then box against box. The trigger box has its base at `pos`, axes right / up / forward
+and full width +0x2C, height +0x14, depth +0x3C. Bit `0x800` also requires motion along `forward`.
+Fire-once (`0x2`) clears the enabled bit inside `FireEvents`. There is no edge detection: a trigger that is
+not fire-once fires every frame while touched (seen in the trace as runs of repeated events). At load,
+`0x22cd30` fires every trigger whose list contains `EStartMission`.
+
+`ScriptRuntime::start` and `ScriptRuntime::touch` implement the load pass and the vehicle pass.
+`AlpineEscape` offers the sled to the triggers every tick as type `0x4` and now runs the script for the
+whole mission, alongside the hand-written stage machine. Verified with a traced, undamaged run: the
+hand-written route crosses the real triggers and the script moves through stages 1, 13, 2, 3 and 14 up to
+the gate.
+
+Now from the script on a fresh start:
+
+- **All soldiers on foot.** Every hand-placed foot guard is gone (the five outside the garage and the
+  three at the gate had no counterpart in the data). The script wakes the hill-shack pair (17, 18), four by
+  the yard (31 to 35), two in the forest (27, 28), four at the gate, then timed reinforcements during the
+  gate hold (12, 61, 23, 41, 42), each announced by a positional sound.
+- `EAIElementFireOff` / `EAIElementFireOn` (soldiers hold fire during cuts) and `EPlayerSetImmunity`.
+- Positional sounds all along the course.
+
+Inferred or missing:
+
+- Type bit `0x4` = the player's vehicle is inferred (225 of 297 triggers carry it). Which object tables the
+  other passes walk is not determined.
+- The sled's trigger radius (1.5) and box are the port's; the original reads them from physics data.
+- **Shots do not fire triggers yet** (the segment pass). The grate is a pair: trigger 123 (shot: 20000
+  points, disables 124) and trigger 124 (driven into: `EDamagePlayer(800)`, disables 123).
+  `EDamagePlayer` is not applied because the player's health scale is not decoded.
+- Vehicles (kind-1 AI elements: sleds, the van, the helicopter), `EAICommand`, `ESpawnExplosionStatic`,
+  camera splines, `EControlToSpline`, auto-drive speed, power-ups, objectives, score and win/lose still
+  come from the hand-written stages. Explosions were left out on purpose so they do not double up.
+- **Balance is unknown.** Soldier damage is the port's old tuning applied to the script's real head count.
+  A player who never fires survives the garage and the run, and dies about 10 s after reaching the gate.
+- Checkpoint starts still use the staged waves: the script's state at a checkpoint cannot be rebuilt yet.
 
 ## Done, but simplified or inferred
 

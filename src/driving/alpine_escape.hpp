@@ -71,6 +71,7 @@ public:
         float sled_roll = 0;
         int element = -1;      // AIEl record of a soldier the mission script controls
         bool dormant = false;  // waiting for the script's EActivateAIElement
+        bool hold_fire = false;  // EAIElementFireOff
     };
 
     struct Barrel {
@@ -203,6 +204,7 @@ private:
     std::vector<SoundEvent>* script_sounds_ = nullptr;
     std::array<float, std::size(kShutters)> shutter_opened_at_{};
     bool leave_garage_ = false;
+    bool immune_ = false;   // EPlayerSetImmunity
 
     std::vector<Barrel> barrels_;
     std::vector<Blast> blasts_;
