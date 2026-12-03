@@ -1,0 +1,34 @@
+# Bugtracker
+
+## General
+- [ ] Enemy and hostage chatter is inconsistent between missions or even areas of the same mission (i.e. works early in The Exchange but doesn't work at all for Yakuza in missions like Double Cross, Phoenix Fire etc)
+- [ ] Some guns (i.e. the sniper rifle) still look untextured
+- [ ] If you lose window focus or you go between a keyboard/loading screen and FPS mission, you have to click your mouse once for the window to recapture focus and this fires the weapon, costing you stealth.
+- [ ] Loading screen: text shadow is the same color as the text
+- [x] Bond's left hand in First Person seems to not be implemented (for reload anims, the watch gadget, etc)
+  - Fixed (uncommitted at the time of writing): the left arm was animated correctly but the renderer deliberately hid every arm except the one holding the weapon. Verified with screenshots of the PP7 reload and the watch, then confirmed in play (2026-12-03).
+- [ ] Alt fire anims not complete (i.e. the Wolfram PP7 silencer screw-on animation)
+- [ ] Quitting a mission should return you to the missions menu, not to the start screen.
+- [ ] Reload sounds for some guns (i.e. the shotgun) not playing
+
+## The Exchange
+- [ ] Lighting of the truck at the beginning of the mission still looks wrong
+- [ ] There's a bypass on the side of the first bridge where a cutscene plays and Bond wall-hugs his way across. Controls are broken for that interaction
+- [ ] Same with the wall hug interaction along the castle side wall
+- [ ] The tightrope in that section doesn't play the suspense music 
+
+## Double Cross
+- [ ] For cutscenes, enemies do not have any guns in their hands
+- [x] Glass break behavior is inconsistent. Some of it just doesn't break (but you can walk through it) and sometimes it just vanishes
+  - Fixed: commits `ac61a0b`, `c2c7e98`. Glass and props are solid until broken, break on a hit to their own shape, and leave shards or debris. Played.
+- [x] Some of the models are turned 90 degrees in the second part of the mission (garden area). Notably a bridge that crosses a water way.
+  - Fixed: commit `068f0ca`. Placements were rotated from the wrong field of the level data. Confirmed in play on Night Shift and The Exchange; the garden bridge was only checked with screenshots and the guards' path data, not replayed.
+- [ ] A sniper and some enemies in the garden area begin to shoot at you before you ever are visible to them (i.e. while you're still in the bathhouse)
+  - Still happens after the rotation fix `068f0ca` (retested 2026-12-03), so the rotated AI visibility volumes were not the cause.
+- [ ] Map geometry: hole in the floor near the kitchen (collision still fine, player doesn't fall through)
+  - Still present after the rotation fix `068f0ca` (retested 2026-12-03), so it is not a rotated floor piece.
+
+## Phoenix Fire
+- [ ] The ronin turrets aim perfectly at you even when you're behind a wall, and the moment you expose yourself they begin to fire. in the real game there is a spin up period for them.
+
+
