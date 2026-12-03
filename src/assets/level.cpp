@@ -25,12 +25,18 @@ std::array<float, 16> instance_transform(const StaticInstance& s) {
                 cx * sy + sx * cy * sz, -sx * cz, cx * cy - sx * sy * sz, 0,
                 s.position[0], s.position[1], s.position[2], 1};
     }
-    auto [x, y, z, w] = s.quat;
-    // Rotation from unit quaternion, then scale columns, then translate.
+    // The original never reads the placement's quaternion here. World pieces go through
+    // View_RotTransScaleMatrix (0x1e4ff0, from parseentity_fixup_entity) and objects through
+    // View_RotTransMatrix (0x1e5168, control_create_object with a null quaternion); both build the same
+    // rotation from the Euler angles. The stored quaternion is the inverse of that rotation, so using it
+    // turned every rotated piece the wrong way (a 45 degree bridge ended up 90 degrees off).
+    const float cx = std::cos(s.euler[0]), sx = std::sin(s.euler[0]);
+    const float cy = std::cos(s.euler[1]), sy = std::sin(s.euler[1]);
+    const float cz = std::cos(s.euler[2]), sz = std::sin(s.euler[2]);
     std::array<float, 9> r = {
-        1 - 2 * (y * y + z * z), 2 * (x * y + z * w),     2 * (x * z - y * w),
-        2 * (x * y - z * w),     1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
-        2 * (x * z + y * w),     2 * (y * z - x * w),     1 - 2 * (x * x + y * y),
+        cy * cz,                sz,       -sy * cz,
+        sx * sy - cx * cy * sz, cx * cz,  sx * cy + cx * sy * sz,
+        cx * sy + sx * cy * sz, -sx * cz, cx * cy - sx * sy * sz,
     };
     std::array<float, 16> m{};
     for (int c = 0; c < 3; ++c)
@@ -75,17 +81,7 @@ Level::Level(std::vector<std::uint8_t> bin) : bin_(std::move(bin)) {
             ++unresolved_;
             continue;
         }
-        const auto& chunk = chunks_[target.first];
-        const auto& model = chunk.chunk.models[target.second];
-        if (chunk.entry.hash == 0x0100016f && s.flags == 0x8019 && model.name.starts_with("Gantry_")) {
-            // Omega's gantry cels store the inverse of the editor rotation.
-            // Use the same corrected pose for the deck mesh and its collision.
-            auto gantry = s;
-            for (std::size_t axis = 0; axis < 3; ++axis) gantry.quat[axis] = -gantry.quat[axis];
-            placements_.push_back({target.first, target.second, instance, instance_transform(gantry)});
-        } else {
-            placements_.push_back({target.first, target.second, instance, instance_transform(s)});
-        }
+        placements_.push_back({target.first, target.second, instance, instance_transform(s)});
     }
 }
 

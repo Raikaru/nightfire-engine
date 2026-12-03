@@ -81,9 +81,8 @@ void MissionSystem::update_ronins(World& world, const WeaponEvents& events, floa
             const auto& placed = placements[i];
             const auto& entry = statics.at(placed.instance);
             if (entry.object_class() != 0x27 || entry.param(0) != 0) continue;  // GT floor case
-            // GT_Create uses the inverse of the static yaw for the gun and its acquisition arc.
             const Vec3 axis = facing(placed.transform);
-            ronins_.push_back(RoninGun{.pose = case_pose(position(placed.transform), -axis[0], axis[2]),
+            ronins_.push_back(RoninGun{.pose = case_pose(position(placed.transform), axis[0], axis[2]),
                                        .authored_placement = i, .collision_handle = i});
         }
     }

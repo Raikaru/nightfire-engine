@@ -125,16 +125,6 @@ void SpObjects::build() {
         case 0x3b: {  // DynamicObject_Create / Update
             const auto show = uparam16(s, 0);
             DynamicBlocker blocker{i, show, uparam16(s, 1), uparam(s, 3) != 0, show == 0, false, {}};
-            const auto& model = level_.chunks()[p.chunk].chunk.models[p.model];
-            if (level_id_ == kCountdownBase && model.name.starts_with("CONSOLE_Electricity_")) {
-                // The screen polygons face local -Z. Match the retail console
-                // visible from the Action trigger side for all three states.
-                blocker.pose = p.transform;
-                for (std::size_t axis = 0; axis < 3; ++axis) {
-                    (*blocker.pose)[axis] *= -1;
-                    (*blocker.pose)[8 + axis] *= -1;
-                }
-            }
             dynamic_blockers_.push_back(blocker);
             break;
         }
@@ -358,9 +348,10 @@ void SpObjects::build() {
             se.alarm_channel = uparam16(s, 3);
             se.gate_channel = uparam16(s, 4);
             se.group = uparam16(s, 6);
-            const float sign = level_id_ == 0x07000014 ? -1.0f : 1.0f;
             se.eye = placement_pos(i);
-            se.forward = normalised(Vec3{sign * p.transform[8], sign * p.transform[9], sign * p.transform[10]});
+            // The lens looks along the object's +Z. With the Euler-built matrix that points down into the
+            // room for every camera on the disc.
+            se.forward = normalised(Vec3{p.transform[8], p.transform[9], p.transform[10]});
             if (level_id_ == 0x07000014) se.eye += se.forward * .25f;
             se.range = float(std::max<std::int32_t>(1, std::int32_t(uparam(s, 2))));
             se.half_sin = std::sin(float(uparam(s, 1)) * 0.0087266f);
@@ -446,11 +437,7 @@ void SpObjects::build() {
             // A keypad is any type-0 lock with an unlock channel; no level list.
             if (uparam(s, 0) == 0 && uparam16(s, 5) != 0 &&
                 uparam16(s, 1) < keypad_codes_.size()) {
-                // Lock_Create applies the inverse of the editor rotation.
-                // Use the same matrix for rendering, Action and gadget hits.
-                StaticInstance fixture = s;
-                for (std::size_t axis = 0; axis < 3; ++axis) fixture.quat[axis] = -fixture.quat[axis];
-                const Mat4 pose = instance_transform(fixture);
+                const Mat4 pose = instance_transform(s);
                 const Vec3 face = transform_point(pose, {0, 0, .04f});
                 keypads_.push_back({i, uparam16(s, 5), uparam16(s, 1), pose, face});
                 // Lock_Create (0x1ae1f8): p6 marks the locks that start open on the easiest difficulty.
@@ -1080,14 +1067,12 @@ std::optional<SpObjects::SecurityFeed> SpObjects::security_feed() const {
     return SecurityFeed{active.eye, active.forward, number, count};
 }
 
-std::optional<std::size_t> SpObjects::security_monitor_at(const Vec3& center, float radius, const Vec3& actor) const {
+std::optional<std::size_t> SpObjects::security_monitor_at(const Vec3& center, float radius, const Vec3&) const {
     std::optional<std::size_t> match;
     float nearest = radius * radius;
     for (const auto& monitor : monitors_) {
-        const auto& pose = level_.placements()[monitor.placement].transform;
+        // Monitor_Activate (0x1b0058) has no facing test.
         const Vec3 origin = placement_pos(monitor.placement);
-        const Vec3 front{pose[8], pose[9], pose[10]};
-        if (dot(actor - origin, front) < .1f) continue;
         const float distance = dist2(center, origin);
         if (distance >= nearest) continue;
         for (std::size_t i = 0; i < sensors_.size(); ++i) {
@@ -2443,19 +2428,6 @@ void SpObjects::tick_damage(const std::vector<Toucher>& touchers, const WeaponEv
             continue;
         }
         const Vec3 origin = placement_pos(se.placement);
-        if (level_id_ == 0x07000014 && world && !se.framed) {
-            se.framed = true;
-            // Some editor lens axes point into a lintel. Use the nearest
-            // unobstructed heading so both the feed and sight cone face the room.
-            const Vec3 axis = se.forward;
-            for (float yaw : {0.f, -.5f, .5f, -1.f, 1.f, -1.57f, 1.57f}) {
-                const float c = std::cos(yaw), s = std::sin(yaw);
-                const Vec3 heading{axis[0] * c + axis[2] * s, axis[1], axis[2] * c - axis[0] * s};
-                if (!world->line_of_sight(se.eye, se.eye + heading * 2.0f, pick::kIgnoreGhost)) continue;
-                se.forward = heading;
-                break;
-            }
-        }
         bool trip = false;
         for (const Toucher& t : touchers) {
             if (!t.is_player) continue;

@@ -370,7 +370,6 @@ private:
         std::uint16_t alarm_channel = 0, gate_channel = 0;
         std::uint16_t group = 0; // monitor selector (param 6)
         Vec3 eye{}, forward{};
-        bool framed = false;
         float range = 20.0f;      // param 2 (`+64`)
         float half_sin = 0.10f;   // param 1 (`+60 = sin(p1 * 0.5 deg)` [INFERENCE])
         bool tripped = false;
