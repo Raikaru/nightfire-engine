@@ -578,6 +578,25 @@ void CollisionWorld::add_model(const Level& level, std::size_t handle, std::size
     add_solid(handle, transform, std::move(collision));
 }
 
+void CollisionWorld::add_two_sided_model(const Level& level, std::size_t handle, std::size_t chunk, std::size_t model,
+                                         const Mat4& transform) {
+    const Bytes data = level.chunks().at(chunk).chunk.models.at(model).collision;
+    if (data.empty()) return;
+    auto collision = std::make_shared<Collision>(parse_collision(data));
+    if (collision->boxes.empty()) return;
+    const std::size_t count = collision->tris.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        CollisionTri back = collision->tris[i];
+        std::swap(back.v[1], back.v[2]);
+        back.normal = back.normal * -1.0f;
+        back.plane_d = -back.plane_d;
+        collision->tris.push_back(back);
+    }
+    const auto root = collision->boxes.front();
+    collision->boxes = {{root.min, root.max, true, -1, -1, 0, std::uint16_t(collision->tris.size())}};
+    add_solid(handle, transform, std::move(collision));
+}
+
 void CollisionWorld::add_floor(std::size_t handle, const Mat4& transform, const Vec3& min, const Vec3& max) {
     const Vec3 a = min;
     const Vec3 b{max[0], min[1], min[2]};

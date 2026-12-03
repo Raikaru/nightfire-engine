@@ -3,6 +3,7 @@
 
 #include "app/campaign_results.hpp"
 #include "app/movie.hpp"
+#include "app/glass_shards.hpp"
 #include "app/sp_debug.hpp"
 #include "game/sp_state_ids.hpp"
 #include "game/drone_sm.hpp"
@@ -291,6 +292,7 @@ struct SpSession::Impl {
     std::map<std::pair<std::uint32_t, std::uint32_t>, std::unique_ptr<CharacterInstance>> script_characters;
     std::unique_ptr<drone::DroneRenderer> drone_renderer;
     SpDebugOverlay debug_overlay;
+    GlassShards glass_shards;
     long debug_tick = 0;
     ViewModel previous_viewmodel{};
     MenuFile level_menu;
@@ -459,6 +461,15 @@ struct SpSession::Impl {
         effects = std::make_unique<WeaponEffects>(weapons->table(), *bank, &fx_sprites);
         effects->set_map_lights(bank->lights());
         effects->set_level(level.get());
+        effects->set_debris_collision([this](const Vec3& from, const Vec3& to) -> std::optional<WeaponEffects::DebrisHit> {
+            auto hit = world->collision().ray(from, to, pick::kIgnoreGhost);
+            if (const auto* moving = world->objects().moving_meshes()) {
+                const auto other = moving->ray(from, to, pick::kIgnoreGhost);
+                if (other && (!hit || other->dist < hit->dist)) hit = other;
+            }
+            if (!hit) return std::nullopt;
+            return WeaponEffects::DebrisHit{hit->point, hit->normal};
+        });
         for (const BinEntry& e : parse_bin_archive(Bytes(bin_bytes))) {
             if (e.type != EntryType::Script || (e.hash != 0x06000052 && e.hash != 0x060007C4)) continue;
             try {
@@ -834,6 +845,13 @@ struct SpSession::Impl {
         poll_mission();
         effects->consume(weapons->events());
         effects->tick(timing.FRAME_RATE_MUL, weapons->projectiles());
+        if (mission_sys) {
+            for (const std::size_t pane : mission_sys->objects().take_shattered())
+                glass_shards.shatter(*level, level->placements()[pane], world->player(0)->eye());
+            for (const auto& piece : mission_sys->objects().take_break_debris())
+                effects->surface_debris(piece.point, piece.normal, piece.surface);
+        }
+        glass_shards.tick(float(timing.REC_FRAME_RATE));
         if (drones) effects->track_drone_shots(*drones);
         audio_frame(previous_pos);
         maybe_give();
@@ -1155,6 +1173,7 @@ struct SpSession::Impl {
             }
         }
         effects->draw(wc, aspect, *chars, weapons->projectiles(), interpolation);
+        glass_shards.draw(renderer->view_projection(wc, aspect));
         glClear(GL_DEPTH_BUFFER_BIT);
         ViewModel vm = weapons->viewmodel(0);
         if (vm.visible && previous_viewmodel.visible && vm.weapon == previous_viewmodel.weapon) {

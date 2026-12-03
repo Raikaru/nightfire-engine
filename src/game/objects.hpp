@@ -339,6 +339,8 @@ public:
         std::size_t damaged_model = SIZE_MAX;
         std::size_t damaged_placement = SIZE_MAX;  // disabled reference for a separately placed wreck
         bool precise_hits = false;
+        bool is_break = false;         // class 32 (Break_Create); the rest are Destroy objects
+        std::uint32_t break_type = 0;  // Break p0: 2 = glass (shatters into shards)
         bool mounted_laser_gate = false;
         float laser_scorch = 0;
         float signal_frames = 0;
@@ -346,6 +348,14 @@ public:
         std::uint8_t blast_power = 0;
     };
     const std::vector<Breakable>& breakables() const { return breakables_; }
+    // Placements of glass broken since the last call, for the shard effect.
+    std::vector<std::size_t> take_shattered() { return std::exchange(shattered_, {}); }
+    // Debris thrown by props broken since the last call (Debris_Create_Loop).
+    struct BreakDebris {
+        Vec3 point, normal;
+        int surface;
+    };
+    std::vector<BreakDebris> take_break_debris() { return std::exchange(break_debris_, {}); }
 
 private:
     void add_mounted_gun(std::size_t placement, std::uint16_t weapon);
@@ -526,6 +536,8 @@ private:
     std::vector<std::size_t> hides_;  // placements the static pass must skip (doors/rotors/broken/taken)
     std::vector<DynamicBlocker> dynamic_blockers_;
     std::vector<SoundRequest> sounds_;
+    std::vector<std::size_t> shattered_;
+    std::vector<BreakDebris> break_debris_;
     std::vector<std::uint32_t> music_;
     std::vector<Text> texts_;
     // World-space bounds per placement with collision (touch tests + movers).

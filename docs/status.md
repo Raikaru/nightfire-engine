@@ -80,6 +80,49 @@ the door-leaf pick test, searchlight base yaw, script-driven movers composed wit
 transform, and trigger volumes on rotated placements. The counts are large: 479 rotated placements on
 `07000014`, 163 on `07000005`, 154 on `0700000a`.
 
+## Breakable glass and props (2026-12-03, uncommitted at the time of writing)
+
+Class 32 objects, from `Break_Create` (`0x12c230`), `Break_Update` (`0x12bfd8`), `Break_ApplyDamage`
+(`0x12c128`) and `Break_Kill` (`0x12b970`):
+
+- p0 is the type (2 = glass), p1 the hit points, p2 a collision filter (not a sound).
+- A hit subtracts the weapon's own damage; the object breaks when the total drops below zero. All 35 glass
+  panes on Double Cross 1 and 3 have 0 hit points, so any damaging hit breaks them.
+- Glass plays sound 46 and turns into shards. Other types play 1522 or 1523 (41 in 100 for 1522).
+- `Break_DoBreak` (script event 10) finds objects by their world bounding sphere.
+
+What the port did wrong: it tested impacts against a 1.5 m radius around the placement origin, but many
+panes are modelled far from their origin (up to 37 m on Double Cross 3), so those never broke. Break
+objects had no collision at all, so bullets and the player passed through. Damage was a flat 25, p2 was
+played as a sound, and there were no shards.
+
+Now: break objects with a collision mesh are solid for the player and for shots until broken, hits are
+matched to the object's own mesh, and glass shatters into falling shards (`src/app/glass_shards.cpp`).
+
+Port-specific choices: glass panes get a second, reversed copy of their triangles because the ray test
+culls back faces and the stored panes face one way (how the original hits them from behind was not
+worked out). The shard effect cuts the pane's render mesh into small triangles; the original builds its
+own shatter list in `psiCreateBreakableData` (`0x117418`), not ported.
+
+Non-glass break objects throw debris: `Debris_Create_Loop` (`0x1ed548`) visits every third collision
+triangle and calls `Debris_Create` (`0x1aaa00`) there, which spawns the surface row's debris model
+(`EffectInfo` +116 hash, +120 speed, +124 spin, +129 life) at half speed along the triangle's normal,
+scale 0.4 to 0.5. `Debris_Update` (`0x1aac00`) moves it, applies gravity and tumbles it, then fades it
+after its life. The port does the same through `WeaponEffects::surface_debris`. Differences: the
+material comes from each triangle instead of the hit that broke the object, chunks collide with the world and
+moving geometry by a ray per tick and bounce until they settle (the original's landing was not read),
+they shrink at the end of the 255-frame fade instead of fading in alpha, and the
+random draws do not use the shared game RNG. Capped at 96 chunks per break.
+
+Not done: on `07000001` the original also lets an NPC walking into a type-2 pane break it
+(`Break_Update` subtracts 20 times the distance moved), and shooting a breakable there alerts nearby
+guards (`0x138588`). Bullet impacts on ordinary walls do not throw debris chunks yet, although
+`Debris_Create` is the routine they would use. Destroy objects (class 225) are unchanged.
+
+Verified on one pane (`07000001` #121) and one pot plant (`07000002` #142) with forced breaks: ray hits
+from both faces of the pane before and none after, shards drawn; 46 ceramic chips thrown from the
+plant. Not played, and nothing was broken by an actual shot.
+
 ## Done, but simplified or inferred
 
 - **Fuse boxes outside Countdown.** The original (`FuseBox_Create` `0x1b0448`, `FuseBox_Update`

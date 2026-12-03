@@ -124,6 +124,11 @@ struct SurfaceEffect {
     std::uint16_t ricochet_sound = 0; // +24 SFX id
     std::uint8_t ricochet_prob = 0;   // +26 Effect_RicochetProb: Rand(prob) test
     float restitution = 0;            // +28 speed kept by a bouncing projectile
+    // Debris_Create (0x1aaa00): the chunk a hit on this surface throws off.
+    std::uint32_t debris_gfx = 0;     // +116 model hash (0 = none)
+    float debris_speed = 0;           // +120 units per second; a chunk leaves at half of it along the normal
+    float debris_spin = 0;            // +124 range of the per-frame tumble
+    std::uint8_t debris_life = 0;     // +129 frames: each chunk lives between half and all of it, then fades
 };
 
 class WeaponTable {

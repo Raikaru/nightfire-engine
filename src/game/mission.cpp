@@ -413,6 +413,8 @@ void MissionSystem::update_moving_geometry(World& world) {
         auto [where, added] = breakable_models_.try_emplace(prop.placement, model);
         if (added || where->second != model) {
             if (model == SIZE_MAX) moving_geometry_->set_model_enabled(prop.placement, false);
+            else if (prop.is_break && prop.break_type == 2)
+                moving_geometry_->add_two_sided_model(level_, prop.placement, p.chunk, model, p.transform);
             else moving_geometry_->set_object_model(level_, prop.placement, model);
             where->second = model;
         }

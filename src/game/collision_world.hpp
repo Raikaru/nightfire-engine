@@ -158,6 +158,10 @@ public:
     void set_object_model(const Level& level, std::size_t placement, std::size_t model);
     void add_model(const Level& level, std::size_t handle, std::size_t chunk, std::size_t model,
                    const Mat4& transform, std::optional<std::uint8_t> material = std::nullopt);
+    // A thin sheet (a glass pane) that rays must hit from either face: the stored triangles face one way
+    // and ray tests cull back faces.
+    void add_two_sided_model(const Level& level, std::size_t handle, std::size_t chunk, std::size_t model,
+                             const Mat4& transform);
     void add_floor(std::size_t handle, const Mat4& transform, const Vec3& min, const Vec3& max);
     void move_model(std::size_t handle, const Mat4& transform);
     void set_model_enabled(std::size_t handle, bool enabled);

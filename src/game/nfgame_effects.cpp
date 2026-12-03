@@ -178,6 +178,33 @@ std::pair<std::size_t, std::size_t> WeaponEffects::resolve_model(std::uint32_t h
 }
 
 void WeaponEffects::tick(float mul, const std::vector<Projectile>& projectiles) {
+    // Debris_Update (0x1aac00): move, fall, tumble; after its life a chunk fades away.
+    for (SurfaceChunk& c : surface_chunks_) {
+        c.previous_pos = c.pos;
+        if (!c.resting) {
+            const Vec3 next = c.pos + c.vel * mul;
+            c.vel[1] -= 9.8f / 3600.0f * mul;
+            c.euler = c.euler + c.spin * mul;
+            const auto hit = debris_ray_ ? debris_ray_(c.pos, next) : std::nullopt;
+            if (!hit) {
+                c.pos = next;
+            } else {
+                // Bounce off whatever it met, losing most of its speed; once it is slow on something
+                // close to level it lies there.
+                const Vec3& n = hit->normal;
+                c.pos = hit->point + n * 0.02f;
+                c.vel = (c.vel - n * (1.3f * dot(c.vel, n))) * 0.45f;
+                c.spin = c.spin * 0.4f;
+                if (n[1] > 0.6f && length(c.vel) < 0.02f) {
+                    c.resting = true;
+                    c.vel = {};
+                }
+            }
+        }
+        if (c.life > 0) c.life -= mul;
+        else c.fade -= mul / 255.0f;   // the original takes 255 frames to fade a chunk out
+    }
+    std::erase_if(surface_chunks_, [](const SurfaceChunk& c) { return c.fade <= 0; });
     muzzle_flash_added_.fill(false);
     // DynamicLights::update is one Light_Update tick; run it mul times for mul 60 Hz frames.
     for (int i = 0; i < std::max(1, int(mul + 0.5f)); ++i) lights_.update(switches_);
@@ -279,8 +306,39 @@ void WeaponEffects::spawn_blast_debris(Playback& pb) {
         pb.debris.push_back(d);
     }
 }
+void WeaponEffects::surface_debris(const Vec3& point, const Vec3& normal, int surface) {
+    const SurfaceEffect& row = table_.surface(surface);
+    if (row.debris_gfx == 0 || surface_chunks_.size() >= 160) return;
+    const auto [chunk, model] = resolve_model(row.debris_gfx);
+    if (chunk == SIZE_MAX) return;
+    // Visual only, so these draws stay off the shared game RNG.
+    std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+    SurfaceChunk c;
+    c.pos = c.previous_pos = point;
+    c.chunk = chunk;
+    c.model = model;
+    c.scale = 0.4f + 0.1f * unit(flash_rng_);
+    const float life = float(row.debris_life);
+    c.life = life * 0.5f + life * 0.5f * unit(flash_rng_);
+    c.vel = normal * (0.5f * row.debris_speed / 60.0f);
+    for (float& axis : c.spin) axis = (unit(flash_rng_) - 0.5f) * row.debris_spin;
+    surface_chunks_.push_back(c);
+}
+
 std::vector<LevelRenderer::ObjectDraw> WeaponEffects::take_blast_draws(float interpolation) {
     std::vector<LevelRenderer::ObjectDraw> out;
+    for (const SurfaceChunk& c : surface_chunks_) {
+        const Vec3 p = c.previous_pos + (c.pos - c.previous_pos) * interpolation;
+        const float cx = std::cos(c.euler[0]), sx = std::sin(c.euler[0]);
+        const float cy = std::cos(c.euler[1]), sy = std::sin(c.euler[1]);
+        const float cz = std::cos(c.euler[2]), sz = std::sin(c.euler[2]);
+        const float k = c.scale * std::min(1.0f, c.fade * (255.0f / 60.0f));   // no alpha here: shrink at the end
+        out.push_back({c.chunk, c.model,
+                       {cy * cz * k, sz * k, -sy * cz * k, 0,
+                        (sx * sy - cx * cy * sz) * k, cx * cz * k, (sx * cy + cx * sy * sz) * k, 0,
+                        (cx * sy + sx * cy * sz) * k, -sx * cz * k, (cx * cy - sx * sy * sz) * k, 0,
+                        p[0], p[1], p[2], 1}});
+    }
     for (const auto& pb : playbacks_) {
         const float c = std::cos(pb->yaw), s = std::sin(pb->yaw);
         const float k = pb->radius / 8.0f;  // script scale: grenade radius 8 renders authored size

@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <functional>
+#include <optional>
 #include <random>
 #include <unordered_map>
 #include <chrono>
@@ -88,6 +90,13 @@ public:
     // (model hashes resolved against the level); the script light/sound ride DynamicLights/audio.
     // SP debris draws shared game_rng in original order (`Explode_Update` gate + `Debris_CreateEx`
     // sequence); MP spawns no debris, so MP playback is fully deterministic.
+    struct SurfaceChunk {
+        Vec3 pos{}, previous_pos{}, vel{}, euler{}, spin{};   // vel and spin per 60 Hz frame
+        std::size_t chunk = 0, model = 0;
+        float scale = 0.45f, life = 30, fade = 1;
+        bool resting = false;
+    };
+    std::vector<SurfaceChunk> surface_chunks_;
     struct BlastDebris {
         Vec3 pos{}, vel{};
         std::size_t chunk = 0, model = 0;  // resolved debris model
@@ -99,6 +108,15 @@ public:
     void set_multiplayer(bool mp) { is_mp_ = mp; }  // gates SP-only debris RNG
     // Entity + debris instances for the session's draw_objects call (LevelRenderer::ObjectDraw).
     std::vector<LevelRenderer::ObjectDraw> take_blast_draws(float interpolation = 1.0f);
+    // Debris_Create: one chunk of `surface`'s debris model thrown from `point` along `normal`.
+    void surface_debris(const Vec3& point, const Vec3& normal, int surface);
+    // What debris chunks collide with: the nearest hit point and surface normal on the segment, if any.
+    struct DebrisHit {
+        Vec3 point, normal;
+    };
+    using DebrisRay = std::function<std::optional<DebrisHit>(const Vec3& from, const Vec3& to)>;
+    void set_debris_collision(DebrisRay ray) { debris_ray_ = std::move(ray); }
+    DebrisRay debris_ray_;
     std::vector<LevelRenderer::ObjectDraw> projectile_draws(const std::vector<Projectile>& projectiles,
                                                            float interpolation,
                                                            const Projectile* camera_projectile = nullptr);

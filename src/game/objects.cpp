@@ -280,12 +280,22 @@ void SpObjects::build() {
             triggers_.push_back(t);
             break;
         }
-        case 32: {  // Break_Create: hp = param 1, sound = param 2
+        case 32: {  // Break_Create (0x12c230): p0 type (2 = glass), p1 hit points, p2 collision filter
             Breakable b;
             b.placement = i;
-            b.hp = float(std::max<std::int32_t>(1, std::int32_t(uparam(s, 1))));
-            b.sound = uparam(s, 2);
-            b.center = placement_pos(i);
+            b.is_break = true;
+            b.break_type = uparam(s, 0);
+            // Break_Update / Break_ApplyDamage subtract the hit's damage and break once the total goes
+            // below zero. Every pane on the disc has 0 hit points, so any damaging hit breaks it.
+            b.hp = float(std::int32_t(uparam(s, 1)));
+            // The object is hit through its own collision mesh and found by its world sphere
+            // (Break_DoBreak). Many panes are modelled far from their placement origin, so the origin
+            // is no use for either.
+            const auto& model = level_.chunks()[p.chunk].chunk.models[p.model];
+            b.precise_hits = !model.collision.empty();
+            const Vec3 centre = transform_point(p.transform, {model.params[0], model.params[1], model.params[2]});
+            b.center = {centre[0], centre[1], centre[2]};
+            b.radius = std::max(model.params[3], 0.1f);
             breakables_.push_back(b);
             break;
         }
@@ -1528,6 +1538,33 @@ bool SpObjects::any_door_open() const {
 void SpObjects::smash(Breakable& b, WeaponSystem* weapons) {
     b.broken = true;
     if (b.signal_frames <= 0) channels_.set(b.out_channel, true);
+    if (b.is_break) {
+        // Break_Kill (0x12b970): glass always plays 46; anything else draws one of two smash sounds.
+        const std::uint32_t sound = b.break_type == 2 ? 46u : game_rng().random() % 100 < 41 ? 1522u : 1523u;
+        sounds_.push_back({sound, b.center, true});
+        if (b.break_type == 2) {
+            shattered_.push_back(b.placement);
+        } else {
+            // Debris_Create_Loop (0x1ed548): a chunk leaves every third collision triangle along that
+            // triangle's normal. The original takes the material from the hit that broke the object
+            // (16 when it has none); the triangle's own material stands in for it here.
+            const Placement& p = level_.placements()[b.placement];
+            const Bytes data = level_.chunks()[p.chunk].chunk.models[p.model].collision;
+            if (!data.empty()) {
+                const Collision shape = parse_collision(data);
+                for (std::size_t i = 0; i < shape.tris.size() && break_debris_.size() < 96; i += 3) {
+                    const CollisionTri& tri = shape.tris[i];
+                    const Vec3 middle = (tri.v[0] + tri.v[1] + tri.v[2]) * (1.0f / 3.0f);
+                    const Mat4& m = p.transform;
+                    const Vec3 n = tri.normal;
+                    const Vec3 world_normal{m[0] * n[0] + m[4] * n[1] + m[8] * n[2], m[1] * n[0] + m[5] * n[1] + m[9] * n[2],
+                                            m[2] * n[0] + m[6] * n[1] + m[10] * n[2]};
+                    const int surface = (tri.material & 0x3F) != 0 ? tri.material & 0x3F : 16;
+                    break_debris_.push_back({transform_point(m, middle), normalised(world_normal), surface});
+                }
+            }
+        }
+    }
     if (b.sound != 0 && b.sound != 0xFFFF) sounds_.push_back({b.sound, b.center, true});
     if (weapons && b.blast_power != 0) {
         WeaponDef blast;
@@ -2398,12 +2435,16 @@ void SpObjects::tick_damage(const std::vector<Toucher>& touchers, const WeaponEv
             const bool hit = b.precise_hits
                 ? im.placement == b.placement
                 : dist2(im.point, b.center) < (b.radius + .5f) * (b.radius + .5f);
-            if (hit) b.hp -= 25.0f;
+            if (!hit) continue;
+            float damage = 25.0f;
+            if (b.is_break && weapons && im.weapon > 0 && im.weapon < WeaponTable::kWeaponCount)
+                damage = weapons->table().weapon(im.weapon).damage;
+            b.hp -= damage;
         }
         for (const ExplosionEvent& ex : weapon_events.explosions) {
             if (dist2(ex.position, b.center) < (b.radius + ex.radius) * (b.radius + ex.radius)) b.hp -= 100.0f;
         }
-        if (b.hp <= 0) smash(b);
+        if (b.is_break ? b.hp < 0 : b.hp <= 0) smash(b);
     }
     for (const Breakable& b : breakables_) {
         if (b.damaged_placement != SIZE_MAX) hides_.push_back(b.damaged_placement);

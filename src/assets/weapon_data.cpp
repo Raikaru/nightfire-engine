@@ -383,6 +383,10 @@ WeaponTable WeaponTable::from_elf(const Elf32& elf) {
         e.ricochet_sound = load<std::uint16_t>(fx, o + 24);
         e.ricochet_prob = fx[o + 26];
         e.restitution = load<float>(fx, o + 28);
+        e.debris_gfx = load<std::uint32_t>(fx, o + 116);
+        e.debris_speed = load<float>(fx, o + 120);
+        e.debris_spin = load<float>(fx, o + 124);
+        e.debris_life = fx[o + 129];
         t.surfaces_.push_back(std::move(e));
     }
 
