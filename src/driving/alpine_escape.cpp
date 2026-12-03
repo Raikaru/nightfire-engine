@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numbers>
 
 namespace nf::driving {
@@ -26,6 +27,9 @@ constexpr float kReleaseDot = 0.978f;
 // physics data, which is not decoded; these are the port's measurements of the model.
 constexpr float kSledTriggerRadius = 1.5f;
 constexpr Vec3 kSledTriggerHalf{0.6f, 0.6f, 1.5f};
+constexpr float kSoldierHealthScale = 12.0f / 30.0f;
+constexpr float kSoldierRange = 75.0f;          // sqrt of the range-squared base 5625
+constexpr float kSoldierFireInterval = 1.0f;    // 60 ticks
 constexpr float kHeadOnSeconds = 3.4f;
 constexpr float kGateCutSeconds = 3.8f;
 constexpr float kSceneFps = 30.0f;
@@ -227,6 +231,21 @@ AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const Mi
     shutter_opened_at_.fill(-1.0f);
     if (scripted) {
         script_ = std::make_unique<ScriptRuntime>(carp);
+        script_yaw_ = yaw_;
+        for (const CarpEntry* entry : carp.find("AISp")) {
+            const Bytes bytes = carp.payload(*entry, entry->size);
+            for (std::size_t k = 0; k + 112 <= bytes.size(); k += 112)
+                spline_names_.emplace_back(load_cstr(bytes.subspan(k, 112), 68));
+        }
+        // Road segments join two `rn` nodes (word +12: low half, high half), which `data.route` holds in order.
+        for (const CarpEntry* entry : carp.find("rs")) {
+            const Bytes bytes = carp.payload(*entry, entry->size ? entry->size : 100);
+            if (bytes.size() < 80) continue;
+            const auto nodes = load<std::uint32_t>(bytes, 12);
+            const std::size_t a = nodes & 0xffff, b = nodes >> 16;
+            if (a < data.route.size() && b < data.route.size())
+                road_speeds_.push_back({data.route[a], data.route[b], load<float>(bytes, 76)});
+        }
         // AIEl records of kind 0 are the soldiers on foot. Each waits where it was placed until the script
         // activates it. They go after the sleds so the indices above stay valid.
         int element = 0;
@@ -236,13 +255,61 @@ AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const Mi
                 if (load<std::uint32_t>(bytes, k + 0x44) != 0) continue;
                 const Vec3 position{load<float>(bytes, k + 0x30), load<float>(bytes, k + 0x34),
                                     load<float>(bytes, k + 0x38)};
-                guards_.push_back({.position = position, .destination = position, .element = element,
-                                   .dormant = true});
+                // Health is the float at +0x4C (75, 150 or 300 here). The port's gun does 12 a hit where the
+                // snowmobile gun's table entry reads 30, so health is scaled by the same 12 / 30.
+                const auto range_class = load<std::uint32_t>(bytes, k + 0x74);
+                guards_.push_back({.position = position, .destination = position,
+                                   .health = load<float>(bytes, k + 0x4C) * kSoldierHealthScale,
+                                   .element = element, .dormant = true,
+                                   .accuracy = int(load<std::int32_t>(bytes, k + 0x68)),
+                                   .damage_modifier = int(load<std::int32_t>(bytes, k + 0x64)),
+                                   .range = kSoldierRange * (range_class == 2 || range_class == 4 ? 2.0f : 1.0f)});
             }
         }
     }
     if (checkpoint != DrivingCheckpoint::Garage) start_at(session, checkpoint);
     update_camera(session);
+}
+
+// One soldier shot at the sled (EFireWeapon, AI branch 0x14d214). A roll under the soldier's accuracy is aimed
+// exactly; otherwise the aim wanders by up to 0.03 rad on each axis and may still land on the sled. A hit is
+// 10 points (weapon table entry 0) of the player's 8000, here on the port's scale of 100.
+float AlpineEscape::soldier_shot(const Guard& guard, float distance) {
+    const auto roll = [&] {
+        soldier_random_ = soldier_random_ * 1664525u + 1013904223u;
+        return float(soldier_random_ >> 8) / 16777216.0f;
+    };
+    bool hit = roll() * 100.0f < float(std::clamp(guard.accuracy, 0, 100));
+    if (!hit) {
+        const float spread = 2.0f * 0.015f * distance;
+        hit = std::abs((roll() * 2.0f - 1.0f) * spread) < kSledTriggerHalf[0] &&
+              std::abs((roll() * 2.0f - 1.0f) * spread) < kSledTriggerHalf[1];
+    }
+    const float modifier = float(std::clamp(guard.damage_modifier + 100, 0, 200)) / 100.0f;
+    return hit ? 10.0f * modifier * (100.0f / 8000.0f) : 0.0f;
+}
+
+float AlpineEscape::road_speed(const Vec3& position) const {
+    float best = std::numeric_limits<float>::max(), speed = 0;
+    for (const RoadSpeed& road : road_speeds_) {
+        const Vec3 along = road.b - road.a;
+        const float span = dot(along, along);
+        const float t = span > 0 ? std::clamp(dot(position - road.a, along) / span, 0.0f, 1.0f) : 0.0f;
+        const Vec3 offset = position - (road.a + along * t);
+        const float distance = dot(offset, offset);
+        if (distance < best) {
+            best = distance;
+            speed = road.speed;
+        }
+    }
+    return speed;
+}
+
+void AlpineEscape::reset_aim() {
+    // After a cut the script says where the gunner looks (ESetAutoDriveCamOnMovie): back over the tail
+    // (180) early on, ahead (0) later. The staged opening always looked ahead.
+    yaw_ = script_ ? script_yaw_ : 0.0f;
+    pitch_ = 0;
 }
 
 float AlpineEscape::shutter_lift(std::size_t shutter) const {
@@ -301,14 +368,32 @@ void AlpineEscape::event(const ScriptEvent& event, bool) {
         script_sounds_->push_back({sound->text, script_->triggers()[std::size_t(where->index)].pos, 0.85f, false,
                                    bank->text});
     } else if (name == "EAutoDriveSpeedChange") {
-        if (!event.args.empty() && event.args[0].as_float() > 0) leave_garage_ = true;
+        if (event.args.empty()) return;
+        drive_factor_ = event.args[0].as_float();
+        if (drive_factor_ > 0) leave_garage_ = true;
+    } else if (name == "EPlayCameraSpline") {
+        const ScriptArg* spline = arg(0, Kind::AiSpline);
+        if (!spline || std::size_t(spline->index) >= spline_names_.size()) return;
+        const std::string& path = spline_names_[std::size_t(spline->index)];
+        if (path == "path_ChickenCamera") head_on_cut_ = true;
+        else if (path == "path_GateCamera") gate_cut_ = true;
+        else return;
+        cut_over_ = false;
+    } else if (name == "EEndCameraAnim") {
+        cut_over_ = true;
+    } else if (name == "ESetAutoDriveCamOn" || name == "ESetAutoDriveCamOnMovie") {
+        // Start yaw in degrees (the second argument is pitch). Taken as relative to the sled, like the port's
+        // aim; the original's reference frame was not confirmed.
+        if (event.args.empty()) return;
+        script_yaw_ = wrap(event.args[0].as_float() * std::numbers::pi_v<float> / 180.0f);
+        if (!exterior()) reset_aim();
     }
 }
 
 float AlpineEscape::target_health(int kind, int ai_element) {
     if (kind != 4) return 1;
     const Guard* guard = soldier(ai_element);
-    return guard ? guard->health / 36.0f : 1;
+    return guard ? guard->health / kSoldierHealthScale : 1;
 }
 
 void AlpineEscape::start_at(DriveSession& session, DrivingCheckpoint checkpoint) {
@@ -333,7 +418,7 @@ void AlpineEscape::start_at(DriveSession& session, DrivingCheckpoint checkpoint)
     std::size_t point = forest_checkpoint_;
     stage_ = Stage::ForestRun;
     stage_time_ = 0;
-    yaw_ = pitch_ = 0;
+    reset_aim();
     speed_ = 19.0f;
     if (checkpoint == DrivingCheckpoint::Gate) {
         point = gate_stop_;
@@ -399,7 +484,7 @@ void AlpineEscape::advance_driver(DriveSession& session) {
         }
         stage_ = Stage::Escape;
         stage_time_ = 0;
-        yaw_ = pitch_ = 0;
+        reset_aim();
         lock_.reset();
     }
     if (stage_ == Stage::Escape && exit_door_lift_ < 3.2f) {
@@ -410,7 +495,7 @@ void AlpineEscape::advance_driver(DriveSession& session) {
         if (stage_time_ >= 2.5f) {
             stage_ = Stage::Chase;
             stage_time_ = 0;
-            yaw_ = pitch_ = 0;
+            reset_aim();
         }
     }
     if (stage_ == Stage::TrailEnd) return;
@@ -438,16 +523,18 @@ void AlpineEscape::advance_driver(DriveSession& session) {
     }
     if (stage_ == Stage::GateCut) {
         gate_closure_ = std::clamp(stage_time_ / 1.8f, 0.0f, 1.0f);
-        if (stage_time_ >= kGateCutSeconds) {
+        // The staged length stands when the script is absent; with it, a generous limit is only a backstop.
+        if (script_ ? cut_over_ || stage_time_ >= 2.0f * kGateCutSeconds : stage_time_ >= kGateCutSeconds) {
             stage_ = Stage::GateApproach;
             stage_time_ = 0;
-            yaw_ = pitch_ = 0;
+            reset_aim();
         }
     }
-    if (stage_ == Stage::HeadOn && stage_time_ >= kHeadOnSeconds) {
+    if (stage_ == Stage::HeadOn &&
+        (script_ ? cut_over_ || stage_time_ >= 2.0f * kHeadOnSeconds : stage_time_ >= kHeadOnSeconds)) {
         stage_ = Stage::ForestRun;
         stage_time_ = 0;
-        yaw_ = pitch_ = 0;
+        reset_aim();
     }
     if (stage_ == Stage::Escape && token_revealed_ && !pickup_path_.empty() &&
         waypoint_ <= 7 && session.player_position()[2] < -296.0f) {
@@ -458,10 +545,21 @@ void AlpineEscape::advance_driver(DriveSession& session) {
     Vec3 p = session.player_position();
     const bool cut = stage_ == Stage::Escape && waypoint_ + 2 >= path.size();
     const bool approach = stage_ == Stage::GateApproach || stage_ == Stage::GateCut;
-    const float target_speed = (stage_ == Stage::Ravine || chalet_chase()) ? 23.0f
+    float target_speed = (stage_ == Stage::Ravine || chalet_chase()) ? 23.0f
         : stage_ == Stage::HeadOn || approach ? 8.0f
         : stage_ == Stage::Escape && !cut ? 15.0f : 19.0f;
     const bool stopping = approach && waypoint_ == gate_stop_;
+    // On the script, the factor sets the pace. A factor of zero is a scripted halt (the sled stops a second
+    // before the head-on cut). It is honoured on the open course; inside the staged cuts and after the gate,
+    // where the script is not driving the stages yet, the staged speed stands in for it, as it does if a
+    // halt outlasts five seconds.
+    if (script_) {
+        const bool open_course = stage_ == Stage::Escape || stage_ == Stage::Chase || stage_ == Stage::Pursuit ||
+                                 stage_ == Stage::ForestRun;
+        halted_ = drive_factor_ <= 0 && open_course ? halted_ + kStep : 0.0f;
+        if (const float limit = road_speed(p); limit > 0 && (drive_factor_ > 0 || (open_course && halted_ < 5.0f)))
+            target_speed = drive_factor_ * limit;
+    }
     const float brake_speed = stopping ? std::max(2.0f, std::sqrt(15.0f * length(path[waypoint_] - p))) : target_speed;
     const float desired_speed = std::min(target_speed, brake_speed);
     speed_ += std::clamp(desired_speed - speed_, -9.0f * kStep, 8.0f * kStep);
@@ -502,7 +600,7 @@ void AlpineEscape::advance_driver(DriveSession& session) {
     if (stage_ == Stage::Ravine && waypoint_ == chalet_entry_) {
         stage_ = Stage::ChaletInterior;
         stage_time_ = 0;
-        yaw_ = pitch_ = 0;
+        reset_aim();
         lock_.reset();
         return;
     }
@@ -517,12 +615,16 @@ void AlpineEscape::advance_driver(DriveSession& session) {
     }
     // The sled clears the grate before its camera reaches the drain mouth.
     if (stage_ == Stage::Pursuit && p[0] >= kGratePosition[0] - 1.8f) grate_broken_ = true;
-    if (stage_ == Stage::Pursuit && p[0] >= 963.5f) {
+    // The cuts start where the script plays their camera. The staged positions remain for checkpoint starts
+    // and, a little further on, as a backstop should a trigger be missed.
+    if (stage_ == Stage::Pursuit && (script_ ? head_on_cut_ || p[0] >= 1000.0f : p[0] >= 963.5f)) {
+        head_on_cut_ = false;
         stage_ = Stage::HeadOn;
         stage_time_ = 0;
         lock_.reset();
     }
-    if (stage_ == Stage::ForestRun && p[0] >= 1508.5f) {
+    if (stage_ == Stage::ForestRun && (script_ ? gate_cut_ || p[0] >= 1545.0f : p[0] >= 1508.5f)) {
+        gate_cut_ = false;
         stage_ = Stage::GateCut;
         stage_time_ = 0;
         lock_.reset();
@@ -562,7 +664,7 @@ void AlpineEscape::advance_bridge(DriveSession& session) {
     waypoint_ = bridge_entry_;
     stage_ = Stage::Ravine;
     stage_time_ = 0;
-    yaw_ = pitch_ = 0;
+    reset_aim();
     helicopter_attack_at_ = clock_ + 0.75f;
 }
 
@@ -1063,7 +1165,16 @@ float AlpineEscape::tick_guards(const DriveSession& session, std::vector<SoundEv
         GroundHit ground;
         if (session.collision().ground_below(g.position + kUp * 0.8f, ground) &&
             std::abs(ground.point[1] - g.position[1]) < 1.8f) g.position[1] = ground.point[1];
-        if (clock_ >= g.fire_at && !g.hold_fire && distance < 48.0f && !exterior() && visible(session, aim_point(g))) {
+        if (g.element >= 0) {
+            // AICharacterEnemyGround (state chooser 0x11bbf0): in range and allowed to fire, it starts a fire
+            // animation every 60 ticks.
+            if (clock_ >= g.fire_at && !g.hold_fire && distance < g.range && !exterior() &&
+                visible(session, aim_point(g))) {
+                g.fire_at = clock_ + kSoldierFireInterval;
+                sounds.push_back({"SFX_par_hmachgun1", g.position, 0.37f});
+                damage += soldier_shot(g, distance);
+            }
+        } else if (clock_ >= g.fire_at && distance < 48.0f && !exterior() && visible(session, aim_point(g))) {
             g.fire_at = clock_ + 1.2f;
             sounds.push_back({"SFX_par_hmachgun1", g.position, 0.37f});
             damage += gate_waiting() ? 0.95f : distance < 24.0f ? 2.2f : 0.75f;

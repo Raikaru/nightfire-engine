@@ -72,6 +72,10 @@ public:
         int element = -1;      // AIEl record of a soldier the mission script controls
         bool dormant = false;  // waiting for the script's EActivateAIElement
         bool hold_fire = false;  // EAIElementFireOff
+        // A script soldier's record values (AIEl +0x68, +0x64, +0x74): chance in percent of an exactly aimed
+        // shot, damage modifier in percent, and firing range.
+        int accuracy = 0, damage_modifier = 0;
+        float range = 0;
     };
 
     struct Barrel {
@@ -205,6 +209,23 @@ private:
     std::array<float, std::size(kShutters)> shutter_opened_at_{};
     bool leave_garage_ = false;
     bool immune_ = false;   // EPlayerSetImmunity
+    // The CPU driver's target speed is the script's factor (EAutoDriveSpeedChange) times the speed stored on
+    // the road segment under the sled (`rs` record +76).
+    struct RoadSpeed {
+        Vec3 a, b;
+        float speed;
+    };
+    std::vector<RoadSpeed> road_speeds_;
+    float drive_factor_ = 0, halted_ = 0;
+    float script_yaw_ = 0;   // ESetAutoDriveCamOn / OnMovie: the gunner's starting yaw, radians
+    // Camera cuts: the script's splines (AISp) are the level's named paths, so EPlayCameraSpline names the
+    // cut to start and EEndCameraAnim ends it.
+    std::vector<std::string> spline_names_;
+    std::uint32_t soldier_random_ = 0x1234567u;
+    float soldier_shot(const Guard& guard, float distance);
+    bool head_on_cut_ = false, gate_cut_ = false, cut_over_ = false;
+    float road_speed(const Vec3& position) const;
+    void reset_aim();
 
     std::vector<Barrel> barrels_;
     std::vector<Blast> blasts_;

@@ -383,6 +383,56 @@ Inferred or missing:
   A player who never fires survives the garage and the run, and dies about 10 s after reaching the gate.
 - Checkpoint starts still use the staged waves: the script's state at a checkpoint cannot be rebuilt yet.
 
+### Sled speed, cuts and soldier fire from the script (2026-12-03, uncommitted, not yet played)
+
+Read from the shipped code:
+
+- `EAutoDriveSpeedChange(f)` (`0x1482f8`) writes one float on the player's AI driver. Each frame the driver's
+  target speed is `f` times the speed stored on the road segment under it (`rs` record +76: 6 to 30 in this
+  level, 25 on most of it). The driver follows the road network with a lookahead and a proportional
+  throttle/brake; acceleration comes from vehicle physics, which is not decoded.
+- `rs` records join two `rn` nodes (word +12, low and high halves); all 330 lengths match the node distances.
+- `ESetAutoDriveCamOn(yaw, pitch)` / `...OnMovie` give the gunner's starting view in degrees: 180 (over the
+  tail) after the first two cuts, 0 (ahead) after the head-on and gate cuts.
+- `EPlayCameraSpline(spline, blend, delay, fov)`: delay is in 60ths of a second, the last number is a field
+  of view (default 33), not a frame rate. `EEndCameraAnim` returns to the normal camera.
+- The script's splines (`AISp`, 112-byte records, name at +68) are the level's named paths. The port's staged
+  cuts already used the same paths: `path_BombCamera`, `path_CollisionSnowMobile` with
+  `path_CollisionCamera1/2`, `path_ChickenCamera`, `path_GateCamera`.
+- `ELetterBoxOn/Off(a)`: 0 slides the bars over 30 frames, non-zero is instant.
+- `EControlToSpline` plays a vehicle along a spline as a keyed animation; `EEndControlToSpline` leaves it in
+  player-control state, so scripts follow it with `EControlToCPU`.
+- **Player health is 8000** in this mission (`MSet` chunk +640, scaled 100 / 95 / 90 % by difficulty).
+  `EDamagePlayer(800)` is therefore 10 %.
+- **Foot soldiers** (`AICharacterEnemyGround`): fire once every 60 ticks when within range (75, doubled for
+  range classes 2 and 4) and allowed to fire. Each shot rolls against the element's accuracy (AIEl +0x68: 0,
+  3, 60 or 70 here, plus 0 / 12 / 25 by difficulty); a failed roll deviates the aim by up to 0.03 rad and can
+  still hit. A hit is 10 points times the element's modifier (+0x64). Soldier health is AIEl +0x4C (75, 150
+  or 300). The snowmobile gun's table entry reads 30 a hit.
+
+In the port now, on a fresh start:
+
+- Sled target speed = script factor times the segment speed, so the pace varies as authored (a crawl past
+  the yard soldiers, full speed before the road cut, a halt one second before the head-on cut).
+- The head-on and gate cuts start when the script plays their camera and end on `EEndCameraAnim`. The
+  staged positions, moved a little further on, remain as a backstop.
+- The gunner's view after each cut comes from the script.
+- Script soldiers use the fire interval, range, accuracy roll, damage and health above. An idle player now
+  reaches the gate hold with most of their health.
+
+Inferred or missing:
+
+- Shots per fire animation are not decoded; one shot per second is assumed, so real damage may be higher.
+- The difficulty accuracy boost is not applied (the driving session's difficulty is not passed in).
+- Whether a deviated shot lands is tested against the port's sled box.
+- The port keeps its own acceleration (8 and 9 units per second squared) and its own path following.
+- A scripted halt is honoured on the open course only; in the staged cuts and after the gate the staged
+  speed is used, and a halt longer than five seconds is overridden so the sled cannot stall.
+- The bomb cut, the road cut (`EControlToSpline`), the bridge, chalet and cave sequences are still staged.
+  Letterbox bars, camera blend, delay and field of view are not applied.
+- `EDamagePlayer` is still not applied (the grate needs the shot pass first). `EPlayerLose` / `EPlayerWin`
+  are not handled; the gate stage's 30-second rule calls stage 20.
+
 ## Done, but simplified or inferred
 
 - **Fuse boxes outside Countdown.** The original (`FuseBox_Create` `0x1b0448`, `FuseBox_Update`
