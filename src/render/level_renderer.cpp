@@ -672,6 +672,11 @@ void LevelRenderer::draw_items(const std::vector<Item>& items, const Camera& cam
 void LevelRenderer::draw(const Camera& cam, float aspect, bool collision_wireframe) {
     glUseProgram(program_);
     glUniform1f(u_ceiling_, options.hdr ? 16.0f : 1.0f);
+    // The shader always declares the normal-map sampler, so unit 1 needs a complete texture even for the
+    // batches that never sample it (sky, see-through, surface detail off). Left unbound, the driver warns
+    // that the unit is unloadable on every such draw.
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, flat_normal_);
     glActiveTexture(GL_TEXTURE0);
     glEnable(GL_DEPTH_TEST);
     bound_material_.reset();
@@ -726,6 +731,11 @@ void LevelRenderer::draw_objects(const Camera& cam, float aspect, const std::vec
     if (objects.empty()) return;
     glUseProgram(program_);
     glUniform1f(u_ceiling_, options.hdr ? 16.0f : 1.0f);
+    // The shader always declares the normal-map sampler, so unit 1 needs a complete texture even for the
+    // batches that never sample it (sky, see-through, surface detail off). Left unbound, the driver warns
+    // that the unit is unloadable on every such draw.
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, flat_normal_);
     glActiveTexture(GL_TEXTURE0);
     glEnable(GL_DEPTH_TEST);
     bound_material_.reset();

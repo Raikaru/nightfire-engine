@@ -102,8 +102,12 @@ void QuadRenderer::draw(const Mat4& vp, const Vec3& center, const Vec3& axis_x, 
     glUniformMatrix4fv(u_mvp_, 1, GL_FALSE, mul(vp, model).data());
     glUniform4f(u_tint_, tint[0], tint[1], tint[2], tint[3]);
     glUniform1i(u_flat_, texture == 0 ? 1 : 0);
+    // A flat quad does not sample, but the shader still declares the sampler: give it a complete texture
+    // so the driver does not report unit 0 as unloadable. soft_dot() creates the texture on first use.
+    const unsigned bound = texture != 0 ? texture : soft_dot();
+    glUseProgram(program_);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, texture);
+    glBindTexture(GL_TEXTURE_2D, bound);
     glBindVertexArray(vao_);
     glDrawArrays(GL_TRIANGLES, 0, 6);
     glBindVertexArray(0);
