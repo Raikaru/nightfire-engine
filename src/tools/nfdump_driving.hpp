@@ -17,4 +17,9 @@ std::size_t validate_driving(const std::filesystem::path& gamedir);
 // `level` is a command-line level name (alps, paris, ...). Returns 0 on success.
 int dump_driving_script(const std::filesystem::path& gamedir, const std::string& level);
 
+// Runs a mission's script with no game attached: starts the mission, fires trigger `trigger`, then ticks
+// the runtime at 60 Hz for `seconds`, printing every event handed to the host with the time and stage. AI
+// elements are reported alive and no other trigger fires, so only the timer-driven part of the script plays.
+int run_driving_script(const std::filesystem::path& gamedir, const std::string& level, int trigger, float seconds);
+
 }  // namespace nf

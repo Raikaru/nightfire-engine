@@ -360,6 +360,17 @@ DrivingAudio::VoiceId DrivingAudio::play_sample(std::string_view role, std::stri
     return impl_->start(impl_->find_by_name(role, name), p);
 }
 
+DrivingAudio::VoiceId DrivingAudio::play_bank_sample(std::string_view bank, std::string_view name, const PlayParams& p) {
+    std::lock_guard lock(impl_->mu);
+    for (const auto& b : impl_->banks) {
+        if (!iequals(b.path, bank)) continue;
+        const auto slot = b.index->lookup_untagged(name);
+        if (!slot) continue;
+        if (const EaSound* s = b.bank->find(static_cast<std::size_t>(*slot))) return impl_->start(Impl::Found{&b, s}, p);
+    }
+    return 0;
+}
+
 DrivingAudio::VoiceId DrivingAudio::play_slot(std::string_view role, int slot, const PlayParams& p) {
     std::lock_guard lock(impl_->mu);
     return impl_->start(impl_->find_by_slot(role, slot), p);

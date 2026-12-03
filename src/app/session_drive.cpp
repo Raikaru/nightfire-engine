@@ -311,10 +311,7 @@ struct DriveSessionApp::Impl {
             return false;
         }
         using Alpine = driving_app::AlpineEscape;
-        constexpr std::size_t shutters[] = {
-            Alpine::kGarageDoorInstance, Alpine::kExitDoorInstance,
-            Alpine::kOtherShutters[0], Alpine::kOtherShutters[1], Alpine::kOtherShutters[2], Alpine::kOtherShutters[3],
-        };
+        constexpr auto& shutters = Alpine::kShutters;
         std::vector<driving_app::DetachedTrackMesh> props{
             {Alpine::kGrateInstance, {}},
             {Alpine::kGateLeaves[0], {}},
@@ -1100,6 +1097,10 @@ struct DriveSessionApp::Impl {
                 const float volume = sound.volume * (config.sfx_volume / 100.0f) / (1.0f + distance * 0.055f);
                 const float azimuth = std::atan2(dot(offset, right), dot(offset, forward)) / 6.2831853f;
                 const audio::DrivingPlayParams params{.volume = volume, .azimuth = azimuth, .loop = false};
+                if (!sound.bank.empty()) {
+                    drive_audio->play_bank_sample(sound.bank, sound.name, params);
+                    continue;
+                }
                 if (!drive_audio->play_sample("Weapons", sound.name, params) &&
                     !drive_audio->play_sample("Generic", sound.name, params) &&
                     !drive_audio->play_sample("Collisions", sound.name, params) &&
@@ -1662,11 +1663,10 @@ struct DriveSessionApp::Impl {
             } else {
                 renderer->draw(garage_intact, vp);
                 Mat4 door = identity();
-                door[13] = alpine->door_lift();
-                renderer->draw(garage_doors[0], vp, door);
-                door[13] = alpine->exit_door_lift();
-                renderer->draw(garage_doors[1], vp, door);
-                for (std::size_t i = 2; i < garage_doors.size(); ++i) renderer->draw(garage_doors[i], vp);
+                for (std::size_t i = 0; i < garage_doors.size(); ++i) {
+                    door[13] = alpine->shutter_lift(i);
+                    renderer->draw(garage_doors[i], vp, door);
+                }
             }
             if (alpine->timer_cut()) {
                 renderer->draw(garage_bomb, vp, identity(), false);

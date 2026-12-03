@@ -54,6 +54,11 @@ struct SoundEvent {
     Vec3 pos{};
     float volume = 1.0f;
     bool speech = false;  // mission speech stream, played in cue order
+    std::string bank;     // set for a mission script's sound: the bank it names, e.g. "snox/g3_snomb.bnk"
+
+    SoundEvent() = default;
+    SoundEvent(std::string name_, Vec3 pos_ = {}, float volume_ = 1.0f, bool speech_ = false, std::string bank_ = {})
+        : name(std::move(name_)), pos(pos_), volume(volume_), speech(speech_), bank(std::move(bank_)) {}
 };
 
 struct Projectile {

@@ -322,13 +322,23 @@ EaIndex::EaIndex(std::string_view text) {
         auto [end, ec] = std::from_chars(num.data(), num.data() + num.size(), slot);
         if (ec != std::errc() || end == num.data()) throw FormatError("index file: bad slot number for " + std::string(name));
         entries_.push_back({std::string(name), slot});
-        by_key_.emplace(index_key(name), slot);
+        const std::string key = index_key(name);
+        by_key_.emplace(key, slot);
+        if (const auto tag = key.find('_', 4); key.starts_with("sfx_") && tag != std::string::npos)
+            by_untagged_.emplace("sfx_" + key.substr(tag + 1), slot);
     }
 }
 
 std::optional<int> EaIndex::lookup(std::string_view name) const {
     auto it = by_key_.find(index_key(name));
     if (it == by_key_.end()) return std::nullopt;
+    return it->second;
+}
+
+std::optional<int> EaIndex::lookup_untagged(std::string_view name) const {
+    if (const auto slot = lookup(name)) return slot;
+    auto it = by_untagged_.find(index_key(name));
+    if (it == by_untagged_.end()) return std::nullopt;
     return it->second;
 }
 

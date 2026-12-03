@@ -15,6 +15,7 @@
 #include "driving/camera_ini.hpp"
 #include "driving/driving_level.hpp"
 #include "driving/event_names.hpp"
+#include "driving/script_runtime.hpp"
 #include "driving/mission_data.hpp"
 #include "driving/track_collision.hpp"
 
@@ -253,6 +254,72 @@ int dump_driving_script(const std::filesystem::path& gamedir, const std::string&
     }
     std::printf("\n");
     (void)u16;
+    return 0;
+}
+
+int run_driving_script(const std::filesystem::path& gamedir, const std::string& level, int trigger, float seconds) {
+    const driving::LevelDesc* desc = nullptr;
+    for (const auto& l : driving::driving_levels())
+        if (l.name == level) desc = &l;
+    if (!desc) {
+        std::printf("unknown driving level '%s'\n", level.c_str());
+        return 2;
+    }
+    BigArchive archive(gamedir / "DRIVING" / (std::string(desc->viv) + ".VIV"));
+    const BigEntry* entry = archive.find("data\\track\\" + std::string(desc->track) + ".crp");
+    if (!entry) return 1;
+    const std::vector<std::uint8_t> data = archive.read(*entry);
+    const CarpFile carp(data);
+    driving::ScriptRuntime script(carp);
+
+    struct Log : driving::ScriptRuntime::Host {
+        const driving::ScriptRuntime* script = nullptr;
+        float time = 0;
+        std::size_t events = 0;
+        void event(const driving::ScriptEvent& e, bool immediate) override {
+            ++events;
+            const driving::EventInfo* info = driving::event_info(e.id);
+            std::printf("%7.2f s  stage %-2d %s %s(", time, script->stage(), immediate ? "now  " : "queue",
+                        info ? std::string(info->name).c_str() : "?");
+            for (std::size_t i = 0; i < e.args.size(); ++i) {
+                const driving::ScriptArg& a = e.args[i];
+                using Kind = driving::ScriptArg::Kind;
+                const char kind = info && i < info->fields.size() ? info->fields[i] : '?';
+                std::printf("%s", i ? ", " : "");
+                switch (a.kind) {
+                case Kind::Trigger: std::printf("trigger %d", a.index); break;
+                case Kind::AiElement: std::printf("ai %d", a.index); break;
+                case Kind::AiController: std::printf("controller %d", a.index); break;
+                case Kind::AiSpline: std::printf("spline %d", a.index); break;
+                case Kind::Text: std::printf("\"%s\"", a.text.c_str()); break;
+                case Kind::Instance: std::printf("instance %s", a.text.substr(a.text.rfind(':') + 1).c_str()); break;
+                case Kind::EventList: std::printf("el#%d", a.index); break;
+                case Kind::Unknown: std::printf("ref?"); break;
+                case Kind::Number:
+                    if (kind == 'f') std::printf("%g", a.as_float());
+                    else std::printf("%d", a.as_int());
+                }
+            }
+            std::printf(")\n");
+        }
+    } log;
+    log.script = &script;
+    std::printf("== %s: %zu triggers, %zu rules, %zu event lists; firing trigger %d, then %.0f s\n", level.c_str(),
+                script.triggers().size(), script.rules().size(), script.lists().size(), trigger, seconds);
+    script.start();
+    if (trigger >= 0) script.fire_trigger(std::size_t(trigger), log);
+    int stage = script.stage();
+    for (int tick = 0; tick < int(seconds * 60.0f); ++tick) {
+        log.time = float(tick + 1) / 60.0f;
+        script.tick(1.0f / 60.0f, log);
+        if (script.stage() != stage) {
+            stage = script.stage();
+            std::printf("%7.2f s  -- stage %d --\n", log.time, stage);
+        }
+    }
+    std::printf("== %zu events handed to the host; final stage %d; timers", log.events, script.stage());
+    for (int t = 0; t < 8; ++t) std::printf(" %d:%.1f", t, script.timer_seconds(t));
+    std::printf("\n");
     return 0;
 }
 

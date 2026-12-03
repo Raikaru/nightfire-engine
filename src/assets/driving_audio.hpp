@@ -173,11 +173,14 @@ public:
     };
     const std::vector<Entry>& entries() const { return entries_; }
     std::optional<int> lookup(std::string_view name) const;
+    // Mission scripts name a bank's sounds without the tag that follows "SFX_" in the index ("SFX_timerbeep"
+    // for "SFX_sno_timerbeep.ptc"). Exact names win. The rule is read off the data, not the original's lookup.
+    std::optional<int> lookup_untagged(std::string_view name) const;
     const Entry* name_of(int slot) const;
 
 private:
     std::vector<Entry> entries_;
-    std::map<std::string, int> by_key_;
+    std::map<std::string, int> by_key_, by_untagged_;
 };
 
 // banks.ini: `[level]` sections of `Role=path\to\bank.bnk` lines (roles repeat in some sections).

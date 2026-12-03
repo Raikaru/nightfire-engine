@@ -264,7 +264,7 @@ int cmd_validate(GameFiles& gf) {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s <gamedir> files|maps|placements|validate|collision|chars|sounds|sp|script|nav|ssh|arena|weapons|diff-acc|diff-refind|diff-combat|diff-mpweap|coder-spawn|drive-script <level>\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <gamedir> files|maps|placements|validate|collision|chars|sounds|sp|script|nav|ssh|arena|weapons|diff-acc|diff-refind|diff-combat|diff-mpweap|coder-spawn|drive-script <level>|drive-run <level> <trigger> [seconds]\n", argv[0]);
         return 2;
     }
     try {
@@ -299,6 +299,9 @@ int main(int argc, char** argv) {
         }
         if (cmd == "collision") return validate_game(gf, argv[1]) == 0 ? 0 : 1;
         if (cmd == "drive-script") return dump_driving_script(argv[1], argc > 3 ? argv[3] : "alps");
+        if (cmd == "drive-run")
+            return run_driving_script(argv[1], argc > 3 ? argv[3] : "alps", argc > 4 ? std::atoi(argv[4]) : -1,
+                                      argc > 5 ? float(std::atof(argv[5])) : 30.0f);
         if (cmd == "chars") return cmd_chars(gf, std::vector<std::string>(argv + 3, argv + argc));
         if (cmd == "sounds") return cmd_sounds(gf, argv[1], std::vector<std::string>(argv + 3, argv + argc));
         if (cmd == "arena") return cmd_arena(gf, argv[1], std::vector<std::string>(argv + 3, argv + argc));

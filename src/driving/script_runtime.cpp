@@ -1,0 +1,317 @@
+#include "driving/script_runtime.hpp"
+
+#include <charconv>
+#include <cmath>
+#include <cstring>
+#include <map>
+
+#include "driving/event_names.hpp"
+
+namespace nf::driving {
+namespace {
+
+std::uint32_t u32(Bytes b, std::size_t o) { return load<std::uint32_t>(b, o); }
+float f32(Bytes b, std::size_t o) { return load<float>(b, o); }
+
+// "CARP::<<Map>>::{Trgr}::4928" -> record 4928 / stride.
+int record_index(std::string_view name, std::string_view tag, int stride) {
+    const std::string prefix = "CARP::<<Map>>::{" + std::string(tag) + "}::";
+    if (!name.starts_with(prefix)) return -1;
+    name.remove_prefix(prefix.size());
+    int offset = -1;
+    const auto [end, error] = std::from_chars(name.data(), name.data() + name.size(), offset);
+    if (error != std::errc{} || end != name.data() + name.size() || offset < 0 || offset % stride != 0) return -1;
+    return offset / stride;
+}
+
+// Event ids the runtime executes itself.
+enum : unsigned {
+    kCallStage = 40, kChangeStage = 41, kSetTimer = 47, kStartTimer = 48, kStopTimer = 49,
+    kDisableTrigger = 53, kEnableTrigger = 54, kIncMagicCounter = 185, kSetMagicCounter = 200,
+    kSetMagicCounterThreshold = 201,
+};
+
+}  // namespace
+
+float ScriptArg::as_float() const {
+    float value;
+    std::memcpy(&value, &word, 4);
+    return value;
+}
+
+ScriptRuntime::ScriptRuntime(const CarpFile& track) {
+    thresholds_.fill(-1);
+    int mission_group = -1;
+    for (const CarpEntry& e : track.entries())
+        if (!e.is_head && (e.tag == "Rule" || e.tag == "MSet")) mission_group = e.group;
+    std::map<int, std::string> names;
+    for (const CarpEntry& e : track.entries())
+        if (e.tag == "sr" && e.group == mission_group && e.index >= 0 && !e.is_head)
+            names[e.index] = std::string(load_cstr(track.payload(e), 0));
+    const auto arg = [&](std::uint32_t word) {
+        ScriptArg a;
+        a.word = word;
+        const std::uint32_t tag = word >> 16;
+        if (tag == 0x656c) {   // {u16, 'el'}
+            a.kind = ScriptArg::Kind::EventList;
+            a.index = int(word & 0xFFFF);
+            return a;
+        }
+        if (tag != 0x7372) return a;   // not {u16, 'sr'}
+        a.kind = ScriptArg::Kind::Unknown;
+        const auto found = names.find(int(word & 0xFFFF));
+        if (found == names.end()) return a;
+        a.text = found->second;
+        using Kind = ScriptArg::Kind;
+        const std::pair<std::string_view, std::pair<int, Kind>> records[] = {
+            {"Trgr", {64, Kind::Trigger}}, {"AIEl", {256, Kind::AiElement}},
+            {"AICo", {160, Kind::AiController}}, {"AISp", {112, Kind::AiSpline}},
+        };
+        for (const auto& [tag_name, record] : records) {
+            if (const int index = record_index(a.text, tag_name, record.first); index >= 0) {
+                a.kind = record.second;
+                a.index = index;
+                return a;
+            }
+        }
+        if (a.text.starts_with("CHAR::")) {
+            a.kind = Kind::Text;
+            a.text.erase(0, 6);
+        } else if (a.text.starts_with("CARP::<<Map>>::{in  ")) {
+            a.kind = Kind::Instance;
+        }
+        return a;
+    };
+
+    for (const CarpEntry* x : track.find("Trgr")) {
+        const Bytes b = track.payload(*x, x->size);
+        for (std::size_t k = 0; k + 64 <= b.size(); k += 64) {
+            ScriptTrigger t;
+            t.pos = {f32(b, k), f32(b, k + 4), f32(b, k + 8)};
+            t.radius = f32(b, k + 12);
+            t.flags = u32(b, k + 16);
+            const ScriptArg list = arg(u32(b, k + 0x18));
+            if (list.kind == ScriptArg::Kind::EventList) t.list = list.index;
+            t.right = {f32(b, k + 0x20), f32(b, k + 0x24), f32(b, k + 0x28)};
+            t.forward = {f32(b, k + 0x30), f32(b, k + 0x34), f32(b, k + 0x38)};
+            t.half = {f32(b, k + 0x2C), f32(b, k + 0x14), f32(b, k + 0x3C)};
+            triggers_.push_back(t);
+        }
+    }
+    for (const CarpEntry* x : track.find("Rule")) {
+        const Bytes b = track.payload(*x, x->size);
+        for (std::size_t k = 0; k + 32 <= b.size(); k += 32) {
+            // SMissionRule::SMissionRule (0x209318).
+            ScriptRule r;
+            r.type = u32(b, k);
+            const std::uint32_t flags = u32(b, k + 4);
+            r.enabled = flags & 1;
+            r.once = flags & 2;
+            r.negated = flags & 4;
+            r.stage = std::int32_t(u32(b, k + 8));
+            const ScriptArg list = arg(u32(b, k + 12));
+            if (list.kind == ScriptArg::Kind::EventList) r.list = list.index;
+            for (std::size_t i = 0; i < 4; ++i) r.params[i] = arg(u32(b, k + 16 + 4 * i));
+            rules_.push_back(r);
+        }
+    }
+    for (const CarpEntry* x : track.find("el")) {
+        if (x->group != mission_group || x->index < 0) continue;
+        const Bytes b = track.payload(*x);
+        if (b.size() < 16) continue;
+        const std::size_t count = u32(b, 0);
+        if (count > (b.size() - 16) / 16) continue;
+        if (lists_.size() <= std::size_t(x->index)) lists_.resize(std::size_t(x->index) + 1);
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::size_t header = 16 + i * 16;
+            const std::uint32_t length = u32(b, header + 4), relative = u32(b, header + 8);
+            if (relative > b.size() - header || length > b.size() - (header + relative)) continue;
+            const Bytes record = b.subspan(header + relative, length);
+            ScriptEvent event;
+            event.id = u32(b, header);
+            for (std::size_t o = 4; o + 4 <= record.size(); o += 4) event.args.push_back(arg(u32(record, o)));
+            lists_[std::size_t(x->index)].push_back(std::move(event));
+        }
+    }
+}
+
+float ScriptRuntime::timer_seconds(int timer) const {
+    return timer >= 0 && timer < kTimers ? timers_[std::size_t(timer)].seconds : 0.0f;
+}
+
+void ScriptRuntime::raise_programmer_event(int event) {
+    if (event < 0) return;
+    if (programmer_events_.size() <= std::size_t(event)) programmer_events_.resize(std::size_t(event) + 1);
+    programmer_events_[std::size_t(event)] = true;
+}
+
+// SMissionManager::IncMagicCounter (0x206990): reaching the counter's threshold raises the programmer event
+// of the same number. Counters 12 and 14 also raise events 12/13 and 14/15/16 by value.
+void ScriptRuntime::increment_counter(int index) {
+    if (index < 0 || index >= kCounters) return;
+    const int value = ++counters_[std::size_t(index)];
+    if (const int threshold = thresholds_[std::size_t(index)]; threshold >= 0 && value >= threshold)
+        raise_programmer_event(index);
+    if (counters_[12] == 1) raise_programmer_event(12);
+    else if (counters_[12] == 2) raise_programmer_event(13);
+    if (counters_[14] >= 1 && counters_[14] <= 3) raise_programmer_event(13 + counters_[14]);
+}
+
+// The constructor callbacks: the event is built into the queue, and the few events whose constructors do
+// the work act here.
+void ScriptRuntime::construct(const ScriptEvent& event, Host& host) {
+    const auto integer = [&](std::size_t i) { return i < event.args.size() ? event.args[i].as_int() : 0; };
+    switch (event.id) {
+    case kChangeStage:   // SMissionManager::ChangeStage (0x206338): takes effect after this frame's rules
+        pending_stage_ = integer(0);
+        break;
+    case kSetTimer:      // ESetTimer (0x159178): the timer restarts from `seconds` (plus one tick)
+        if (const int i = integer(0); i >= 0 && i < kTimers)
+            timers_[std::size_t(i)].seconds = event.args.size() > 1 ? event.args[1].as_float() : 0.0f;
+        break;
+    case kStartTimer:    // SMissionTimer start (0x209c08): no effect on a running timer
+        if (const int i = integer(0); i >= 0 && i < kTimers && !timers_[std::size_t(i)].running) {
+            timers_[std::size_t(i)].running = true;
+            timers_[std::size_t(i)].scale = float(integer(1));
+        }
+        break;
+    case kStopTimer:     // 0x209c38
+        if (const int i = integer(0); i >= 0 && i < kTimers) timers_[std::size_t(i)].running = false;
+        break;
+    default: {
+        const EventInfo* info = event_info(event.id);
+        if (info && info->acts_on_construct) host.event(event, true);
+    }
+    }
+    queue_.push_back(event);
+}
+
+// The destructors, run as the queue drains.
+void ScriptRuntime::destroy(const ScriptEvent& event, Host& host) {
+    const auto integer = [&](std::size_t i) { return i < event.args.size() ? event.args[i].as_int() : 0; };
+    const auto trigger = [&]() -> ScriptTrigger* {
+        if (event.args.empty() || event.args[0].kind != ScriptArg::Kind::Trigger) return nullptr;
+        const int i = event.args[0].index;
+        return i >= 0 && std::size_t(i) < triggers_.size() ? &triggers_[std::size_t(i)] : nullptr;
+    };
+    switch (event.id) {
+    case kCallStage:          // SMissionManager::CallStage (0x206310): run that stage's rules once, now
+        process_rule_list(integer(0), host);
+        break;
+    case kEnableTrigger:      // 0x14bcd8
+        if (ScriptTrigger* t = trigger()) t->flags |= 0x10000;
+        break;
+    case kDisableTrigger:     // 0x14b790
+        if (ScriptTrigger* t = trigger()) t->flags &= ~0x10000u;
+        break;
+    case kIncMagicCounter:
+        increment_counter(integer(0));
+        break;
+    case kSetMagicCounter:    // 0x206ad0: stores value - 1, then increments
+        if (const int i = integer(0); i >= 0 && i < kCounters) {
+            counters_[std::size_t(i)] = integer(1) - 1;
+            increment_counter(i);
+        }
+        break;
+    case kSetMagicCounterThreshold:
+        if (const int i = integer(0); i >= 0 && i < kCounters) thresholds_[std::size_t(i)] = integer(1);
+        break;
+    case kChangeStage: case kStartTimer: case kStopTimer:
+        break;   // acted when constructed
+    default: {
+        const EventInfo* info = event_info(event.id);
+        if (!info || info->acts_on_destroy) host.event(event, false);
+    }
+    }
+}
+
+void ScriptRuntime::drain(Host& host) {
+    // A destroyed event can run more lists (ECallStage), which queue more events behind it.
+    for (int guard = 0; !queue_.empty() && guard < 100000; ++guard) {
+        const ScriptEvent event = std::move(queue_.front());
+        queue_.pop_front();
+        destroy(event, host);
+    }
+}
+
+void ScriptRuntime::run_list(int list, Host& host) {
+    if (list < 0 || std::size_t(list) >= lists_.size()) return;
+    for (const ScriptEvent& event : lists_[std::size_t(list)]) construct(event, host);
+}
+
+void ScriptRuntime::fire_trigger(std::size_t index, Host& host) {
+    if (index >= triggers_.size()) return;
+    ScriptTrigger& t = triggers_[index];
+    if (!t.enabled()) return;
+    run_list(t.list, host);
+    if (t.flags & 0x20000) t.flags &= ~0x10000u;   // WTrigger::FireEvents (0x22c890): fire once
+    drain(host);
+}
+
+bool ScriptRuntime::test(ScriptRule& rule, Host& host) {
+    const auto& p = rule.params;
+    // Crossing tests fire on the tick a value passes the threshold, by comparing with the previous value.
+    const auto crossed = [&](float value, float threshold, bool rising) {
+        const bool had = rule.has_previous;
+        const float before = rule.previous;
+        rule.previous = value;
+        rule.has_previous = true;
+        if (!had) return false;
+        return rising ? threshold < value && before <= threshold : value < threshold && threshold <= before;
+    };
+    const int target_kind = p[0].as_int(), target = p[1].index;
+    switch (rule.type) {
+    case 0: return true;                                                        // SRuleAlways (0x209df0)
+    case 3: return host.target_health(target_kind, target) == 0;                // SRuleDeath (0x20a108)
+    case 4:                                                                     // SRuleHealth (0x20a1f8)
+        return crossed(host.target_health(target_kind, target), float(p[3].as_int()), p[2].as_int() != 0);
+    case 6: {                                                                   // SRuleProg (0x20a420)
+        const int event = p[0].as_int();
+        return event >= 0 && std::size_t(event) < programmer_events_.size() && programmer_events_[std::size_t(event)];
+    }
+    case 9: {                                                                   // SRuleTimer (0x20a940)
+        const int timer = p[0].as_int();
+        if (timer < 0 || timer >= kTimers || !timers_[std::size_t(timer)].running) return false;
+        return crossed(timers_[std::size_t(timer)].seconds, p[2].as_float(), p[1].as_int() != 0);
+    }
+    case 10: return host.target_property(target_kind, target, p[2].word, p[3].as_int());   // SRuleProperty
+    case 14: {                                                                  // SRuleProgCounter (0x20af78)
+        const int value = counter(p[0].as_int()), against = p[2].as_int();
+        switch (p[1].as_int()) {
+        case 0: return value == against;
+        case 1: return value > against;
+        case 2: return value < against;
+        case 3: return (value & against) != 0;
+        case 4: return (value & against) == 0;
+        default: return false;
+        }
+    }
+    default: return false;   // not implemented yet: ammo, damage, PIP, range, speed, collision, player dir, difficulty
+    }
+}
+
+// SMissionManager::ProcessRuleList (0x206228) over the rules of one stage, each through SMissionRule::DoRule
+// (0x2096d0).
+void ScriptRuntime::process_rule_list(int stage, Host& host) {
+    for (ScriptRule& rule : rules_) {
+        if (rule.stage != stage || !rule.enabled) continue;
+        if (test(rule, host) == rule.negated) continue;
+        run_list(rule.list, host);
+        if (rule.once) rule.enabled = false;
+    }
+}
+
+void ScriptRuntime::tick(float seconds, Host& host) {
+    for (Timer& timer : timers_)
+        if (timer.running) timer.seconds += timer.scale * seconds;
+    // SMissionManager::ProcessRules (0x206340): the every-stage rules, then the current stage's, and only
+    // then does a requested stage change take effect.
+    if (running_) {
+        process_rule_list(-1, host);
+        process_rule_list(stage_, host);
+        stage_ = pending_stage_;
+    }
+    drain(host);
+}
+
+}  // namespace nf::driving

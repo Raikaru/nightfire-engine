@@ -243,6 +243,96 @@ or the comparison and value words of `SRuleHealth` and `SRuleProgCounter`), the 
 bits, and an interpreter. Some second references of `EActivateAIElement` print as unresolved `sr#N`.
 The earlier oddity is explained: the alps rules that point at empty event lists are disabled rules.
 
+### Script runtime (first slice, not connected to the game)
+
+`src/driving/script_runtime.{hpp,cpp}` runs a mission's script as the original does: `fire_trigger`,
+`tick` (timers, `ProcessRules`, then the event queue), with a `Host` interface for everything the game
+must do. It executes stage, timer, counter and trigger-enable events itself and hands the rest to the
+host with decoded arguments. What it models, each read from the shipped code:
+
+- Mission manager (singleton pointer at `0x33a024`): current stage +12 and pending stage +16, both 0 at
+  start; rule lists at +32 (every stage) and +36 + 4 x stage; timers at +336 (24 bytes each); 64 counters
+  at +996 with thresholds at +1252; running flag at +844.
+- `ProcessRules` (`0x206340`): every-stage rules, then the current stage's, then the pending stage takes
+  effect. `CallStage` (`0x206310`) runs another stage's rules once, immediately. `ChangeStage`
+  (`0x206338`) only sets the pending stage.
+- Timers (`0x209bf0` set, `0x209c08` start, `0x209c38` stop, `0x209c88` read): start has no effect on a
+  running timer; the start argument is a scale (+1 up, -1 down).
+- Counters: `SetMagicCounter` (`0x206ad0`) stores value - 1 then increments; `IncMagicCounter`
+  (`0x206990`) raises the programmer event of the counter's number at its threshold, and counters 12 and
+  14 raise events 12/13 and 14/15/16 by value.
+- Rule tests implemented: Always, Death (health == 0), Health and Timer (crossing a threshold, compared
+  with the previous value), Prog, ProgCounter (==, >, <, any bit, no bit), Property (asked of the host).
+  Not implemented: Ammo, Damage, PIP, Range, Speed, Collision, PlayerDir, Difficulty.
+- Event timing: of 237 events, 217 act when the queue drains, 7 act in their constructor
+  (`EChangeStage`, `EStartTimer`, `EStopTimer` among them), `ESetTimer` does both, 12 do nothing in
+  either. `event_names.hpp` records this per event.
+
+Approximations: time is kept in seconds, not ticks, so a threshold is crossed up to one tick late;
+`ESetTimer` does not add the original's extra tick; the queue is drained after each trigger and each
+tick, where the original's exact drain point in the frame was not located. Trigger volume tests are not
+in the runtime yet (the caller decides when to fire a trigger).
+
+`nfdump <gamedir> drive-run <level> <trigger> [seconds]` runs it with no game attached. Alpine Escape
+starts from trigger 215 (its list `el#216`: stream `garagedeux`, hand control to the CPU, start timer 1,
+change to stage 1, add objective 2900).
+
+### Alpine Escape opening: script versus the hand-written mission
+
+From `drive-run alps 215 120`, stage 1 is a 45-second garage sequence on timer 1:
+
+| Time | Script |
+|---|---|
+| 2 s | door animation; klaxon loop |
+| 4.2 s | guard chatter sound |
+| 5 s, then every 5 s | timer beep |
+| 5, 8, 15, 19, 24.5, 30, 35, 40 s | activate AI elements 6, 7, 10, 15, 8, 14, 16, 13 |
+| 12.3 s | gondola throttle change and sound |
+| 24.5, 33, 40, 42 s | more door animations |
+| 45 s | auto-drive speed 0.8; revert the player-car audio mix |
+
+`alpine_escape.cpp` instead makes guards appear at 3.0, 4.2, 5.0, 10, 12, 13, 16 and 18 seconds at
+hardcoded positions. 3.0 s is a disabled rule and 4.2 s is a sound cue in the script.
+
+### Alpine Escape garage now runs from the script (2026-12-03, uncommitted, not yet played)
+
+A fresh start (`--drive alps`, garage checkpoint) builds a `ScriptRuntime` in `AlpineEscape`, fires the two
+triggers on the spawn point (214 `EStartMission`, 215 the opening list) and ticks the script until the sled
+is clear of the garage. Checkpoint starts keep the old staged opening.
+
+Handled by the game (`AlpineEscape::event`):
+
+- `EActivateAIElement` / `EDeactivateAIElement` / `EKillAIElement` on soldiers. **AIEl records of kind 0 are
+  the soldiers on foot** (the port had treated them as empty slots). Each one is created dormant at its
+  placed position. The three hand-placed garage guards are gone on this path.
+- `EPlaySystemAnim` on an instance: opens that garage shutter. The reference ends in the instance's byte
+  offset; offset / 64 is the instance number (214464 -> 3351, the first shutter; 214272 -> 3348, the exit).
+  Shutters 3351, 3352, 3350 open at 2, 24.5, 33 s and 3349, 3348, 3347 together at 42 s.
+- `EPlaySoundPos`: plays the named sound at the trigger's position from the bank the script names.
+- `EAutoDriveSpeedChange(0.8)` at 45 s releases the sled. The garage stand is now 45 s, not 5.5 to 11 s.
+
+Verified headlessly: event times match `drive-run alps 215`, soldiers appear at their placed positions,
+later stages still run, checkpoint starts and other driving levels unchanged.
+
+Inferred or missing, in order of how much they matter:
+
+- **Soldier behaviour and damage are still the port's**: they stand and fire with the old hand-tuned
+  numbers. Eight of them over 45 s nearly kill a player who never shoots back. The original's soldier AI,
+  accuracy (`EAIElementSetAccuracy`) and damage are not decoded.
+- **Sound names**: the script says `SFX_timerbeep`, the bank index says `SFX_sno_timerbeep.ptc`
+  (`SFX_pc2_sg1_g13`, `SFX_Guard_chatter_SoldA5` likewise). `EaIndex::lookup_untagged` drops the segment
+  after `SFX_`; all ten names in the opening resolve this way. The original's lookup was not disassembled.
+  The mixer already had a one-off for the same pattern (`SFX_iceskidfront` -> `SFX_alp_iceskidFront`).
+- The first beep (5 s) names bank `snox/g3_snowmb.bnk`, which does not exist (typo on the disc), so it is
+  silent here. Unknown whether the original plays it.
+- The looping klaxon (`EPlaySoundPos` fourth argument 1) is skipped: no looping positional voices yet.
+- `EPlaySystemAnim(17, 8, ...)` is taken to mean "open"; the animation ids and the shutter rise times are
+  not read from data. Instance 3355 (40 s, with `SFX_dooropen`) is a door the port does not animate.
+- Not handled yet: `EStreamEvent("NIS", "garagedeux")`, audio mixes, `EDisablePowerUp`, objectives,
+  `ESetAutoDriveCamOn`, the gondola throttle.
+- Triggers are fired by number at the start only. Firing them from the sled's position needs the trigger
+  volume test (`WTrigger`), which is the next step and what puts the rest of the course on the script.
+
 ## Done, but simplified or inferred
 
 - **Fuse boxes outside Countdown.** The original (`FuseBox_Create` `0x1b0448`, `FuseBox_Update`

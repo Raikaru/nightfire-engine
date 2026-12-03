@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -10,12 +12,13 @@
 #include "driving/drive_session.hpp"
 #include "driving/mission_data.hpp"
 #include "driving/scene_path.hpp"
+#include "driving/script_runtime.hpp"
 
 namespace nf::driving {
 
 // MIS3 opening encounter. Zoe follows the course while Bond controls the mounted
 // weapon independently. The driver pose, gun aim and camera cuts share one tick.
-class AlpineEscape {
+class AlpineEscape : private ScriptRuntime::Host {
 public:
     static constexpr std::size_t kGarageDoorInstance = 3351;
     static constexpr std::size_t kExitDoorInstance = 3348;
@@ -26,6 +29,8 @@ public:
     static constexpr std::size_t kHillShackInstance = 3390;
     static constexpr Vec3 kHillToken{375.027f, 1.781f, -297.116f};
     static constexpr std::size_t kOtherShutters[] = {3347, 3349, 3350, 3352};
+    // Every garage shutter the mission script opens, in the order `shutter_lift` indexes them.
+    static constexpr std::size_t kShutters[] = {3351, 3348, 3347, 3349, 3350, 3352};
     static constexpr std::size_t kGrateInstance = 3342;
     static constexpr std::size_t kChaletDoorInstance = 3336;
     static constexpr std::size_t kChaletDoorExteriorInstance = 145;
@@ -64,6 +69,8 @@ public:
         Vec3 sled_wreck{};
         float sled_drift = 0;
         float sled_roll = 0;
+        int element = -1;      // AIEl record of a soldier the mission script controls
+        bool dormant = false;  // waiting for the script's EActivateAIElement
     };
 
     struct Barrel {
@@ -97,6 +104,10 @@ public:
     float shot_seconds() const { return shot_seconds_; }
     float door_lift() const { return door_lift_; }
     float exit_door_lift() const { return exit_door_lift_; }
+    // Height of garage shutter `kShutters[shutter]` above its closed position.
+    float shutter_lift(std::size_t shutter) const;
+    // True while the opening is run by the disc's mission script (a fresh start from the garage).
+    bool scripted() const { return script_ != nullptr; }
     int ammo() const { return ammo_; }
     bool locked() const { return lock_.has_value(); }
     bool timer_cut() const { return departure_ >= kTimerCutStart && departure_ < kGarageDetonation; }
@@ -182,6 +193,16 @@ private:
     void explode(const Vec3& center, float scale, float radius, std::string_view sound,
                  const DriveSession& session, std::vector<SoundEvent>& sounds);
     void detonate(Barrel& barrel, const DriveSession& session, std::vector<SoundEvent>& sounds);
+
+    // ScriptRuntime::Host
+    void event(const ScriptEvent& event, bool immediate) override;
+    float target_health(int kind, int ai_element) override;
+    Guard* soldier(int element);
+
+    std::unique_ptr<ScriptRuntime> script_;
+    std::vector<SoundEvent>* script_sounds_ = nullptr;
+    std::array<float, std::size(kShutters)> shutter_opened_at_{};
+    bool leave_garage_ = false;
 
     std::vector<Barrel> barrels_;
     std::vector<Blast> blasts_;

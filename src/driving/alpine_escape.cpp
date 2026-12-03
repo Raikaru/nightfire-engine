@@ -1,5 +1,6 @@
 #include "driving/alpine_escape.hpp"
 #include "driving/car_weapons.hpp"
+#include "driving/event_names.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -21,6 +22,8 @@ constexpr Vec3 kDoorRight{0.5f, 0, -0.866f};
 constexpr float kAimRange = 120.0f;
 constexpr float kAcquireDot = 0.993f;  // about seven degrees
 constexpr float kReleaseDot = 0.978f;
+// The two triggers placed on the sled's starting point: EStartMission and the opening event list.
+constexpr std::size_t kStartTriggers[] = {214, 215};
 constexpr float kHeadOnSeconds = 3.4f;
 constexpr float kGateCutSeconds = 3.8f;
 constexpr float kSceneFps = 30.0f;
@@ -201,6 +204,10 @@ AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const Mi
         {.position={1631.3f,-172.8f,272.8f}, .destination={1633.0f,-172.8f,274.1f}, .health=30},
         {.position={1637.0f,-164.4f,283.7f}, .destination={1637.0f,-164.4f,281.7f}, .health=36},
     };
+    // A fresh start runs the opening from the disc's mission script, which brings its own soldiers into the
+    // garage. Checkpoint starts skip the opening and keep the staged waves.
+    const bool scripted = checkpoint == DrivingCheckpoint::Garage;
+    if (scripted) guards_.erase(guards_.begin(), guards_.begin() + 3);
     // The pursuit sleds enter from different sides of the trail and trade
     // positions as the player reaches the culvert.
     guards_.push_back({.health=60, .sled=true, .lane=-3.1f, .lead=12.0f});
@@ -215,8 +222,86 @@ AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const Mi
     // The stock gunner camera starts looking out the rear shutter while
     // the sled points the other way, toward the escape route.
     yaw_ = std::numbers::pi_v<float>;
+    shutter_opened_at_.fill(-1.0f);
+    if (scripted) {
+        script_ = std::make_unique<ScriptRuntime>(carp);
+        // AIEl records of kind 0 are the soldiers on foot. Each waits where it was placed until the script
+        // activates it. They go after the sleds so the indices above stay valid.
+        int element = 0;
+        for (const CarpEntry* entry : carp.find("AIEl")) {
+            const Bytes bytes = carp.payload(*entry, entry->size);
+            for (std::size_t k = 0; k + 256 <= bytes.size(); k += 256, ++element) {
+                if (load<std::uint32_t>(bytes, k + 0x44) != 0) continue;
+                const Vec3 position{load<float>(bytes, k + 0x30), load<float>(bytes, k + 0x34),
+                                    load<float>(bytes, k + 0x38)};
+                guards_.push_back({.position = position, .destination = position, .element = element,
+                                   .dormant = true});
+            }
+        }
+    }
     if (checkpoint != DrivingCheckpoint::Garage) start_at(session, checkpoint);
     update_camera(session);
+}
+
+float AlpineEscape::shutter_lift(std::size_t shutter) const {
+    if (!script_) return shutter == 0 ? door_lift_ : shutter == 1 ? exit_door_lift_ : 0.0f;
+    if (shutter >= shutter_opened_at_.size() || shutter_opened_at_[shutter] < 0) return 0.0f;
+    // The exit shutter is the tall one; rise times are the port's, not read from the animation.
+    const bool exit = shutter == 1;
+    return (exit ? 3.2f : 2.42f) *
+           std::clamp((clock_ - shutter_opened_at_[shutter]) / (exit ? 1.4f : 2.2f), 0.0f, 1.0f);
+}
+
+AlpineEscape::Guard* AlpineEscape::soldier(int element) {
+    const auto it = std::ranges::find_if(guards_, [&](const Guard& g) { return element >= 0 && g.element == element; });
+    return it == guards_.end() ? nullptr : &*it;
+}
+
+void AlpineEscape::event(const ScriptEvent& event, bool) {
+    using Kind = ScriptArg::Kind;
+    const std::string_view name = event_name(event.id);
+    const auto arg = [&](std::size_t i, Kind kind) -> const ScriptArg* {
+        return i < event.args.size() && event.args[i].kind == kind ? &event.args[i] : nullptr;
+    };
+    if (name == "EActivateAIElement" || name == "EDeactivateAIElement" || name == "EKillAIElement") {
+        const ScriptArg* target = arg(0, Kind::AiElement);
+        Guard* guard = target ? soldier(target->index) : nullptr;
+        if (!guard) return;
+        if (name == "EActivateAIElement") {
+            if (guard->dormant) guard->fire_at = clock_ + 1.2f;
+            guard->dormant = false;
+        } else if (name == "EDeactivateAIElement") {
+            guard->dormant = true;
+        } else if (script_sounds_) {
+            damage_guard(*guard, guard->health, {}, *script_sounds_);
+        }
+    } else if (name == "EPlaySystemAnim") {
+        // The instance reference ends in the record's byte offset; records are 64 bytes.
+        const ScriptArg* target = arg(2, Kind::Instance);
+        if (!target) return;
+        const std::size_t instance = std::strtoul(target->text.substr(target->text.rfind(':') + 1).c_str(), nullptr, 10) / 64;
+        const auto it = std::ranges::find(kShutters, instance);
+        if (it == std::end(kShutters)) return;
+        float& opened = shutter_opened_at_[std::size_t(it - std::begin(kShutters))];
+        if (opened < 0) opened = clock_;
+    } else if (name == "EPlaySoundPos") {
+        const ScriptArg* where = arg(0, Kind::Trigger);
+        const ScriptArg* bank = arg(1, Kind::Text);
+        const ScriptArg* sound = arg(2, Kind::Text);
+        if (!where || !bank || !sound || !script_sounds_ || std::size_t(where->index) >= script_->triggers().size()) return;
+        // The fourth argument is set only on the looping klaxon. Looping positional voices are not handled yet.
+        if (event.args.size() > 3 && event.args[3].as_int() != 0) return;
+        script_sounds_->push_back({sound->text, script_->triggers()[std::size_t(where->index)].pos, 0.85f, false,
+                                   bank->text});
+    } else if (name == "EAutoDriveSpeedChange") {
+        if (!event.args.empty() && event.args[0].as_float() > 0) leave_garage_ = true;
+    }
+}
+
+float AlpineEscape::target_health(int kind, int ai_element) {
+    if (kind != 4) return 1;
+    const Guard* guard = soldier(ai_element);
+    return guard ? guard->health / 36.0f : 1;
 }
 
 void AlpineEscape::start_at(DriveSession& session, DrivingCheckpoint checkpoint) {
@@ -293,17 +378,25 @@ const char* AlpineEscape::objective() const {
 
 void AlpineEscape::advance_driver(DriveSession& session) {
     if (stage_ == Stage::Garage) {
-        door_lift_ = 2.42f * std::clamp((stage_time_ - 0.6f) / 2.2f, 0.0f, 1.0f);
-        const bool cleared = std::none_of(guards_.begin(), guards_.begin() + 3,
-                                          [](const Guard& guard) { return guard.health > 0; });
-        if (stage_time_ < 5.5f || (!cleared && stage_time_ < 11.0f)) return;
+        if (script_) {
+            // The script opens the shutters and releases the sled (EAutoDriveSpeedChange) on its own clock.
+            door_lift_ = shutter_lift(0);
+            exit_door_lift_ = shutter_lift(1);
+            if (!leave_garage_) return;
+            if (shutter_opened_at_[1] < 0) shutter_opened_at_[1] = clock_;
+        } else {
+            door_lift_ = 2.42f * std::clamp((stage_time_ - 0.6f) / 2.2f, 0.0f, 1.0f);
+            const bool cleared = std::none_of(guards_.begin(), guards_.begin() + 3,
+                                              [](const Guard& guard) { return guard.health > 0; });
+            if (stage_time_ < 5.5f || (!cleared && stage_time_ < 11.0f)) return;
+        }
         stage_ = Stage::Escape;
         stage_time_ = 0;
         yaw_ = pitch_ = 0;
         lock_.reset();
     }
     if (stage_ == Stage::Escape && exit_door_lift_ < 3.2f) {
-        exit_door_lift_ = 3.2f * std::clamp(stage_time_ / 1.4f, 0.0f, 1.0f);
+        exit_door_lift_ = script_ ? shutter_lift(1) : 3.2f * std::clamp(stage_time_ / 1.4f, 0.0f, 1.0f);
         if (exit_door_lift_ < 3.2f) return;
     }
     if (stage_ == Stage::RoadCut) {
@@ -895,11 +988,17 @@ float AlpineEscape::tick_guards(const DriveSession& session, std::vector<SoundEv
     float damage = 0;
     for (std::size_t i = 0; i < guards_.size(); ++i) {
         Guard& g = guards_[i];
+        if (g.dormant) {
+            g.active = false;
+            continue;
+        }
         if (g.health <= 0) {
             advance_fall(g, session);
             continue;
         }
         if (clock_ < g.appears_at) continue;
+        // The staged waves outside wait until the scripted garage stand is over.
+        if (script_ && stage_ == Stage::Garage && g.element < 0 && !g.sled) continue;
         if (g.sled) {
             const bool was_active = g.active;
             if (i == chalet_pursuer_) {
@@ -1093,9 +1192,20 @@ float AlpineEscape::tick(const PadState& pad, DriveSession& session, std::vector
     stage_time_ += kStep;
     shot_seconds_ = std::max(0.0f, shot_seconds_ - kStep);
     const bool door_was_closed = door_lift_ == 0;
+    const bool exit_was_closed = exit_door_lift_ == 0;
     const bool grate_was_intact = !grate_broken_;
     blasts_.clear();
     token_notice_ = std::max(0.0f, token_notice_ - kStep);
+    // Only the opening is on the script so far: it stops once the sled is clear of the garage.
+    if (script_ && (stage_ == Stage::Garage || stage_ == Stage::Escape)) {
+        script_sounds_ = &sounds;
+        if (starting) {
+            script_->start();
+            for (const std::size_t trigger : kStartTriggers) script_->fire_trigger(trigger, *this);
+        }
+        script_->tick(kStep, *this);
+        script_sounds_ = nullptr;
+    }
     advance_driver(session);
     update_helicopter();
     update_chalet(session, sounds);
@@ -1135,9 +1245,11 @@ float AlpineEscape::tick(const PadState& pad, DriveSession& session, std::vector
         sounds.push_back({"SFX_sno_garagedoor", kGarageDoor, 0.85f});
     if (grate_was_intact && grate_broken_)
         sounds.push_back({"SFX_MetalGate1", kGratePosition, 1.0f});
+    if (script_ && exit_was_closed && exit_door_lift_ > 0)
+        sounds.push_back({"SFX_sno_garagedoor", kExitDoor, 0.85f});
     if (previous_stage != stage_) {
         if (stage_ == Stage::Escape) {
-            sounds.push_back({"SFX_sno_garagedoor", kExitDoor, 0.85f});
+            if (!script_) sounds.push_back({"SFX_sno_garagedoor", kExitDoor, 0.85f});
             sounds.push_back({std::string(kSpeech[1]), {}, 1.0f, true});
         } else if (stage_ == Stage::Chase)
             sounds.push_back({std::string(kSpeech[2]), {}, 1.0f, true});
