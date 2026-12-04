@@ -1031,11 +1031,31 @@ Goal: another driving mission should run on the script without a hand-built host
 - **Checked:** easy and hard hold-fire runs end at the same place with the same rounds left as before the
   change; three road-collision stills look the same (not byte-identical); six checkpoints, alps2, paris and
   underwater exit 0.
-- **Still mission-specific in `AlpineEscape`:** the bridge, chalet and cave scenes run on the port's own
-  stages and timings although the script has `EControlToSpline` / `EEndControlToSpline` for all three (the
-  scene class already records them); the enemy sleds' lane / role table and their route driving; soldiers on
-  foot; the garage, gate, tokens and trail follower; the rocket at the bridge (command 9). Only the road
-  collision takes the player's pose and camera from the scene class.
-- Next: move the bridge, chalet and cave onto the recorded player path and camera queue, then lift sleds and
-  soldiers into shared classes, then stand up alps2 on `ScriptRuntime` + `ScriptScene`.
+- **Still mission-specific in `AlpineEscape`:** the enemy sleds' lane / role table and their route driving;
+  soldiers on foot; the garage, gate, tokens and trail follower; the rocket at the bridge (command 9).
+- Next: lift sleds and soldiers into shared classes, then stand up alps2 on `ScriptRuntime` + `ScriptScene`.
+
+### All four scripted rides run on the script's events
+
+- With the script running, the road collision, the bridge, the chalet and the cave jump all start at
+  `EControlToSpline`, move the sled on the path's own keys at the script's throttle, and end at
+  `EEndControlToSpline`; the port's own starts by trail position and its frame-counted endings are used only
+  without the script (checkpoint starts). Camera splines started during a ride are shown from the scene's
+  queue until `EEndCameraAnim`.
+- Traced on easy, seconds from each ride's start: road collision released at 9.7; bridge 12.9, its camera
+  ending in the same tick; chalet interior 5.4, then `path_SnowMobileChalet` for 2.6 and the outside view for
+  a further 6.4; cave jump 4.2 to `EPlayerWin`. The chalet figures match what the research pass inferred from
+  the script (about 5.5 and 2.6).
+- What changed on screen: inside the chalet the sled now slows to throttle 0.4 for a stretch as the script
+  asks; after the window the sled is released 2.6 s in and halted, then set going by the script's stage-11
+  timer, instead of the port's 2-second run-out; the second exit camera cuts in at 400 ticks; the sled sits
+  0.70 below the path everywhere (the port had 0.48 in the chalet and 0 on the cave jump).
+- After a ride the sled rejoins the trail follower at the nearest trail point ahead. In the ravine and after
+  the chalet the pace now follows the script's `EAutoDriveSpeedChange` factor times the road's recorded speed,
+  as on the earlier open stretches, instead of a fixed 23.
+- The bridge's rocket and blast are still timed from the start of the ride by the port's frame numbers, and
+  the chalet pursuer still follows its path at full rate from the window.
+- Seen in stills: the helicopter over the bridge, the bar couple from the sled inside the chalet, both exit
+  cameras on the chalet, the cave jump from above with the helicopter. Runs holding fire: easy and medium
+  complete, hard fails in the gate hold as before; the six checkpoint starts, alps2, paris and underwater run.
 

@@ -651,16 +651,25 @@ void AlpineEscape::event(const ScriptEvent& event, bool) {
         blasts_.push_back({pos, 0.72f, snow ? "snowspecificexplosion" : "Ex_Small"});
         if (script_sounds_) script_sounds_->push_back({"SFX_sno_MedExp", pos, 1.0f});
     } else if (name == "EControlToSpline") {
-        // The player's sled handed to a spline. Only the road collision is taken from here; the bridge, the
-        // chalet and the cave jump are still started by the port's own stages at the same places.
+        // The player's sled handed to a spline (the scene keeps the path). Each of the four scripted rides
+        // also enters the stage that the rest of the mission keys its scenery, sounds and view on.
         const ScriptArg* spline = arg(1, Kind::AiSpline);
-        if (!spline || std::size_t(spline->index) >= spline_names_.size()) return;
-        if (spline_names_[std::size_t(spline->index)] != "path_CollisionSnowMobile") return;
-        stage_ = Stage::RoadCut;
-        stage_time_ = 0;
-        road_scripted_ = true;
-        road_released_ = cut_over_ = false;
+        if (!spline || std::size_t(spline->index) >= spline_names_.size() || !scene_ || scene_->player_spline() < 0) return;
+        const std::string& path = spline_names_[std::size_t(spline->index)];
+        const Stage stage = path == "path_CollisionSnowMobile" ? Stage::RoadCut
+                          : path == "path_SnowMobileBridgePath" ? Stage::BridgeCut
+                          : path == "path_chalet" ? Stage::ChaletInterior
+                          : path == "path_cavejump" ? Stage::CaveJump : stage_;
+        if (stage != stage_) stage_time_ = 0;
+        stage_ = stage;
+        riding_ = true;
         lock_.reset();
+        if (stage == Stage::RoadCut) {
+            road_scripted_ = true;
+            road_released_ = cut_over_ = false;
+        } else if (stage == Stage::ChaletInterior) {
+            reset_aim();
+        }
     } else if (name == "EPathChangeThrottleStatic") {
         // The castle gate's leaves swing shut along a path. The cut starts them (target throttle 0.12) and
         // shooting the gate control (trigger 104) sets the throttle to zero, which stops them part open.
@@ -677,6 +686,8 @@ void AlpineEscape::event(const ScriptEvent& event, bool) {
     } else if (name == "EPlayCameraSpline") {
         const ScriptArg* spline = arg(0, Kind::AiSpline);
         if (!spline || std::size_t(spline->index) >= spline_names_.size()) return;
+        // A camera started while the sled is on a spline is shown as the script queued it (the scene).
+        if (scene_ && scene_->player_spline() >= 0) ride_camera_ = true;
         const std::string& path = spline_names_[std::size_t(spline->index)];
         if (path == "path_BombCamera") {
             bomb_cut_ = true;
@@ -687,6 +698,7 @@ void AlpineEscape::event(const ScriptEvent& event, bool) {
         else return;
         cut_over_ = false;
     } else if (name == "EEndCameraAnim") {
+        ride_camera_ = false;
         bomb_cut_ = false;
         cut_over_ = true;
     } else if (name == "ESetAutoDriveCamOn" || name == "ESetAutoDriveCamOnMovie") {
@@ -803,11 +815,48 @@ void AlpineEscape::advance_driver(DriveSession& session) {
         exit_door_lift_ = script_ ? 3.2f * shutter_frame(1) / 15.0f : 3.2f * std::clamp(stage_time_ / 1.4f, 0.0f, 1.0f);
         if (exit_door_lift_ < 3.2f) return;
     }
+    if (riding_ && scene_) {
+        // A scripted ride: the sled is on the spline's own keys until EEndControlToSpline, at the throttle
+        // the script sets. The path gives the vehicle's body point, which is 0.70 above where the port
+        // keeps the sled.
+        if (scene_->take_player_release()) {
+            riding_ = false;
+            if (stage_ == Stage::RoadCut) {
+                road_release_pending_ = true;
+            } else if (stage_ == Stage::BridgeCut) {
+                // Trigger 295, where the sled lands in the ravine: back to the auto-drive where it is.
+                rejoin_trail(session, bridge_entry_);
+                stage_ = Stage::Ravine;
+                stage_time_ = 0;
+                speed_ = 22.0f;
+                reset_aim();
+            } else if (stage_ == Stage::ChaletInterior || stage_ == Stage::ChaletExit) {
+                // Trigger 118, outside the window. The script halts the sled here for 2.5 s (stage 11).
+                rejoin_trail(session, chalet_runout_);
+                const std::size_t point = waypoint_ - 1;
+                begin_chalet_chase(point);
+                speed_ = 0;
+            } else if (stage_ == Stage::CaveJump) {
+                stage_ = Stage::TrailEnd;
+                speed_ = 0;
+            }
+        } else if (const auto pose = scene_->player_pose()) {
+            // At the chalet window the script chains path_SnowMobileChalet onto path_chalet.
+            if (stage_ == Stage::ChaletInterior &&
+                spline_names_[std::size_t(scene_->player_spline())] == "path_SnowMobileChalet") {
+                stage_ = Stage::ChaletExit;
+                stage_time_ = 0;
+                lock_.reset();
+            }
+            follow_scene_sled(session, *pose, 0.70f);
+            return;
+        } else {
+            riding_ = false;
+        }
+    }
     if (stage_ == Stage::RoadCut && road_scripted_) {
-        // The road collision: the sled rides path_CollisionSnowMobile on the path's own keys until the
-        // script ends it (EEndControlToSpline, 9.7 s in), is put back on the trail where command 43 sets it
-        // down, and the outside view lasts until EEndCameraAnim a little farther on.
-        if (scene_->take_player_release()) road_release_pending_ = true;
+        // The road collision: when the script ends the ride (9.7 s in) the sled is put back on the trail
+        // where command 43 sets it down, and the outside view lasts until EEndCameraAnim a little farther on.
         if (road_release_pending_) {
             road_release_pending_ = false;
             road_released_ = true;
@@ -822,12 +871,6 @@ void AlpineEscape::advance_driver(DriveSession& session) {
             sled_up_ = kUp;
             speed_ = 15.0f;
             follow_ground(session, chase_path_[point] + kUp * Snowmobile::kRideHeight);
-        }
-        if (const auto pose = road_released_ ? std::nullopt : scene_->player_pose()) {
-            follow_scene_sled(session, *pose, 0.70f);
-            // A backstop only: the script ends the ride well before this.
-            if (stage_time_ > 14.0f) road_release_pending_ = true;
-            return;
         }
         if (cut_over_ || stage_time_ > 16.0f) {
             stage_ = Stage::Chase;
@@ -903,7 +946,7 @@ void AlpineEscape::advance_driver(DriveSession& session) {
     // halt outlasts five seconds.
     if (script_) {
         const bool open_course = stage_ == Stage::Escape || stage_ == Stage::Chase || stage_ == Stage::Pursuit ||
-                                 stage_ == Stage::ForestRun;
+                                 stage_ == Stage::ForestRun || stage_ == Stage::Ravine || stage_ == Stage::ChaletChase;
         halted_ = drive_factor_ <= 0 && open_course ? halted_ + kStep : 0.0f;
         if (const float limit = road_speed(p); limit > 0 && (drive_factor_ > 0 || (open_course && halted_ < 5.0f)))
             target_speed = drive_factor_ * limit;
@@ -939,13 +982,15 @@ void AlpineEscape::advance_driver(DriveSession& session) {
         }
     }
     follow_ground(session, p);
-    if (stage_ == Stage::GateClear && waypoint_ == bridge_entry_) {
+    // Without the script (checkpoint starts) the staged scenes begin where the trail reaches them; with it,
+    // EControlToSpline begins them.
+    if (!script_ && stage_ == Stage::GateClear && waypoint_ == bridge_entry_) {
         stage_ = Stage::BridgeCut;
         stage_time_ = 0;
         lock_.reset();
         return;
     }
-    if (stage_ == Stage::Ravine && waypoint_ == chalet_entry_) {
+    if (!script_ && stage_ == Stage::Ravine && waypoint_ == chalet_entry_) {
         stage_ = Stage::ChaletInterior;
         stage_time_ = 0;
         reset_aim();
@@ -996,6 +1041,25 @@ void AlpineEscape::advance_driver(DriveSession& session) {
         stage_time_ = 0;
         lock_.reset();
     }
+}
+
+// Back to the trail follower after a scripted ride: aim for the first trail point from `from` on that lies
+// ahead of the sled, keeping the sled where it is.
+void AlpineEscape::rejoin_trail(DriveSession& session, std::size_t from) {
+    const Vec3 position = session.player_position(), forward = session.player_forward();
+    std::size_t nearest = std::min(from, chase_path_.size() - 1);
+    float best = std::numeric_limits<float>::max();
+    for (std::size_t k = nearest; k < chase_path_.size(); ++k)
+        if (const float d = length(chase_path_[k] - position); d < best) best = d, nearest = k;
+    if (dot(chase_path_[nearest] - position, forward) <= 0) ++nearest;
+    waypoint_ = std::clamp<std::size_t>(nearest, 1, chase_path_.size() - 1);
+    chase_distance_ = chase_distances_[waypoint_ - 1];
+    turn_rate_ = 0;
+    heave_speed_ = 0;
+    course_y_ = position[1] - Snowmobile::kRideHeight;
+    GroundHit ground;
+    if (session.collision().ground_below(position + kUp, ground) && std::abs(ground.point[1] - course_y_) < 2.0f)
+        course_y_ = ground.point[1];
 }
 
 void AlpineEscape::advance_bridge(DriveSession& session) {
@@ -1347,9 +1411,9 @@ void AlpineEscape::update_camera(const DriveSession& session) {
         camera_.up = {pose[4], pose[5], pose[6]};
         return;
     }
-    if (road_scene()) {
-        // EPlayCameraSpline twice: path_CollisionCamera1 at once and path_CollisionCamera2 with a latency
-        // of 504 ticks (8.4 s, the first path's whole length), held until EEndCameraAnim.
+    if (ride_camera_ && scene_) {
+        // The script's camera splines for a ride: the road collision's two, the bridge's, the chalet exit's
+        // two (the second after 400 ticks) and the cave jump's, each held until EEndCameraAnim.
         if (const auto shot = scene_->camera(clock_)) {
             const Mat4& pose = *shot;
             camera_.eye = {pose[12], pose[13], pose[14]};

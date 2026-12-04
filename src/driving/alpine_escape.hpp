@@ -215,7 +215,7 @@ public:
     const std::vector<Barrel>& barrels() const { return barrels_; }
     const std::vector<Blast>& blasts() const { return blasts_; }
     bool exterior() const {
-        return timer_cut() || garage_blast_cut() || stage_ == Stage::RoadCut ||
+        return ride_camera_ || timer_cut() || garage_blast_cut() || stage_ == Stage::RoadCut ||
                stage_ == Stage::HeadOn || stage_ == Stage::GateCut || stage_ == Stage::BridgeCut ||
                stage_ == Stage::ChaletExit || stage_ == Stage::CaveJump || trail_end();
     }
@@ -264,6 +264,7 @@ private:
     void start_at(DriveSession& session, DrivingCheckpoint checkpoint);
     void begin_chalet_chase(std::size_t route_point);
     void advance_bridge(DriveSession& session);
+    void rejoin_trail(DriveSession& session, std::size_t from);
     void advance_chalet(DriveSession& session);
     void update_chalet(const DriveSession& session, std::vector<SoundEvent>& sounds);
     Vec3 sample_chase(float distance) const;
@@ -363,6 +364,8 @@ private:
     std::vector<Vec3> puppet_shots_;   // where soldiers fired from since the last tick, for the sound
     std::optional<Mat4> helicopter_;
     std::unique_ptr<ScriptScene> scene_;   // with the script: its spline vehicles, cameras, streams and records
+    bool riding_ = false;        // the script has the sled on a spline
+    bool ride_camera_ = false;   // a camera spline started during a ride is in force
     bool road_scripted_ = false, road_released_ = false, road_release_pending_ = false;
     float tick_scene_actors(const DriveSession& session, std::vector<SoundEvent>& sounds);
     float bridge_destroyed_at_ = -1;
