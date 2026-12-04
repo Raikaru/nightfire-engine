@@ -32,6 +32,7 @@ struct Article {
     Bytes smackable_parts;
     Bytes lamp_effects;
     std::map<int, Bytes> piece_keys;
+    std::map<int, int> part_keys;           // `as` index -> `aq` key track, through the part's `an` record
     Vec3 bounds_min{}, bounds_max{};
     bool has_bounds = false, multipart = false;
 };
@@ -371,6 +372,7 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
         if (entries[h].tag != "Arti") continue;
         Article a;
         std::map<int, const CarpEntry*> as, sr;
+        std::map<int, int> an_keys;
         for (std::size_t m = entries[h].first_member; m < entries[h].first_member + entries[h].count; ++m) {
             const CarpEntry& e = entries[m];
             if (e.tag == "Name") {
@@ -384,6 +386,11 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                 }
                 a.has_bounds = true;
             } else if (e.tag == "as") as[e.index] = &e;
+            else if (e.tag == "an" && e.size >= 4) {
+                // {u16 index, "aq"}: the key track this animation plays.
+                const Bytes an = carp.payload(e);
+                if (load<std::uint16_t>(an, 2) == 0x6171) an_keys[e.index] = load<std::uint16_t>(an, 0);
+            }
             else if (e.tag == "sr") {
                 sr[e.index] = &e;
                 if (const auto kind = power_up_kind(load_cstr(carp.payload(e), 0)); !kind.empty())
@@ -396,11 +403,15 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
             } else if (extras && e.tag == "ef" && e.index == 1) a.lamp_effects = carp.payload(e);
         }
         if (extras && (a.name == "crane_ramp" || a.name == "JA_SAL" || (!detached.empty() &&
-            (a.name == "BigBridgeExplosion" || a.name == "CHAL_LoftRail_Smash" || a.name == "CHAL_Balc_Smash"))))
+            (a.name == "BigBridgeExplosion" || a.name == "NOBG_Garage_Explode" || a.name == "CHAL_LoftRail_Smash" || a.name == "CHAL_Balc_Smash"))))
             for (std::size_t m = entries[h].first_member; m < entries[h].first_member + entries[h].count; ++m)
                 if (entries[m].tag == "aq") a.piece_keys[entries[m].index] = carp.payload(entries[m]);
         for (auto& [k, e] : as) {
             const Bytes p = carp.payload(*e);
+            // Word +8 is {u16 index, "an"} when the part is animated.
+            if (p.size() >= 12 && load<std::uint16_t>(p, 10) == 0x616e)
+                if (const auto key = an_keys.find(load<std::uint16_t>(p, 8)); key != an_keys.end())
+                    a.part_keys[k] = key->second;
             const int ref = load<std::uint16_t>(p, p.size() - 4);   // trailing {u16 idx, "sr"}
             const auto it = sr.find(ref);
             if (it == sr.end()) continue;
@@ -821,13 +832,11 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
             wanted.emplace_back(8, identity());
             for (int digit_part : bomb_digits) wanted.emplace_back(digit_part, identity());
         } else if (garage_wreck) {
-            // Part 32 is the closed shell. The open, damaged shell sits at
-            // the same anchor in the explosion model's second bind table.
-            wanted.emplace_back(56, identity());
+            // The article has two sets of 32 parts on the same 32 key tracks: the first bind table is the
+            // standing garage, the second (this one) the pieces that fly apart and settle as the wreck.
             const Bytes bind = article.animated_parts;
-            for (std::size_t off = 64; off + 64 <= bind.size(); off += 64) {
+            for (std::size_t off = 0; off + 64 <= bind.size(); off += 64) {
                 const int fragment = load<std::uint16_t>(bind, off + 28);
-                if (fragment >= 56) break;
                 Mat4 local;
                 for (std::size_t k = 0; k < local.size(); ++k) local[k] = f32(bind, off + 4 * k);
                 local[3] = local[7] = local[11] = 0;
@@ -978,24 +987,26 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
         for (const auto& [wanted_part, local] : wanted) {
             const auto digit = bomb ? std::ranges::find(bomb_digits, wanted_part) : std::end(bomb_digits);
             const int clock_digit = digit == std::end(bomb_digits) ? -1 : int(digit - std::begin(bomb_digits));
-            const bool fragment = garage_wreck && wanted_part < 56;
+            const bool fragment = garage_wreck && article.part_keys.contains(wanted_part);
             const bool drain_wall = drain_pipe != article_by_name.end();
             const PartMesh& pm = drain_wall ? part_mesh(drain_pipe->second, 1) : part_mesh(art, wanted_part);
             if (!pm.ok) continue;
             const bool broken_ends = bridge && wanted_part == 36;
             const bool bridge_piece = bridge && wanted_part != 34 && !broken_ends;
             const bool sentinel_piece = sentinel && wanted_part != 7;
-            const bool animated_piece = bridge_piece || chalet_rail >= 0 || crane_ramp || sentinel_piece;
+            const bool animated_piece = bridge_piece || chalet_rail >= 0 || crane_ramp || sentinel_piece || fragment;
             const Mat4 m = animated_piece ? identity() : mul(placement, local);
             TrackAnimatedPiece* debris = nullptr;
             std::vector<TrackAnimatedPiece>* animation = nullptr;
             if (animated_piece) {
                 constexpr std::array<int, 7> sentinel_rise{1, 2, 4, 6, 0, 10, 13};
-                const int key_index = sentinel_piece ? sentinel_rise[std::size_t(wanted_part)]
+                const int key_index = fragment ? article.part_keys.at(wanted_part)
+                    : sentinel_piece ? sentinel_rise[std::size_t(wanted_part)]
                     : bridge_piece ? wanted_part - 33 : crane_ramp ? wanted_part - 15 : wanted_part + 1;
                 const auto keys = article.piece_keys.find(key_index);
                 if (keys == article.piece_keys.end() && !crane_ramp) continue;
-                animation = sentinel_piece ? &extras->island_sentinels[i - kIslandFirstSentinel]
+                animation = fragment ? &extras->garage_debris
+                    : sentinel_piece ? &extras->island_sentinels[i - kIslandFirstSentinel]
                     : bridge_piece ? &extras->bridge_debris : crane_ramp ? &extras->paris_crane_ramp
                     : &extras->chalet_rails[chalet_rail];
                 const Mat4 base = keys == article.piece_keys.end() ? mul(placement, local) : placement;
@@ -1011,8 +1022,7 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                 }
             }
             const bool dead_grid = wanted_part == inactive_frame && inactive_frame >= 0;
-            SceneMesh& part_destination = dead_grid ? item->inactive : debris ? debris->mesh : broken_ends ? extras->bridge_ends : fragment
-                ? extras->garage_fragments.emplace_back(PlacedTrackMesh{{m[12], m[13], m[14]}, {}}).mesh : destination;
+            SceneMesh& part_destination = dead_grid ? item->inactive : debris ? debris->mesh : broken_ends ? extras->bridge_ends : destination;
             std::map<std::pair<std::string, int>, std::size_t> part_index;
             for (const ChainData& cd : pm.chains) {
                 if (drain_wall && chain_fits_article(cd, articles[drain_pipe->second])) continue;

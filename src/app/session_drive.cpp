@@ -444,7 +444,7 @@ struct DriveSessionApp::Impl {
             castle_gate[1] = upload(Alpine::kGateLeaves[1]);
             garage_intact = upload(Alpine::kIntactGarageInstance);
             garage_wreck = upload(Alpine::kWreckGarageInstance);
-            for (const auto& fragment : level->render_extras().garage_fragments)
+            for (const auto& fragment : level->render_extras().garage_debris)
                 garage_fragments.push_back(renderer->upload(fragment.mesh));
             garage_bomb = upload(Alpine::kBombInstance);
             for (std::size_t i = 0; i < bomb_digits.size(); ++i)
@@ -1644,29 +1644,11 @@ struct DriveSessionApp::Impl {
         }
         if (alpine) {
             if (alpine->garage_destroyed()) {
-                renderer->draw(garage_wreck, vp);
-                const float age = alpine->garage_blast_age();
-                if (age < 2.35f) {
-                    const auto& fragments = level->render_extras().garage_fragments;
-                    for (std::size_t i = 0; i < fragments.size(); ++i) {
-                        const Vec3 anchor = fragments[i].position;
-                        const float side = (i % 2 == 0) ? 1.0f : -1.0f;
-                        const float lift = 6.5f + float(i % 7) * 0.48f;
-                        const Vec3 offset{side * age * 3.1f, std::max(-1.0f, age * (lift - 4.9f * age)),
-                                          age * (float(i % 5) - 2.0f) * 1.9f};
-                        const Mat4 spin = drone::drone_model_matrix(anchor + offset, age * side * 4.2f);
-                        Mat4 local = identity();
-                        for (int axis = 0; axis < 3; ++axis) local[12 + axis] = -anchor[axis];
-                        renderer->draw(garage_fragments[i], vp, mul(spin, local));
-                    }
-                }
+                // The level's own key tracks throw the pieces and leave them as the wreck.
+                draw_animated_track(level->render_extras().garage_debris, garage_fragments,
+                                    alpine->garage_blast_age() * 15.0f, vp);
             } else {
                 renderer->draw(garage_intact, vp);
-                Mat4 door = identity();
-                for (std::size_t i = 0; i < garage_doors.size(); ++i) {
-                    door[13] = alpine->shutter_lift(i);
-                    renderer->draw(garage_doors[i], vp, door);
-                }
             }
             if (alpine->timer_cut()) {
                 renderer->draw(garage_bomb, vp, identity(), false);
@@ -1795,6 +1777,15 @@ struct DriveSessionApp::Impl {
             if (mission->models()[std::size_t(a.model)].has_wheels)
                 for (int k = 0; k < 4; ++k)
                     renderer->draw(ai_handles[i].wheels[k], vp, mission->ai_wheel_matrix(i, k));
+        }
+        // The shutters are blended (their material is "texalpha=deepA") and write no depth, so they go after
+        // everything that can stand behind them: the yard's cars and the soldiers.
+        if (alpine && !alpine->garage_destroyed()) {
+            Mat4 door = identity();
+            for (std::size_t i = 0; i < garage_doors.size(); ++i) {
+                door[13] = alpine->shutter_lift(i);
+                renderer->draw(garage_doors[i], vp, door);
+            }
         }
         if (paris_intro && paris_intro->pursuit_tracer()) {
             const auto& tracer = *paris_intro->pursuit_tracer();

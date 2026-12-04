@@ -113,7 +113,9 @@ struct TrackRenderExtras {
     std::array<std::vector<TrackAnimatedPiece>, 2> chalet_rails;
     std::vector<TrackAnimatedPiece> paris_crane_ramp;
     std::vector<PlacedTrackMesh> barrels;
-    std::vector<PlacedTrackMesh> garage_fragments;
+    // NOBG_Garage_Explode: the garage's 32 pieces on their authored key tracks (51 frames at 15 per second).
+    // Frame 0 is the standing building and the last frame the settled wreck.
+    std::vector<TrackAnimatedPiece> garage_debris;
     std::array<SceneMesh, 4> bomb_digits;
     SceneMesh sky;
     std::vector<Vec3> lamps;

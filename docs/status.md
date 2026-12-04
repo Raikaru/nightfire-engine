@@ -430,6 +430,26 @@ Inferred or missing:
   speed is used, and a halt longer than five seconds is overridden so the sled cannot stall.
 - The bomb cut, the road cut (`EControlToSpline`), the bridge, chalet and cave sequences are still staged.
   Letterbox bars, camera blend, delay and field of view are not applied.
+- Fixed after a playtest (2026-12-03): the garage's explosion was heard twice (staged sound plus the
+  script's `SFX_hugeexp`). The garage now detonates when the script plays that sound, about five seconds
+  after leaving, seen over the tail; the staged cut shows only the timer. Soldiers at the side shutters
+  could not be hit because shots crossing the garage wall were only allowed through the main shutter's bay;
+  now only the main leaf blocks. Hits on soldiers are tested against the whole standing figure, not a spot
+  on the chest. With fire held and the gun swept, 9 of the 10 garage soldiers die (14 was not reached).
+- Script soldiers do not move or play a firing animation; left for the engine unification.
+- **Authored prop animation.** `EPlaySystemAnim(type, 8, instance, ps)` plays an article's key tracks on a
+  placed instance. In an article, each part (`as`, word +8) names an `an` record, which names an `aq` key
+  track: 32-byte frames of quaternion then position, in article space, frame 0 being the bind pose. `an`
+  word +8 is the frame count and the top byte of word +12 the rate (15 per second here). The garage
+  explosion (`NOBG_Garage_Explode`) is 32 pieces on 51-frame tracks, played by the script on instances 3344
+  and 3345 with the explosion sound; the port had been tossing the pieces with made-up motion and now plays
+  the tracks and holds the last frame as the wreck. The fireball is still the port's particle burst.
+  Other articles with tracks that are still faked or static: `NOBG_garage_rollup01` (the shutters, 8 tracks
+  of 16 frames), `LookOutTowerExplosion` (62), `NOED_s1shack02` (29, the hill shack), `ammo_shack` (20),
+  `Castle_Door_Left/Right` (the gate), `explodingbarrel`, `falling_gondola`, the smashable fences and crates.
+  The bridge and chalet rails already used theirs.
+- The shutters are a blended material and wrote no depth, so yard cars drew over them; they are now drawn
+  after the cars and soldiers. Lamp glows still show through a closed shutter.
 - `EDamagePlayer` is still not applied (the grate needs the shot pass first). `EPlayerLose` / `EPlayerWin`
   are not handled; the gate stage's 30-second rule calls stage 20.
 

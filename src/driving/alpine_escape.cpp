@@ -365,6 +365,7 @@ void AlpineEscape::event(const ScriptEvent& event, bool) {
         if (!where || !bank || !sound || !script_sounds_ || std::size_t(where->index) >= script_->triggers().size()) return;
         // The fourth argument is set only on the looping klaxon. Looping positional voices are not handled yet.
         if (event.args.size() > 3 && event.args[3].as_int() != 0) return;
+        if (sound->text == "SFX_hugeexp" && !garage_destroyed()) script_garage_blast_ = true;
         script_sounds_->push_back({sound->text, script_->triggers()[std::size_t(where->index)].pos, 0.85f, false,
                                    bank->text});
     } else if (name == "EAutoDriveSpeedChange") {
@@ -959,8 +960,11 @@ bool AlpineEscape::visible(const DriveSession& session, const Vec3& target) cons
         // The track collision does not include the animated leaf or both
         // stone jambs. Limit garage shots to the visible door opening.
         const Vec3 at_door = camera_.eye + (target - camera_.eye) * (-from_door / (past_door - from_door));
-        if (std::abs(dot(at_door - kGarageDoor, kDoorRight)) > 2.0f ||
-            at_door[1] > 10.65f + door_lift_) return false;
+        // Only the main shutter's own bay is tested. Soldiers also come through the side shutters, and a
+        // line crossing this wall plane well to one side is left to the track collision.
+        const float aside = std::abs(dot(at_door - kGarageDoor, kDoorRight));
+        if (script_ ? aside <= 2.6f && at_door[1] > 10.65f + door_lift_
+                    : aside > 2.0f || at_door[1] > 10.65f + door_lift_) return false;
     }
     SegmentHit hit;
     return !session.collision().segment_hit(camera_.eye, target, hit) || hit.t > 0.985f;
@@ -1069,7 +1073,7 @@ AlpineEscape::Barrel* AlpineEscape::barrel_hit(const Vec3& origin, const Vec3& d
 void AlpineEscape::explode(const Vec3& center, float scale, float radius, std::string_view sound,
                            const DriveSession& session, std::vector<SoundEvent>& sounds) {
     blasts_.push_back({center, scale});
-    sounds.push_back({std::string(sound), center, 1.0f});
+    if (!sound.empty()) sounds.push_back({std::string(sound), center, 1.0f});
     for (Guard& guard : guards_) {
         const Vec3 offset = aim_point(guard) - center;
         const float distance = length(offset);
@@ -1252,10 +1256,26 @@ void AlpineEscape::tick_gun(const PadState& pad, const DriveSession& session, st
     float nearest = length(shot_end_ - camera_.eye) + 0.10f;
     Guard* victim = nullptr;
     for (Guard& g : guards_) {
-        const Vec3 offset = aim_point(g) - camera_.eye;
-        const float along = dot(offset, firing);
-        if (g.active && g.health > 0 && along > 0 && along < nearest &&
-            length(offset - firing * along) < (g.sled ? 0.75f : 0.46f) && visible(session, aim_point(g))) {
+        if (!g.active || g.health <= 0) continue;
+        float along = 0;
+        bool struck = false;
+        if (g.sled) {
+            const Vec3 offset = aim_point(g) - camera_.eye;
+            along = dot(offset, firing);
+            struck = length(offset - firing * along) < 0.75f;
+        } else {
+            // A standing figure: the closest approach of the shot to the line from shins to head.
+            const Vec3 feet = g.position + kUp * 0.25f - camera_.eye;
+            const float height = 1.45f;
+            const float fy = firing[1];
+            const float denom = 1.0f - fy * fy;
+            const float df = dot(feet, firing);
+            const float h = denom > 1e-4f ? std::clamp((df * fy - feet[1]) / denom, 0.0f, height) : 0.0f;
+            const Vec3 point = feet + kUp * h;
+            along = dot(point, firing);
+            struck = length(point - firing * along) < 0.42f;
+        }
+        if (struck && along > 0 && along < nearest && visible(session, aim_point(g))) {
             nearest = along;
             victim = &g;
         }
@@ -1345,10 +1365,19 @@ float AlpineEscape::tick(const PadState& pad, DriveSession& session, std::vector
         departure_ += kStep;
         if (timer_cut() && (!had_timer_cut || digit != timer_digit()))
             sounds.push_back({"SFX_sno_timerbeep", kBombPosition, 0.92f});
-        if (garage_blast_cut() && !garage_destroyed()) {
+        // On the script the cut shows only the timer: the sled is back in the gunner's view, looking over
+        // the tail, when the garage goes up behind it.
+        if (script_ && departure_ >= kGarageDetonation) departure_ = kDepartureCutEnd;
+        if (!script_ && garage_blast_cut() && !garage_destroyed()) {
             garage_detonated_at_ = clock_;
             explode(kGarageBlast, 4.6f, 12.0f, "SFX_sno_HugeExp", session, sounds);
         }
+    }
+    // The script's explosion sound is the detonation, and the only blast heard. Leaving the compound is a
+    // backstop.
+    if (script_ && !garage_destroyed() && (script_garage_blast_ || (stage_ != Stage::Garage && stage_ != Stage::Escape))) {
+        garage_detonated_at_ = clock_;
+        explode(kGarageBlast, 4.6f, 12.0f, "", session, sounds);
     }
     const Vec3 token_delta = session.player_position() - kHillToken;
     if (token_visible() && std::abs(token_delta[1]) < 3.0f && std::hypot(token_delta[0], token_delta[2]) < 3.4f) {

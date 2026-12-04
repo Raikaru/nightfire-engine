@@ -209,6 +209,7 @@ private:
     std::array<float, std::size(kShutters)> shutter_opened_at_{};
     bool leave_garage_ = false;
     bool immune_ = false;   // EPlayerSetImmunity
+    bool script_garage_blast_ = false;   // the script played the garage's explosion sound
     // The CPU driver's target speed is the script's factor (EAutoDriveSpeedChange) times the speed stored on
     // the road segment under the sled (`rs` record +76).
     struct RoadSpeed {
