@@ -39,6 +39,7 @@ add_library(nf_assets STATIC
   src/assets/level.cpp
   src/assets/collision.cpp
   src/assets/anim.cpp
+  src/assets/eagl_anim.cpp
   src/assets/character.cpp
   src/assets/refpack.cpp
   src/assets/big_archive.cpp
@@ -71,6 +72,7 @@ add_library(nf_assets STATIC
   src/assets/nav_data.cpp)
 target_include_directories(nf_assets PUBLIC src)
 target_compile_options(nf_assets PRIVATE ${NF_WARNINGS})
+target_sources(nf_assets PRIVATE src/assets/eagl_model.cpp)
 
 if(APPLE)
   add_executable(nfbake-conduit EXCLUDE_FROM_ALL src/tools/nfbake_conduit.cpp)
@@ -84,6 +86,10 @@ add_executable(nfdump src/tools/nfdump.cpp src/tools/nfdump_sounds.cpp src/tools
   src/ui/mp_setup.cpp)  # mp_setup is UI-independent (no GL), so nfdump compiles it directly instead of linking nf_ui
 target_link_libraries(nfdump PRIVATE nf_assets nf_game nf_driving_sim)
 target_compile_options(nfdump PRIVATE ${NF_WARNINGS})
+
+add_executable(nfeagl src/tools/nfeagl.cpp)
+target_link_libraries(nfeagl PRIVATE nf_assets)
+target_compile_options(nfeagl PRIVATE ${NF_WARNINGS})
 
 find_package(OpenGL REQUIRED)
 add_library(nf_render STATIC
@@ -106,6 +112,7 @@ file(GLOB NF_DRIVING_SOURCES CONFIGURE_DEPENDS src/driving/*.cpp)
 list(FILTER NF_DRIVING_SOURCES EXCLUDE REGEX "scene_renderer\\.cpp$")
 list(FILTER NF_DRIVING_SOURCES EXCLUDE REGEX "particle_render\\.cpp$")
 list(FILTER NF_DRIVING_SOURCES EXCLUDE REGEX "snow_track_render\\.cpp$")
+list(FILTER NF_DRIVING_SOURCES EXCLUDE REGEX "actor_render\\.cpp$")
 add_library(nf_driving_sim STATIC ${NF_DRIVING_SOURCES})
 target_include_directories(nf_driving_sim PUBLIC src)
 target_link_libraries(nf_driving_sim PUBLIC nf_assets)
@@ -114,6 +121,11 @@ add_library(nf_driving STATIC src/driving/scene_renderer.cpp src/driving/particl
     src/driving/snow_track_render.cpp)
 target_link_libraries(nf_driving PUBLIC nf_driving_sim nf_render)
 target_compile_options(nf_driving PRIVATE ${NF_WARNINGS})
+target_sources(nf_driving PRIVATE src/driving/actor_render.cpp)
+
+add_executable(nfactor src/tools/nfactor.cpp)
+target_link_libraries(nfactor PRIVATE nf_driving)
+target_compile_options(nfactor PRIVATE ${NF_WARNINGS})
 
 add_executable(nfdrive src/nfdrive/main.cpp)
 target_link_libraries(nfdrive PRIVATE nf_driving nf_audio)

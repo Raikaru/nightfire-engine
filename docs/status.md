@@ -848,3 +848,32 @@ The decode is kept in `docs/driving-effects.md`. Built from it:
   renderer's `prop_push` branch). Other smackables (crates, barrels, lights, the wider fence set) are
   still static.
 - Checked in a screenshot of the first fence (rails thrown aside during the road cut). Not played.
+
+### Driving characters: the game's own models and animation
+
+Research write-ups: `docs/driving-animation.md` (the EAGLAnim format, rider, guest and soldier behaviour)
+and `docs/driving-actor-models.md` (the skinned model format). New engine code:
+
+- `src/assets/eagl_anim.*`: skeletons (`data\actors\skeleton\Nskel.o`), animation banks
+  (`data\actors\anims\<bank>.dat/.rel`), sampling, a 20 fps player with the 0.25 s cross-fade, and bone
+  and skinning matrices. `nfeagl` lists, dumps and checks them: 14 banks, 241 clips, every quaternion
+  within 0.003 of unit length. Keyed channels have one more key than the first reference decoder read.
+- `src/assets/eagl_model.*` and `src/driving/actor_render.*`: the actor models
+  (`data\actors\models\<name>N.dat/.rel`), their textures, and a GPU-skinned renderer. `nfactor` renders a
+  model in a clip's pose; its images of `h_snow1` and `p_fjack1` match the research proofs.
+
+Used so far, in Alpine Escape:
+
+- **Enemy riders** are the game's `h_snow1` with clips from `sm` (single-seat) and `essm` (the two-seater's
+  driver and gunner): idle loop, a random injury clip restarted on each hit, and on death the thrown-clear
+  clip `S_SM_D_Sniped0/1` (shot) or `S_SM_D_Explosion0/1` (sled destroyed). The two-seater's crew stay
+  aboard (`S_ESSM_G_Death0`, `S_ESSM_D_InjLong`).
+- **The thrown body** follows the decoded motion: a quarter of the sled's velocity plus up to 1 sideways
+  and 6 up when shot, the whole velocity plus up to 2.5 sideways and 10 up when blown off; gravity 13,
+  horizontal drag 0.5 a second, a bounce keeping 0.25 of the horizontal and 0.3 of the vertical speed.
+- Port's own numbers: the seat height on the sled (0.80; the model's seat markers are not read), the
+  gunner's seat 0.8 behind, the height a body rests at, and the light on the figures.
+- Not done: fire animations, the dropped gun, the two-seat sled model, lower-detail models at distance,
+  foot soldiers and chalet guests (still the borrowed on-foot figures), Bond and Zoe.
+- Checked in screenshots: riders sit on their sleds in the idle pose, hands forward. The death clip on a
+  thrown body was not caught in a still. Not played.

@@ -94,6 +94,12 @@ public:
         float turret_interval = -1;
         int turret_modifier = 0;
         float turret_sound_at = 0;
+        // How a script sled's rider left it: thrown clear after being shot, or blown off with the sled.
+        // `body` is the thrown rider (the sled's own wreck is `sled_wreck`), `died_at` the mission clock.
+        bool blown_off = false;
+        float died_at = -1;
+        Vec3 body{}, body_velocity{};
+        float body_yaw = 0;
         // The AICo command in force: which tagged route the sled drives and how its speed is chosen.
         int command = -1, order = -1, route = -1, attack = 0;   // default command, command in force
         float route_s = 0, drive_speed = 0, limit = 0, min_distance = 0, scaler = 1;

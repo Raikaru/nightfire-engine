@@ -26,6 +26,7 @@ constexpr float kBlastTriggerRadius = 1.0f;
 constexpr float kGateRocketSeconds = 2.0f;
 constexpr int kRidePursuit = 0, kRideOncoming = 1, kRideChalet = 2;
 constexpr float kSledGain = 10.0f;
+constexpr float kBodyRest = 0.12f;
 constexpr float kRiderSeat = 0.45f, kRiderHeight = 1.2f, kRiderHead = 0.3f;
 constexpr std::size_t kGrateShotTrigger = 123;
 constexpr std::size_t kPropaneTankInstance = 3387;
@@ -1292,6 +1293,24 @@ void AlpineEscape::damage_guard(Guard& guard, float damage, const Vec3& impulse,
 
     guard.fall_velocity = impulse;
     const Vec3 forward = direction(guard.yaw, 0);
+    if (guard.sled && guard.element >= 0) {
+        // AICharacterEnemySnow's death (0x11f9a8): the body keeps the sled's facing and is thrown with a
+        // quarter of the sled's velocity, up to 1 sideways and 6 up when the rider was shot, or the sled's
+        // whole velocity, up to 2.5 sideways and 10 up when the sled was destroyed under him.
+        const bool shot = std::ranges::any_of(guard.riders, [](const Guard::Rider& r) {
+            return r.type != 0 && r.type != 15 && r.health <= 0; });
+        const auto roll = [&] {
+            soldier_random_ = soldier_random_ * 1664525u + 1013904223u;
+            return float(soldier_random_ >> 8) / 8388608.0f - 1.0f;
+        };
+        const Vec3 velocity = forward * guard.drive_speed, right = cross(kUp, forward);
+        guard.blown_off = !shot;
+        guard.died_at = clock_;
+        guard.body = guard.position;
+        guard.body_yaw = guard.yaw;
+        guard.body_velocity = shot ? velocity * 0.25f + right * roll() + kUp * 6.0f
+                                   : velocity + right * (2.5f * roll()) + kUp * 10.0f;
+    }
     if (guard.sled) {
         guard.sled_wreck = guard.position;
         guard.sled_drift = 10.0f;
@@ -1314,6 +1333,22 @@ void AlpineEscape::advance_fall(Guard& guard, const DriveSession& session) {
             guard.sled_wreck = ground.point;
         guard.sled_drift = std::max(0.0f, guard.sled_drift - 12.0f * kStep);
         guard.sled_roll = 0.68f * (1.0f - guard.sled_drift / 10.0f);
+    }
+    if (guard.sled && guard.element >= 0 && guard.died_at >= 0 && !guard.two_seat) {
+        // The thrown rider: gravity 13, horizontal drag 0.5 a second, and a bounce that keeps a quarter of
+        // the horizontal speed and 0.3 of the vertical. The height the body comes to rest at is the port's.
+        guard.body_velocity[1] -= 13.0f * kStep;
+        guard.body_velocity[0] *= 1.0f - 0.5f * kStep;
+        guard.body_velocity[2] *= 1.0f - 0.5f * kStep;
+        guard.body = guard.body + guard.body_velocity * kStep;
+        GroundHit ground;
+        if (guard.body_velocity[1] < 0 && session.collision().ground_below(guard.body + kUp * 1.0f, ground) &&
+            guard.body[1] <= ground.point[1] + kBodyRest) {
+            guard.body[1] = ground.point[1] + kBodyRest;
+            guard.body_velocity = {guard.body_velocity[0] * 0.25f, guard.body_velocity[1] * -0.3f,
+                                   guard.body_velocity[2] * 0.25f};
+            if (guard.body_velocity[1] < 0.6f) guard.body_velocity = {};
+        }
     }
     if (guard.landed) return;
     guard.fall_velocity[1] -= 9.8f * kStep;

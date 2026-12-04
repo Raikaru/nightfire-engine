@@ -19,6 +19,10 @@
 
 #include "audio/driving_mixer.hpp"
 #include "assets/menu_validate.hpp"
+#include "assets/big_archive.hpp"
+#include "assets/eagl_anim.hpp"
+#include "assets/eagl_model.hpp"
+#include "driving/actor_render.hpp"
 #include "driving/drive_session.hpp"
 #include "driving/driving_level.hpp"
 #include "driving/input_script.hpp"
@@ -128,6 +132,9 @@ driving_app::SceneMesh drive_marker(float r, std::uint32_t color) {
 }
 
 // Frontend/drive-menu pad: the shared menu bindings from the keyboard plus a gamepad.
+// Height of a rider's actor origin above the enemy sled's origin (the port's; the seat marker is not read).
+constexpr float kRiderSeatHeight = 0.80f;
+
 PadState drive_menu_pad(SDL_Gamepad* gamepad) { return input_bindings().sample(InputContext::Menu, gamepad); }
 
 // Build a seated pose on the ACTION humanoid rig. The DRIVING rider animation
@@ -276,6 +283,19 @@ struct DriveSessionApp::Impl {
     };
     std::array<SledRider, 2> riders;
     driving_app::SceneRenderer::Handle pursuit_sled{};
+    // The driving game's own rider: model `h_snow`, skeleton 2, clips from the banks `sm` (single-seat
+    // rider) and `essm` (the two-seater's driver and gunner).
+    std::unique_ptr<driving_app::ActorRenderer> actor_renderer;
+    driving_app::ActorRenderer::Handle rider_actor{};
+    std::optional<EaglSkeleton> rider_skeleton;
+    std::optional<EaglBank> rider_clips, crew_clips;
+    struct RiderAnim {
+        std::unique_ptr<EaglPlayer> player;
+        float hurt_seen = -10;
+        bool dead = false;
+    };
+    std::vector<RiderAnim> rider_anims;   // two per guard: crew slot 0 and 1
+    unsigned rider_pick = 0;
     SshFile pursuit_shapes;
     std::unique_ptr<audio::DrivingAudio> drive_audio;
     std::optional<MenuFile> pause_menu;
@@ -496,6 +516,25 @@ struct DriveSessionApp::Impl {
                         if (rifle != guard_anim_sets.end()) character->set_anim_set(&*rifle);
                     }
                 }
+            }
+            try {
+                BigArchive actors(std::filesystem::path(ctx.gamedir) / "DRIVING" / (std::string(desc->viv) + ".VIV"));
+                const auto file = [&](const std::string& path) {
+                    const BigEntry* entry = actors.find(path);
+                    return entry ? actors.read(*entry) : std::vector<std::uint8_t>{};
+                };
+                const EaglModel model = EaglModel::load(file("data\\actors\\models\\h_snow1.dat"),
+                                                        file("data\\actors\\models\\h_snow1.rel"));
+                rider_skeleton = load_skeleton_for(actors, model, 2);
+                rider_clips = EaglBank::load(file("data\\actors\\anims\\sm.dat"), file("data\\actors\\anims\\sm.rel"));
+                crew_clips = EaglBank::load(file("data\\actors\\anims\\essm.dat"), file("data\\actors\\anims\\essm.rel"));
+                const auto textures = load_actor_textures(actors, model, guess_actor("h_snow", actors));
+                if (rider_skeleton && rider_skeleton->bones.size() <= driving_app::ActorRenderer::kMaxBones) {
+                    actor_renderer = std::make_unique<driving_app::ActorRenderer>();
+                    rider_actor = actor_renderer->upload(model, textures);
+                }
+            } catch (const std::exception&) {
+                actor_renderer.reset();   // fall back to the borrowed on-foot figure
             }
             pursuit_shapes = parse_ssh(level->read_file("data\\car\\model\\small_snowmobile.ssh"));
             pursuit_sled = renderer->upload(pursuit_sled_mesh(*level), {&pursuit_shapes});
@@ -1065,6 +1104,51 @@ struct DriveSessionApp::Impl {
             guards[i]->update_locomotion(g.step_distance, 0.10f);
             guards[i]->advance(driving_app::kTickDt);
             guards[i]->take_events();
+        }
+        if (actor_renderer && rider_clips && crew_clips) {
+            // Riders play the game's own clips: an idle loop, a random injury clip restarted on every hit,
+            // and on death the thrown-clear clip (shot) or the blown-off one (sled destroyed). The
+            // two-seater's crew stay aboard: the gunner slumps, the driver holds a long injury.
+            rider_anims.resize(alpine->guards().size() * 2);
+            for (std::size_t i = 0; i < alpine->guards().size(); ++i) {
+                const auto& g = alpine->guards()[i];
+                if (!g.sled || g.element < 0 || !g.active) continue;
+                for (int r = 0; r < g.rider_count; ++r) {
+                    const auto& crew = g.riders[std::size_t(r)];
+                    RiderAnim& anim = rider_anims[i * 2 + std::size_t(r)];
+                    const bool single = crew.type == 14, gunner = crew.type == 15;
+                    const EaglBank& bank = single ? *rider_clips : *crew_clips;
+                    const auto clip = [&](std::string_view name) { return bank.find(name); };
+                    const EaglClip* idle = clip(single ? "S_SM_D_Idle_Loop" : gunner ? "S_ESSM_G_Idle0" : "S_ESSM_D_Idle0");
+                    if (!idle) continue;
+                    if (!anim.player) {
+                        anim.player = std::make_unique<EaglPlayer>(*rider_skeleton);
+                        anim.player->play(*idle, true);
+                    }
+                    const bool dead = single ? g.health <= 0 : crew.health <= 0 || g.health <= 0;
+                    const unsigned pick = rider_pick++;
+                    if (dead && !anim.dead) {
+                        anim.dead = true;
+                        constexpr std::string_view shot[] = {"S_SM_D_Sniped0", "S_SM_D_Sniped1"};
+                        constexpr std::string_view blown[] = {"S_SM_D_Explosion0", "S_SM_D_Explosion1"};
+                        const EaglClip* end = single ? clip((g.blown_off ? blown : shot)[pick % 2])
+                                            : clip(gunner ? "S_ESSM_G_Death0" : "S_ESSM_D_InjLong");
+                        if (end && single) anim.player->play(*end);
+                        else if (end) anim.player->cross_fade(*end);
+                    } else if (!dead && crew.hurt_at > anim.hurt_seen) {
+                        anim.hurt_seen = crew.hurt_at;
+                        constexpr std::string_view rider[] = {"S_SM_D_InjQuick0", "S_SM_D_InjLong0", "S_SM_D_Injury0",
+                                                              "S_SM_D_Injury1", "S_SM_D_Injury2"};
+                        const EaglClip* hurt = single ? clip(rider[pick % 5])
+                            : clip(gunner ? (pick % 2 ? "S_ESSM_G_InjQuick" : "S_ESSM_G_InjLong")
+                                          : (pick % 2 ? "S_ESSM_D_InjQuick" : "S_ESSM_D_InjLong"));
+                        if (hurt) anim.player->cross_fade(*hurt);
+                    } else if (!dead && anim.player->finished() && anim.player->clip() != idle) {
+                        anim.player->cross_fade(*idle, true);
+                    }
+                    anim.player->advance(driving_app::kTickDt);
+                }
+            }
         }
         if (alpine->in_chalet()) {
             for (std::size_t i = 0; i < chalet_guests.size(); ++i) {
@@ -1750,6 +1834,29 @@ struct DriveSessionApp::Impl {
             for (std::size_t i = 0; i < guards.size(); ++i) {
                 const auto& guard = alpine->guards()[i];
                 if (!guard.active) continue;
+                if (guard.sled && guard.element >= 0 && actor_renderer) {
+                    // The game's own rider model in its own pose. Where the seat is on the sled is the
+                    // port's: the model's seat markers (AIC_ESNOW_POS and the two-seater's pair) are not read.
+                    const driving_app::ActorLight light{{0.40f, 0.44f, 0.52f}, {0.3f, 0.8f, 0.5f}, {0.34f, 0.36f, 0.42f}};
+                    for (int r = 0; r < guard.rider_count; ++r) {
+                        const std::size_t slot = i * 2 + std::size_t(r);
+                        if (slot >= rider_anims.size() || !rider_anims[slot].player) continue;
+                        const auto& crew = guard.riders[std::size_t(r)];
+                        const bool thrown = crew.type == 14 && guard.health <= 0;
+                        const Vec3 forward{std::sin(guard.yaw), 0, std::cos(guard.yaw)};
+                        const Vec3 seat = (guard.health <= 0 ? guard.sled_wreck : guard.position) +
+                                          Vec3{0, kRiderSeatHeight, 0} + forward * (crew.type == 15 ? -0.8f : 0.0f);
+                        std::array<Mat4, driving_app::ActorRenderer::kMaxBones> bones{}, skin{};
+                        const std::size_t count = rider_skeleton->bones.size();
+                        eagl_model_matrices(*rider_skeleton, rider_anims[slot].player->pose(), std::span(bones).first(count));
+                        eagl_skin_matrices(*rider_skeleton, std::span<const Mat4>(bones).first(count), std::span(skin).first(count));
+                        actor_renderer->draw(rider_actor, std::span<const Mat4>(skin).first(count),
+                                             thrown ? driving_app::actor_world_matrix(guard.body, guard.body_yaw)
+                                                    : driving_app::actor_world_matrix(seat, guard.yaw),
+                                             vp, light);
+                    }
+                    continue;
+                }
                 const auto& pose = *guards[i];
                 const bool down = guard.health <= 0;
                 const Vec3 root = down ? guard.position
