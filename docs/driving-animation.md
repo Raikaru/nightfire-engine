@@ -256,6 +256,28 @@ Riders are never detached. Gunner killed: 0.25 s cross-fade to `S_ESSM_G_Death0`
 weapons off. Driver killed: cross-fade to `S_ESSM_D_InjLong`, held; sled disabled and coasts. Both keep riding
 the sled.
 
+### 2.5 Aiming and the turret (read; port status in docs/status.md)
+
+- Gunner: `AICharacterEnemySSnow::DoAiming` 0x120160 rotates the actor every tick by
+  `-turret + heading(sled) - heading(actor)` turns through `ActActor::RotateActor` 0x10afc0, so he faces along
+  the turret. The turret angle is vehicle AI +564.
+- `AIGroundVehicle::TurnTurret` 0x12f170: target angle = acos(bullet direction . sled forward) / 2 pi, taken as
+  1 minus that when (direction x forward).y < 0; if the model has `TURRET_RANGE` (four floats, two spans in
+  degrees) the target must lie in one of them; step 0.005 turn a tick the short way, snapping inside one step;
+  byte +568 "on target" = angle equals target. It then hands the angle in whole degrees to the model
+  (0x1a2630 with arguments 16 and 8).
+- Single-seat rider: `TargetIsInRange` 0x11f528 stores the target's bearing in turns at +356 and passes inside
+  +100 (range squared) and one third of a turn. `TargetIsAcquired` 0x11f768 compares the weapon's heading
+  (`ActActor::GetWeaponPosition`) with the target's: +132 = which side, acquired inside 0.00556 turn.
+  `DoAiming` 0x11ead0: neck angle +360 steps 3 degrees towards -360 x bearing when more than 1.5 off, clamped
+  to +-90; shoulder angle +364 steps +2 or -2 by +132 while not acquired, clamped to -70..120; two blend
+  weights +368/+372 move by rates +376/+380 and stop at 0 and 1; in range, the neck's rate is set to +0.05 or
+  -0.05 each time a counter passes a random hold of 0 to 179 ticks. Overrides: neck = rotation(-25 degrees
+  about x) with rotation(+360 about (0, 0.57, -0.82)); shoulder = rotation(-100 about x) with rotation(+364
+  about (0.1, 0.2, -0.4)); passed to `ActActor::SetGlobalPoseOverrides` (both, weapon 1) or
+  `SetGlobalPoseOverride` (neck only). The order of the two rotations and the handedness of the helper
+  0x2d11c8 were not settled.
+
 ---------------------------------------------------------------------------------------------------------
 
 ## 3. The chalet guests
@@ -311,7 +333,7 @@ their own models and `slp` clips: the Sitting clip looped, then the React clip c
 (above) fires for the player's sled, or a noise is heard, held on its last frame. Noise (range test 0x140218,
 table filled at 0x140110): heard when distance squared - 1 <= 625 (kind 2) or 1225 (kind 3); the port raises
 kind 2 at the gun for each of the player's shots and kind 3 at each blast (which kind is which is inferred).
-Not done: AI vehicles as triggers, the every-4th-tick cadence, the reaction voice, what follows the React clip. The model, idle and
+Enemy sleds trigger the reaction too (with the player sled's half width; their own was not read). Not done: the every-4th-tick cadence, the reaction voice, what follows the React clip. The model, idle and
 react of each id are a table in session_drive.cpp copied from 0x36a2c8.
 
 ---------------------------------------------------------------------------------------------------------

@@ -22,4 +22,8 @@ int dump_driving_script(const std::filesystem::path& gamedir, const std::string&
 // elements are reported alive and no other trigger fires, so only the timer-driven part of the script plays.
 int run_driving_script(const std::filesystem::path& gamedir, const std::string& level, int trigger, float seconds);
 
+// Prints a vehicle model's parts with their bounds, the bound body's bounds, the bind table and the seat
+// markers of its attribute file. `car` is the model's file stem (supersnow, small_snowmobile, ...).
+int dump_driving_vehicle(const std::filesystem::path& gamedir, const std::string& level, const std::string& car);
+
 }  // namespace nf

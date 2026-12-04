@@ -129,7 +129,6 @@ driving_app::SceneMesh drive_marker(float r, std::uint32_t color) {
 
 // Frontend/drive-menu pad: the shared menu bindings from the keyboard plus a gamepad.
 // Height of a rider's actor origin above the enemy sled's origin (the port's; the seat marker is not read).
-constexpr float kRiderSeatHeight = 0.80f;
 
 // The chalet's guests by special-ped id (records of 76 bytes at 0x36a2c8 in DRIVING.ELF: idle clip, reaction
 // clip, character string). A table here until the host reads the executable's own.
@@ -207,6 +206,32 @@ Palette seated_rider(const CharacterBank& bank, const SkinDef& skin, bool gunner
         pose.rotation[elbow] = turn_between(pose.translation[wrist], local_reach);
     }
     return build_palette(skin, pose);
+}
+
+// Where a vehicle model's body part sits in its assembled frame (the `in` bind table's record of part 0).
+// The attribute file's seat markers are taken to be offsets from this point; that reading puts the riders on
+// their seats, the link itself was not traced in the game's code.
+Vec3 vehicle_body_origin(const CarpFile& carp) {
+    const CarpEntry* table = carp.find("in", 0);
+    if (!table) return {};
+    const Bytes records = carp.payload(*table);
+    for (std::size_t i = 0; i < table->count && (i + 1) * 64 <= records.size(); ++i)
+        if (load<std::uint16_t>(records, i * 64 + 28) == 0)
+            return {load<float>(records, i * 64 + 48), load<float>(records, i * 64 + 52), load<float>(records, i * 64 + 56)};
+    return {};
+}
+
+Vec3 seat_marker(driving_app::DrivingLevel& level, std::string_view car, std::string_view key, const Vec3& origin) {
+    const auto v = level.vehicle_attributes(car).get_vec4(key);
+    return origin + Vec3{v[0], v[1], v[2]};
+}
+
+// Rotation about the vertical through `pivot`, turning +z towards +x.
+Mat4 yaw_about(const Vec3& pivot, float yaw) {
+    Mat4 turn = driving_app::actor_world_matrix(pivot, yaw);
+    const Vec3 back = transform_point(turn, pivot * -1.0f);
+    turn[12] = back[0], turn[13] = back[1], turn[14] = back[2];
+    return turn;
 }
 
 driving_app::SceneMesh pursuit_sled_mesh(driving_app::DrivingLevel& level) {
@@ -309,6 +334,20 @@ struct DriveSessionApp::Impl {
     };
     std::array<SledRider, 2> riders;
     driving_app::SceneRenderer::Handle pursuit_sled{};
+    // The two-seat enemy sled (`supersnow`, the model Bond rides): the body, and the turret gun apart so it
+    // can turn. Seat points are the models' own markers, in each model's assembled frame.
+    // The script's other road vehicles (the van and the 4x4 of the road collision), by model name. `origin` is
+    // the body's place in the assembled model, which is the point the script's splines move.
+    struct SceneCar {
+        driving_app::SceneRenderer::Handle handle{};
+        std::unique_ptr<SshFile> shapes;
+        Vec3 origin{};
+    };
+    std::map<std::string, SceneCar, std::less<>> scene_cars;
+    driving_app::SceneRenderer::Handle crew_sled{}, crew_sled_gun{};
+    SshFile crew_sled_shapes;
+    bool have_crew_sled = false;
+    Vec3 turret_pivot{}, rider_seat{0, 0.80f, 0}, driver_seat{0, 0.80f, 0}, gunner_seat{0, 0.80f, -0.8f};
     // The driving game's own rider: model `h_snow`, skeleton 2, clips from the banks `sm` (single-seat
     // rider) and `essm` (the two-seater's driver and gunner).
     std::unique_ptr<driving_app::ActorRenderer> actor_renderer;
@@ -319,7 +358,16 @@ struct DriveSessionApp::Impl {
         std::unique_ptr<EaglPlayer> player;
         float hurt_seen = -10;
         bool dead = false;
+        // The armed rider of a single-seat sled (AICharacterEnemySnow).
+        enum class State { Neutral, Arming, Armed, Firing, Unarming, Hurting } state = State::Neutral;
+        int next_fire = 0;                 // tick count before which no new fire clip starts
+        float arm = 0, head = 0;           // how far the gun arm and the head are turned, radians
+        float arm_weight = 0, head_weight = 0, head_rate = 0;
+        int look_ticks = 0, look_hold = 0;
+        std::optional<Mat4> dropped;       // the gun where the death clip let go of it
+        float dropped_at = 0;
     };
+    int rider_ticks = 0;
     std::vector<RiderAnim> rider_anims;   // two per guard: crew slot 0 and 1
     unsigned rider_pick = 0;
     // The other characters of the driving game, by character string ("<skeleton>.<model>.<textures>.<scale>").
@@ -369,6 +417,10 @@ struct DriveSessionApp::Impl {
     std::unique_ptr<audio::DrivingAudio> drive_audio;
     std::optional<MenuFile> pause_menu;
     std::array<std::shared_ptr<const EaStream>, std::size(driving_app::AlpineEscape::kSpeech)> alpine_speech;
+    // The mission's stream archives, kept open so a stream the script names is read when it is first asked for.
+    std::unique_ptr<DrivingMission> alpine_streams;
+    std::unique_ptr<BigArchive> alpine_speech_archive;
+    std::map<std::string, std::shared_ptr<const EaStream>, std::less<>> alpine_stream_cache;
     audio::DrivingAudio::VoiceId sled_idle = 0, sled_cruise = 0, sled_snow = 0, heli_voice = 0;
     audio::DrivingAudio::VoiceId police_siren = 0;
     audio::DrivingAudio::VoiceId island_player_gun = 0;
@@ -652,6 +704,29 @@ struct DriveSessionApp::Impl {
             } catch (const std::exception&) {
             }
             pursuit_sled = renderer->upload(pursuit_sled_mesh(*level), {&pursuit_shapes});
+            try {
+                const auto small_bytes = level->read_file("data\\car\\model\\small_snowmobile.crp");
+                rider_seat = seat_marker(*level, "small_snowmobile", "AIC_ESNOW_POS", vehicle_body_origin(CarpFile(small_bytes)));
+                const auto bytes = level->read_file("data\\car\\model\\supersnow.crp");
+                const CarpFile carp(bytes);
+                const auto parts = driving_app::build_vehicle_parts(carp, carp.load_elf(), true);
+                crew_sled_shapes = parse_ssh(level->read_file("data\\car\\model\\supersnow.ssh"));
+                // Parts 0x0c and 0x0d are the gun on its post; everything else up to 0x11 is the sled.
+                constexpr int gun_parts[] = {0x0c, 0x0d};
+                std::vector<int> others;
+                for (int id = 0; id <= 0x11; ++id)
+                    if (std::ranges::find(gun_parts, id) == std::end(gun_parts)) others.push_back(id);
+                crew_sled = renderer->upload(driving_app::build_bound_vehicle_body(carp, parts, 0x11, gun_parts), {&crew_sled_shapes});
+                crew_sled_gun = renderer->upload(driving_app::build_bound_vehicle_body(carp, parts, 0x11, others), {&crew_sled_shapes});
+                const Vec3 origin = vehicle_body_origin(carp);
+                driver_seat = seat_marker(*level, "supersnow", "AIC_EVDRI_POS", origin);
+                gunner_seat = seat_marker(*level, "supersnow", "AIC_EVGUN_POS", origin);
+                // The gun swings about the gunner's own post, so he stays behind it at every angle. Which
+                // axis the original turns it on was not read.
+                turret_pivot = {gunner_seat[0], 0, gunner_seat[2]};
+                have_crew_sled = true;
+            } catch (const std::exception&) {
+            }
             riders_bank = open_character_bank(ctx.files, "07000007.bin");
             riders_renderer = std::make_unique<CharacterRenderer>(*riders_bank);
             riders[0].skin = riders_bank->skin(0x0500003b);  // Zoe
@@ -965,6 +1040,8 @@ struct DriveSessionApp::Impl {
                 sled_idle = drive_audio->play_sample("Engine", "SFX_Idle", {.volume = 0.53f * volume});
                 sled_cruise = drive_audio->play_sample("Engine", "SFX_sno_cruz", {.volume = 0.005f});
                 sled_snow = drive_audio->play_sample("Generic", "SFX_sno_snowRN", {.volume = 0.005f});
+                alpine_streams = std::make_unique<DrivingMission>(*dir, std::string(desc->viv));
+                alpine_speech_archive = alpine_streams->open_speech("EN");
                 if (auto archive = data.open_speech("EN")) {
                     for (std::size_t i = 0; i < alpine_speech.size(); ++i)
                         if (const auto* entry = archive->find(driving_app::AlpineEscape::kSpeech[i]))
@@ -1207,13 +1284,15 @@ struct DriveSessionApp::Impl {
             guards[i]->advance(driving_app::kTickDt);
             guards[i]->take_events();
         }
-        if (actor_renderer && rider_clips && crew_clips) {
+        if (auto* live = mission->alpine(); live && actor_renderer && rider_clips && crew_clips) {
             // Riders play the game's own clips: an idle loop, a random injury clip restarted on every hit,
             // and on death the thrown-clear clip (shot) or the blown-off one (sled destroyed). The
             // two-seater's crew stay aboard: the gunner slumps, the driver holds a long injury.
-            rider_anims.resize(alpine->guards().size() * 2);
-            for (std::size_t i = 0; i < alpine->guards().size(); ++i) {
-                const auto& g = alpine->guards()[i];
+            rider_anims.resize(live->guards().size() * 2);
+            ++rider_ticks;
+            const Vec3 bond = mission->session().player_position();
+            for (std::size_t i = 0; i < live->guards().size(); ++i) {
+                const auto& g = live->guards()[i];
                 if (!g.sled || g.element < 0 || !g.active) continue;
                 for (int r = 0; r < g.rider_count; ++r) {
                     const auto& crew = g.riders[std::size_t(r)];
@@ -1227,8 +1306,19 @@ struct DriveSessionApp::Impl {
                         anim.player = std::make_unique<EaglPlayer>(*rider_skeleton);
                         anim.player->play(*idle, true);
                     }
+                    // The armed rider of a single-seat sled shoots for himself (AICharacterEnemySnow): the
+                    // clips set his pace and their Fire events are his shots.
+                    const bool shooter = single && crew.armed && rider_clips->find("S_SM_D_Relax2RTF") &&
+                                         rider_clips->find("S_SM_D_RTF2Relax") && rider_clips->find("S_SM_D_Fire0");
+                    if (shooter) live->rider_puppet(i);
+                    using State = RiderAnim::State;
                     const bool dead = single ? g.health <= 0 : crew.health <= 0 || g.health <= 0;
                     const unsigned pick = rider_pick++;
+                    // TargetIsInRange 0x11f528: inside his range and within a third of a turn of where he
+                    // faces. The bearing is positive towards the side yaw grows to.
+                    const Vec3 to = bond - g.position;
+                    const float bearing = std::remainder(std::atan2(to[0], to[2]) - g.yaw, 6.2831853f);
+                    const bool in_range = dot(to, to) <= crew.range * crew.range && std::abs(bearing) < 2.0943951f;
                     if (dead && !anim.dead) {
                         anim.dead = true;
                         constexpr std::string_view shot[] = {"S_SM_D_Sniped0", "S_SM_D_Sniped1"};
@@ -1245,10 +1335,82 @@ struct DriveSessionApp::Impl {
                             : clip(gunner ? (pick % 2 ? "S_ESSM_G_InjQuick" : "S_ESSM_G_InjLong")
                                           : (pick % 2 ? "S_ESSM_D_InjQuick" : "S_ESSM_D_InjLong"));
                         if (hurt) anim.player->cross_fade(*hurt);
-                    } else if (!dead && anim.player->finished() && anim.player->clip() != idle) {
+                        anim.state = State::Hurting;
+                    } else if (!dead && !shooter && anim.player->finished() && anim.player->clip() != idle) {
                         anim.player->cross_fade(*idle, true);
+                    } else if (!dead && shooter) {
+                        // DoNeutral 0x11e770, DoArmed 0x11e9a0, DoFiring 0x11ef30: raise the gun when the
+                        // target comes into range, start one fire clip every 60 ticks while the script lets
+                        // him fire, lower it when the target leaves. A hit drops back to neutral.
+                        const float aim_error = std::abs(std::remainder(bearing - anim.arm, 6.2831853f));
+                        switch (anim.state) {
+                        case State::Hurting:
+                            if (!anim.player->finished()) break;
+                            anim.state = State::Neutral;
+                            anim.player->play(*idle, true);
+                            break;
+                        case State::Neutral:
+                            if (!in_range) break;
+                            anim.state = State::Arming;
+                            anim.player->play(*clip("S_SM_D_Relax2RTF"));
+                            break;
+                        case State::Arming:
+                        case State::Firing:
+                            if (anim.player->finished()) anim.state = State::Armed;
+                            break;
+                        case State::Armed:
+                            if (!in_range) {
+                                anim.state = State::Unarming;
+                                anim.player->play(*clip("S_SM_D_RTF2Relax"));
+                            } else if (!g.hold_fire && rider_ticks >= anim.next_fire) {
+                                // One of Fire0, Fire1, Fire2, Fire3, Fire0; always Fire0, which has no
+                                // shots, while the gun is more than 2 degrees off the target.
+                                constexpr std::string_view fire[] = {"S_SM_D_Fire0", "S_SM_D_Fire1", "S_SM_D_Fire2",
+                                                                     "S_SM_D_Fire3", "S_SM_D_Fire0"};
+                                const EaglClip* burst = clip(aim_error < 0.0349f ? fire[pick % 5] : fire[0]);
+                                anim.next_fire = rider_ticks + 60;
+                                if (burst) {
+                                    anim.state = State::Firing;
+                                    anim.player->play(*burst);
+                                }
+                            }
+                            break;
+                        case State::Unarming:
+                            if (!anim.player->finished()) break;
+                            anim.state = State::Neutral;
+                            anim.player->play(*idle, true);
+                            break;
+                        }
+                        // DoAiming 0x11ead0 turns his head towards the target 3 degrees a tick, within 90
+                        // either side, and his gun arm 2 degrees a tick until the weapon points at it. The
+                        // original does both by overriding the Neck and RShoulder bones' orientation; how
+                        // those overrides compose was not settled, so here the head and the arm are turned
+                        // about the vertical instead. The head looks and looks away for random spells of up
+                        // to 3 seconds, blending over 20 ticks, as read; the arm's blend rate is the port's.
+                        const bool up = anim.state == State::Arming || anim.state == State::Armed || anim.state == State::Firing;
+                        anim.arm_weight = std::clamp(anim.arm_weight + (up ? 0.05f : -0.05f), 0.0f, 1.0f);
+                        const float arm_goal = up ? std::clamp(bearing, -2.0943951f, 2.0943951f) : 0.0f;
+                        anim.arm += std::clamp(arm_goal - anim.arm, -0.0349f, 0.0349f);
+                        if (in_range) {
+                            const float head_goal = std::clamp(bearing, -1.5707963f, 1.5707963f);
+                            if (std::abs(head_goal - anim.head) > 0.0262f) anim.head += head_goal > anim.head ? 0.0524f : -0.0524f;
+                            if ((anim.head_weight <= 0 || anim.head_weight >= 1) && ++anim.look_ticks > anim.look_hold) {
+                                anim.look_ticks = 0;
+                                anim.look_hold = int((pick * 2654435761u) >> 16) % 180;
+                                anim.head_rate = anim.head_weight <= 0 ? 0.05f : -0.05f;
+                            }
+                        }
+                        anim.head_weight += anim.head_rate;
+                        if (anim.head_weight <= 0 || anim.head_weight >= 1) {
+                            anim.head_weight = std::clamp(anim.head_weight, 0.0f, 1.0f);
+                            anim.head_rate = 0;
+                        }
                     }
-                    anim.player->advance(driving_app::kTickDt);
+                    if (dead) anim.arm_weight = anim.head_weight = 0;
+                    anim.player->advance(driving_app::kTickDt, [&](const EaglEvent& event) {
+                        if (shooter && !dead && event.name.find("WeaponEvents_Fire") != std::string::npos)
+                            live->guard_shot(i, mission->session());
+                    });
                 }
             }
         }
@@ -1647,11 +1809,30 @@ struct DriveSessionApp::Impl {
             }
             for (const auto& sound : sounds) {
                 if (sound.speech) {
-                    const auto& names = driving_app::AlpineEscape::kSpeech;
-                    const auto it = std::ranges::find(names, sound.name);
-                    if (it != std::end(names) && alpine_speech[it - std::begin(names)])
-                        drive_audio->queue_stream(audio::DrivingAudio::Channel::Speech, alpine_speech[it - std::begin(names)],
+                    // A stream the script names: music from the mission's music archive, anything else from
+                    // its speech archive, read on first use.
+                    const bool music = sound.bank.starts_with("music");
+                    BigArchive* archive = music ? (alpine_streams ? alpine_streams->music() : nullptr)
+                                                : alpine_speech_archive.get();
+                    auto cached = alpine_stream_cache.find(sound.name);
+                    if (cached == alpine_stream_cache.end() && archive) {
+                        std::shared_ptr<const EaStream> stream;
+                        try {
+                            if (const auto* entry = archive->find(sound.name))
+                                stream = std::make_shared<const EaStream>(DrivingMission::read_stream(*archive, *entry));
+                        } catch (const std::exception&) {
+                        }
+                        cached = alpine_stream_cache.emplace(sound.name, std::move(stream)).first;
+                    }
+                    if (cached == alpine_stream_cache.end() || !cached->second) continue;
+                    if (music) {
+                        if (config.music_volume > 0)
+                            drive_audio->queue_stream(audio::DrivingAudio::Channel::Music, cached->second,
+                                {.volume = config.music_volume / 100.0f * drive_audio_headroom(), .loop = sound.bank == "music-loop"});
+                    } else {
+                        drive_audio->queue_stream(audio::DrivingAudio::Channel::Speech, cached->second,
                                                   {.volume = sound.volume * gain});
+                    }
                     continue;
                 }
                 const Vec3 offset = sound.pos - camera.eye;
@@ -2294,31 +2475,102 @@ struct DriveSessionApp::Impl {
                     const Mat4 roll{c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, 0, 0.18f, 0, 1};
                     model = mul(model, roll);
                 }
-                renderer->draw(pursuit_sled, vp, model);
+                if (guard.two_seat && have_crew_sled) {
+                    // The turret gun turns on its post to the angle the vehicle AI holds.
+                    renderer->draw(crew_sled, vp, model);
+                    renderer->draw(crew_sled_gun, vp, mul(model, yaw_about(turret_pivot, -guard.turret * 6.2831853f)));
+                } else {
+                    renderer->draw(pursuit_sled, vp, model);
+                }
+            }
+            for (const auto& actor : alpine->scene_actors()) {
+                if (!actor.active || actor.helicopter) continue;
+                auto car = scene_cars.find(actor.model);
+                if (car == scene_cars.end()) {
+                    // Loaded when first seen; a model that will not load is remembered as absent.
+                    car = scene_cars.emplace(std::string(actor.model), SceneCar{}).first;
+                    try {
+                        const std::string base = "data\\car\\model\\" + std::string(actor.model);
+                        const auto bytes = level->read_file(base + ".crp");
+                        const CarpFile carp(bytes);
+                        const auto parts = driving_app::build_vehicle_parts(carp, carp.load_elf(), true);
+                        car->second.shapes = std::make_unique<SshFile>(parse_ssh(level->read_file(base + ".ssh")));
+                        car->second.origin = vehicle_body_origin(carp);
+                        car->second.handle = renderer->upload(driving_app::build_bound_vehicle_body(carp, parts, 0x40),
+                                                              {car->second.shapes.get()});
+                    } catch (const std::exception&) {
+                        car->second.shapes.reset();
+                    }
+                }
+                if (!car->second.shapes) continue;
+                // The spline's pose faces along its first column; the model faces +z.
+                const Mat4& p = actor.pose;
+                const Vec3 forward{p[0], p[1], p[2]}, up{p[4], p[5], p[6]}, right = cross(up, forward);
+                Mat4 model{right[0], right[1], right[2], 0, up[0], up[1], up[2], 0,
+                           forward[0], forward[1], forward[2], 0, p[12], p[13], p[14], 1};
+                const Vec3 shift = transform_point(model, car->second.origin * -1.0f);
+                model[12] = shift[0], model[13] = shift[1], model[14] = shift[2];
+                renderer->draw(car->second.handle, vp, model);
             }
             for (std::size_t i = 0; i < guards.size(); ++i) {
                 const auto& guard = alpine->guards()[i];
                 if (!guard.active) continue;
                 if (guard.sled && guard.element >= 0 && actor_renderer) {
-                    // The game's own rider model in its own pose. Where the seat is on the sled is the
-                    // port's: the model's seat markers (AIC_ESNOW_POS and the two-seater's pair) are not read.
+                    // The game's own rider model in its own pose, its root on the sled model's seat marker
+                    // (AIC_ESNOW_POS, or AIC_EVDRI_POS and AIC_EVGUN_POS on the two-seater).
                     const driving_app::ActorLight light{{0.40f, 0.44f, 0.52f}, {0.3f, 0.8f, 0.5f}, {0.34f, 0.36f, 0.42f}};
+                    const bool wrecked = guard.health <= 0;
+                    const Mat4 sled = drone::drone_model_matrix(wrecked ? guard.sled_wreck : guard.position, guard.yaw);
                     for (int r = 0; r < guard.rider_count; ++r) {
                         const std::size_t slot = i * 2 + std::size_t(r);
                         if (slot >= rider_anims.size() || !rider_anims[slot].player) continue;
+                        RiderAnim& anim = rider_anims[slot];
                         const auto& crew = guard.riders[std::size_t(r)];
-                        const bool thrown = crew.type == 14 && guard.health <= 0;
-                        const Vec3 forward{std::sin(guard.yaw), 0, std::cos(guard.yaw)};
-                        const Vec3 seat = (guard.health <= 0 ? guard.sled_wreck : guard.position) +
-                                          Vec3{0, kRiderSeatHeight, 0} + forward * (crew.type == 15 ? -0.8f : 0.0f);
+                        const bool thrown = crew.type == 14 && wrecked;
+                        const Vec3 seat = transform_point(sled, crew.type == 14 ? rider_seat : crew.type == 15 ? gunner_seat : driver_seat);
+                        // The rear gunner is turned to face along the turret (SSnow::DoAiming 0x120160).
+                        const bool turns = crew.type == 15 && crew.health > 0 && !wrecked;
+                        const Mat4 world = thrown ? driving_app::actor_world_matrix(guard.body, guard.body_yaw)
+                            : driving_app::actor_world_matrix(seat, guard.yaw - (turns ? guard.turret * 6.2831853f : 0.0f));
                         std::array<Mat4, driving_app::ActorRenderer::kMaxBones> bones{}, skin{};
                         const std::size_t count = rider_skeleton->bones.size();
-                        eagl_model_matrices(*rider_skeleton, rider_anims[slot].player->pose(), std::span(bones).first(count));
+                        eagl_model_matrices(*rider_skeleton, anim.player->pose(), std::span(bones).first(count));
+                        // Head and gun arm turned towards the target, each about the vertical through its joint.
+                        const auto turn = [&](std::string_view joint, float angle) {
+                            const int root = rider_skeleton->find_bone(joint);
+                            if (root < 0 || std::abs(angle) < 1e-4f) return;
+                            const Mat4& at = bones[std::size_t(root)];
+                            const Mat4 spin = yaw_about({at[12], at[13], at[14]}, angle);
+                            for (std::size_t b = std::size_t(root); b < count; ++b) {
+                                int up = int(b);
+                                while (up > root) up = rider_skeleton->bones[std::size_t(up)].parent;
+                                if (up == root) bones[b] = mul(spin, bones[b]);
+                            }
+                        };
+                        turn("Neck", anim.head * anim.head_weight);
+                        turn("RShoulder", anim.arm * anim.arm_weight);
                         eagl_skin_matrices(*rider_skeleton, std::span<const Mat4>(bones).first(count), std::span(skin).first(count));
-                        actor_renderer->draw(rider_actor, std::span<const Mat4>(skin).first(count),
-                                             thrown ? driving_app::actor_world_matrix(guard.body, guard.body_yaw)
-                                                    : driving_app::actor_world_matrix(seat, guard.yaw),
-                                             vp, light);
+                        actor_renderer->draw(rider_actor, std::span<const Mat4>(skin).first(count), world, vp, light);
+                        // His machine gun on the weapon bone, let go at the death clip's DropWeapon frame
+                        // (frame 1 of the shot clips, 10 or 5 of the blown-off ones). Its fall is the port's.
+                        const int hand = rider_skeleton->find_bone("RWeapon");
+                        if (crew.type == 14 && crew.armed && have_gun[0] && hand >= 0) {
+                            Mat4 held = mul(world, bones[std::size_t(hand)]);
+                            if (anim.dead) {
+                                const std::string_view name = anim.player->clip() ? anim.player->clip()->name : std::string_view{};
+                                const float drop = name == "S_SM_D_Explosion0" ? 10.0f : name == "S_SM_D_Explosion1" ? 5.0f : 1.0f;
+                                if (!anim.dropped && anim.player->frame() >= drop) {
+                                    anim.dropped = held;
+                                    anim.dropped_at = alpine->clock();
+                                }
+                                if (anim.dropped) {
+                                    const float t = alpine->clock() - anim.dropped_at;
+                                    held = *anim.dropped;
+                                    held[13] = std::max(guard.sled_wreck[1] + 0.06f, held[13] - 4.9f * t * t);
+                                }
+                            }
+                            renderer->draw(soldier_guns[0], vp, held);
+                        }
                     }
                     continue;
                 }

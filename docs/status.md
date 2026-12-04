@@ -681,9 +681,9 @@ Inferred or missing:
   decoded. The forest pair leave on routes of their own in the original; here they are retired when the
   forest ends. Gun damage to the player is also the port's tuning: the sled records carry accuracy 0, and
   the riders' records and the gun's rate of fire are not decoded.
-- **Not built:** the rear gunner of the two-seat sleds (they are flagged `two_seat` and drawn as
-  single-seat), shooting riders separately from the sled, riders recoiling, the van and car of the road
-  collision (elements 21 and 4), the helicopters as script elements (3, 29, 48).
+- **Not built:** the van and car of the road collision (elements 21 and 4), the helicopters as script
+  elements (3, 29, 48). (The two-seat model, its gunner and the riders' guns came later; see the end of this
+  file.)
 - **Bug fixed:** the sink for script sounds was cleared right after the trigger pass, so events fired
   later in the tick (by shots, blasts and now enemy sleds) lost their sounds and their `EKillAIElement`
   lines did nothing. The propane tank's three kills and its sound were among them.
@@ -899,7 +899,7 @@ Used so far, in Alpine Escape:
   when they die. Seen: the gun in the hands of the soldier behind the car in the garage yard, and in the tool's
   render of a fire clip. The dropped gun on the ground was not looked at.
 - `nfactor` takes `--weapon=<name>` to show a weapon (untextured) on a posed character.
-- Riders' guns and the bazooka's rocket are not drawn.
+- The bazooka's rocket is not drawn. (Riders' guns came later; see the end of this file.)
 
 ### Foot soldiers on the original's state machine
 
@@ -915,3 +915,98 @@ Used so far, in Alpine Escape:
 - One soldier's entrance (`Hide2RTFR90`, by the garage door) carries him out of the place he was visible in
   before; whether that is right was not settled.
 - Runs: six checkpoints, alps2, paris, underwater exit 0.
+
+### Enemy sleds: the two-seat model, its turret and gunner, and the riders' guns
+
+- **Two-seat sleds** are drawn as `supersnow` (the model Bond rides) with the driver seated inside and the
+  gunner standing at the gun on the rear deck. Seen in a screenshot of element 25 in the forest: both figures
+  in place, the gunner turned to face Bond's sled with the gun in front of him.
+- **Seats** come from the models' own markers (`AIC_ESNOW_POS`, `AIC_EVDRI_POS`, `AIC_EVGUN_POS` in the `.atr`
+  files) added to the body part's place in the model's bind table. That reading puts all three figures on their
+  seats; the link was not traced in the game's code. The single-seat rider now sits at the back of his sled,
+  0.8 behind where the port had him.
+- **Turret.** The gun's angle follows `AIGroundVehicle::TurnTurret` (0x12f170): 0.005 of a turn a tick (1.8
+  degrees) towards the target the short way round, no arc limit (`supersnow.atr` sets no `TURRET_RANGE`), and
+  it fires only once it sits exactly on the bearing. The gunner is turned to face along it
+  (`AICharacterEnemySSnow::DoAiming` 0x120160 calls `ActActor::RotateActor`). The port swings the gun about
+  the gunner's post; which axis the original turns it on was not read.
+- **Single-seat riders** hold the game's machine gun and run `AICharacterEnemySnow`'s states on the `sm`
+  clips: `Relax2RTF` when Bond comes inside 75 units and within 120 degrees of where the rider faces, one fire
+  clip every 60 ticks (`Fire0`, `Fire1`, `Fire2`, `Fire3`, `Fire0` at random; always `Fire0` while the gun is
+  more than 2 degrees off), `RTF2Relax` when Bond leaves. Each Fire event of a clip is one shot rolled with the
+  rider's accuracy: 8, 5 and 10 shots for `Fire1` to `Fire3`, none for `Fire0`. The gun is let go at the death
+  clip's DropWeapon frame. Seen in a screenshot: two riders with the gun raised and pointing ahead.
+- **Aim is approximated.** The original overrides the orientation of two bones every tick
+  (`DoAiming` 0x11ead0): the neck turns 3 degrees a tick towards the target within 90 either side and blends in
+  and out over 20 ticks for random spells up to 3 seconds; the right shoulder swings 2 degrees a tick, between
+  -70 and 120, until the weapon points at the target. The override matrices are a fixed tilt (25 degrees for
+  the neck, 100 for the shoulder) times a turn about a fixed axis ((0, 0.57, -0.82) and (0.1, 0.2, -0.4)). At
+  angle 0 the neck's matrix matches the clips' neck within 2 degrees, so the override is a model-space
+  orientation; how the turn composes with the tilt was not settled. The port keeps the rates, limits and
+  timers and turns the head and the gun arm about the vertical instead. Not seen in a still with Bond off to
+  one side.
+- **Damage went up again.** A rider used to land at most one shot a second; a fire clip now carries up to ten.
+  Not played.
+- **`--difficulty` now applies to `--drive`** (1, 2 or 3, as for missions on foot). Before this the flag was
+  ignored there and every driving run used the saved setting, so earlier notes of "hard" headless runs in this
+  file were runs at whatever that setting was.
+- Not done: bump and lean clips, lower-detail models at distance, the bazooka's rocket.
+- `nfdump <gamedir> drive-vehicle <level> <car>` prints a vehicle model's parts, bind table and seat markers.
+
+### Script vehicles on their splines: the road collision and the helicopters
+
+Research notes for this are in docs/driving-missions.md ("Spline control, the road collision, the
+helicopters").
+
+- **Spline vehicles.** AI elements whose command is "follow a spline" (navigate 5) are moved the way
+  `RPathHandle::Update` (0x1b14b8) moves a path: time advances 30 path units a second times a throttle that
+  eases towards the wanted one, a finished path hands over to the next (`ESetNextAISpline`) or holds, and the
+  pose is the path's own keys with no ground snap. Handled events: `EActivateAIElement`,
+  `EDeactivateAIElement`, `EKillAIElement`, `ESetNextAISpline`, `EPathSetDesiredThrottleStatic`,
+  `EPathChangeThrottleStatic`, `EPathSetTimeStatic`, `EAICommand`. They are offered to the script's triggers
+  as AI vehicles, since several triggers are there for the helicopter to cross.
+- **Road collision.** `EControlToSpline` puts the sled on `path_CollisionSnowMobile` (key poses, not the
+  port's trail follower); the van (element 21, `paris_bombvan`) and the 4x4 (element 4, `junglesnow`) run
+  `path_CollisionTruck` and `path_CollisionSUV`; the view is `path_CollisionCamera1`, then
+  `path_CollisionCamera2` from 8.4 s. The script's own events end it: both vehicles killed with six explosions
+  at 9.2 s, sled released at 9.7 s and set down where command 43 puts it, outside view ended at 10.0 s. Those
+  times came out of a traced run and match the script's. Seen in three stills: the truck alongside the sled,
+  the truck slewed across the road with the 4x4 coming up it, and the sled arriving past the fire.
+  Not done: wrecks (the van vanishes under the fireballs as in the script; the 4x4 stays as it was until
+  trigger 72 removes it), the van's window gunner, wheels turning.
+- **Helicopters.** With the script running the helicopter on screen is element 48 at the gate
+  (`path_STDHeliPreGate`) and element 29 from the bridge on (`path_HeliPath`, then the paths the script chains:
+  post-bridge, chalet, post-chalet, cave jump), at the throttles the script sets. The port's invented strafing
+  runs are off in script mode. Rockets are the script's: each attack-10 command names a fixed point, and one
+  goes when the point is within about 32.5 degrees of the nose (`AIHelicopter` 0x138b88), at most one every
+  half second. Its blast is offered to the script's blast triggers, which spawn the snow bursts there.
+  In a traced easy run three of the ten ravine orders and both late ones produced a rocket; the rest were
+  replaced by the next order before the nose came round. Whether the original fires more is not known.
+- **Gate.** Command 49 (easy, medium) is now a rocket from the helicopter itself; it destroys the gate when it
+  lands. Command 50 (hard: rockets without limit at the held sled) is handled, and is cancelled as soon as the
+  helicopter reaches trigger 191.
+- Port's own: the rocket's speed (55), what a rocket does to the sled (4 points inside 3.2 units), free
+  flight to a point (a straight glide at 20 a second), the size a helicopter is offered to triggers at, and
+  two guards against a stuck scene: a rocket order older than 4 seconds fires whatever the heading, and a
+  counted rocket still owed survives a "fly to a point" command. In the traced run the gate rocket went by
+  the first guard (the nose was just outside the cone).
+- Left as staged by the port: the bridge scene (command 9's rocket), the chalet interior and exit, the cave
+  jump. The helicopter was not caught in a still; its part is checked by trace only.
+- Runs: holding fire, easy completes; hard fails in the gate hold (the bot does not shoot the gate control).
+  Idle on easy also fails there. Six checkpoints, alps2, paris, underwater exit 0.
+
+### Alpine Escape: music and the script's streams
+
+- **Music.** The mission had none. The script queues `nointro` (looping) from `MIS3.MUS` as the garage blows up
+  (`EStreamEvent("music", "nointro", -1, 1, 0, 0)`, 50 s into a traced run); it now plays on the music channel
+  at the music volume setting. `ESetAudioMix` / `ERevertAudioMix("0:Fade Music")` around the garage scene are
+  not handled; nothing is playing then.
+- **Speech and cutscene audio were mostly missing too.** Only ten hand-picked clips were ever loaded, so the
+  script's other streams (`garagedeux`, `roadcrash`, most of Zoe's lines) were dropped without a word, and the
+  earlier note here that they played was wrong. Any stream the script names is now read from the speech
+  archive on first use.
+- **Prebuffer and release.** An `EStreamEvent` whose last word is set only cues the stream; `EReleaseStream`
+  starts it. `garagedeux` now starts 1 s in, `roadcrash` just before the sled is put on its spline (traced).
+- Not heard: headless runs open no audio device, so this is checked by trace of the events and by the names
+  being present in the archives, not by ear.
+

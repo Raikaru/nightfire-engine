@@ -94,6 +94,10 @@ public:
         float turret_interval = -1;
         int turret_modifier = 0;
         float turret_sound_at = 0;
+        // The turret's angle from the sled's heading, in turns (0..1, 0.75 = towards +x of a sled facing +z),
+        // and whether it has reached its target's bearing; it only fires then (TurnTurret 0x12f170).
+        float turret = 0;
+        bool turret_on = false;
         // How a script sled's rider left it: thrown clear after being shot, or blown off with the sled.
         // `body` is the thrown rider (the sled's own wreck is `sled_wreck`), `died_at` the mission clock.
         bool blown_off = false;
@@ -141,11 +145,35 @@ public:
         float reacted_at = -1;
     };
     const auto& chalet_guests() const { return chalet_guests_; }
+    // A vehicle the script moves along authored splines (AI navigate mode 5): the van and the 4x4 of the
+    // road collision and the two helicopters. `pose` is the spline's own key pose at `time` (path units, 30
+    // a second at throttle 1); its first column is the way the vehicle faces.
+    struct SceneActor {
+        int element = -1;
+        std::string_view model;
+        bool helicopter = false;
+        bool active = false, wrecked = false;
+        int spline = -1, next = -1, command = -1;
+        float time = 0, throttle = 1, desired = 1, accel = 1;
+        int delay = 0;
+        Mat4 pose = identity();
+        std::optional<Vec3> goal;      // a point to fly to once ordered off its spline
+        int rockets = 0;               // rockets still to fire at `aim` (below zero: no limit)
+        float rate = 0.5f, cooldown = 0, ordered_at = -1;
+        Vec3 aim{};
+    };
+    const std::vector<SceneActor>& scene_actors() const { return scene_actors_; }
+    // The road collision as the script stages it: seconds since the sled was put on its spline, or below
+    // zero outside the scene.
+    bool road_scene() const { return stage_ == Stage::RoadCut && road_scripted_; }
     // A script soldier whose state machine the renderer runs on the game's clips (it owns them): from the
     // first call the soldier stands and faces where the clips put him and fires only through guard_shot,
     // once for every Fire event of a clip.
     void guard_puppet(std::size_t guard, const Vec3& position, float yaw);
     void guard_shot(std::size_t guard, const DriveSession& session);
+    // The rider of a single-seat script sled whose clips the renderer plays: from this call he fires only
+    // through guard_shot, once for every Fire event of a fire clip.
+    void rider_puppet(std::size_t guard);
     void startle_guests(const Vec3& source, float range_squared);
     float chalet_rail_age(std::size_t rail) const { return clock_ - chalet_rail_at_[rail]; }
     bool chalet_rail_broken(std::size_t rail) const { return chalet_rail_at_[rail] >= 0; }
@@ -343,6 +371,18 @@ private:
     float puppet_damage_ = 0;
     std::vector<Vec3> puppet_shots_;   // where soldiers fired from since the last tick, for the sound
     std::optional<Mat4> helicopter_;
+    std::vector<SceneActor> scene_actors_;
+    std::optional<SoundEvent> held_stream_;   // a prebuffered stream waiting for EReleaseStream
+    std::vector<std::optional<ScenePath>> splines_;   // by AISp index; empty when the track has no such path
+    struct Rocket {
+        Vec3 from, to;
+        float fired_at, lands_at;
+    };
+    std::vector<Rocket> rockets_;
+    bool road_scripted_ = false, road_released_ = false, road_release_pending_ = false;
+    SceneActor* scene_actor(int element);
+    int spline_index(std::string_view name) const;
+    float tick_scene_actors(const DriveSession& session, std::vector<SoundEvent>& sounds);
     float bridge_destroyed_at_ = -1;
     float helicopter_attack_at_ = 0;
     struct Strafe {
@@ -360,7 +400,6 @@ private:
     std::map<std::size_t, Vec3> prop_push_;
     Vec3 player_velocity_{};   // EPlaySystemAnim by instance
     float gate_closing_since_ = -1;   // EPathChangeThrottleStatic on the gate leaves
-    float gate_rocket_at_ = -1;       // the helicopter's rocket reaches the gate (EAICommand 49)
     bool bomb_cut_ = false;
     float script_damage_ = 0;         // EDamagePlayer, waiting for this tick's damage total
     bool script_won_ = false;         // EPlayerWin

@@ -23,7 +23,6 @@ constexpr Vec3 kDoorRight{0.5f, 0, -0.866f};
 constexpr float kAimRange = 120.0f;
 constexpr float kGateCloseSeconds = 12.0f;
 constexpr float kBlastTriggerRadius = 1.0f;
-constexpr float kGateRocketSeconds = 2.0f;
 constexpr int kRidePursuit = 0, kRideOncoming = 1, kRideChalet = 2;
 constexpr float kSledGain = 10.0f;
 constexpr float kBodyRest = 0.12f;
@@ -263,6 +262,22 @@ AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const Mi
             for (std::size_t k = 0; k + 112 <= bytes.size(); k += 112)
                 spline_names_.emplace_back(load_cstr(bytes.subspan(k, 112), 68));
         }
+        for (const std::string& name : spline_names_) {
+            try {
+                splines_.emplace_back(ScenePath::load(carp, name));
+                if (splines_.back()->positions.empty() || splines_.back()->rotations.empty()) splines_.back().reset();
+            } catch (const std::exception&) {
+                splines_.emplace_back();
+            }
+        }
+        // The elements whose default command is "follow a spline" (navigate 5), with that spline: commands
+        // 59, 34, 8 and 46. Element 3, a third helicopter record, is named by no event.
+        scene_actors_ = {
+            {.element = 21, .model = "paris_bombvan", .spline = spline_index("path_CollisionTruck")},
+            {.element = 4, .model = "junglesnow", .spline = spline_index("path_CollisionSUV")},
+            {.element = 29, .model = "openheli", .helicopter = true, .spline = spline_index("path_HeliPath")},
+            {.element = 48, .model = "openheli", .helicopter = true, .spline = spline_index("path_STDHeliPreGate")},
+        };
         // Road segments join two `rn` nodes (word +12: low half, high half), which `data.route` holds in order.
         for (const CarpEntry* entry : carp.find("rs")) {
             const Bytes bytes = carp.payload(*entry, entry->size ? entry->size : 100);
@@ -487,15 +502,30 @@ float AlpineEscape::drive_script_sled(Guard& g, const DriveSession& session, std
             g.position[1] = ground.point[1];
         turn_sled(yaw_to(forward), g.yaw, g.turn_rate);
     }
+    if (g.two_seat && distance > 0.01f &&
+        std::ranges::any_of(g.riders, [](const Guard::Rider& r) { return r.type == 15 && r.health > 0; })) {
+        // TurnTurret 0x12f170: the angle between the sled's heading and the line to the target, in turns,
+        // counted the way that puts a target on the sled's +x side at 0.75. The turret steps 0.005 of a turn
+        // a tick the short way round and is "on target" only once it sits exactly there. supersnow sets no
+        // TURRET_RANGE, so the arc is the whole circle.
+        const Vec3 forward = direction(g.yaw, 0), aim = to_player * (1.0f / distance);
+        float want = std::acos(std::clamp(dot(aim, forward), -1.0f, 1.0f)) / (2.0f * std::numbers::pi_v<float>);
+        if (aim[2] * forward[0] - aim[0] * forward[2] < 0) want = 1.0f - want;
+        constexpr float kTurretStep = 0.005f;
+        const float gap = std::remainder(want - g.turret, 1.0f);
+        if (std::abs(gap) > kTurretStep) g.turret += gap > 0 ? kTurretStep : -kTurretStep;
+        else g.turret = want;
+        g.turret -= std::floor(g.turret);
+        g.turret_on = g.turret == want - std::floor(want);
+    }
     if (g.hold_fire || !visible(session, aim_point(g))) return 0;
     if (g.two_seat) {
         // The vehicle's turret fires single shots at the command's interval while the rear
-        // gunner lives (AIGroundVehicle::FireBullets 0x12f730). Accuracy is the difficulty
-        // bonus alone; a miss wanders like a soldier's and can still land. The turret's
-        // traverse (0.005 a tick) and firing arc are not modelled.
+        // gunner lives and the turret is on its target (AIGroundVehicle::FireBullets 0x12f730).
+        // Accuracy is the difficulty bonus alone; a miss wanders like a soldier's and can still land.
         const bool gunner = std::ranges::any_of(g.riders, [](const Guard::Rider& r) {
             return r.type == 15 && r.health > 0; });
-        if (gunner && g.turret_interval >= 0 && clock_ >= g.fire_at && distance < kSoldierRange) {
+        if (gunner && g.turret_interval >= 0 && g.turret_on && clock_ >= g.fire_at && distance < kSoldierRange) {
             g.fire_at = clock_ + std::max(g.turret_interval, kStep);
             constexpr int bonus[] = {0, 12, 25};
             damage += soldier_shot(bonus[difficulty_], g.turret_modifier, distance);
@@ -505,7 +535,7 @@ float AlpineEscape::drive_script_sled(Guard& g, const DriveSession& session, std
             }
         }
     } else if (const Guard::Rider& rider = g.riders[0];
-               rider.armed && rider.health > 0 && clock_ >= g.fire_at && distance < rider.range) {
+               !g.puppet && rider.armed && rider.health > 0 && clock_ >= g.fire_at && distance < rider.range) {
         // The rider of a single-seat sled shoots like a soldier on foot: one fire animation
         // every 60 ticks, his own accuracy, 10 points (AICharacterEnemySnow::DoArmed
         // 0x11e9a0). The +-120 degree arc and shots per animation are not modelled.
@@ -567,6 +597,21 @@ void AlpineEscape::event(const ScriptEvent& event, bool) {
     };
     if (name == "EActivateAIElement" || name == "EDeactivateAIElement" || name == "EKillAIElement") {
         const ScriptArg* target = arg(0, Kind::AiElement);
+        if (SceneActor* actor = target ? scene_actor(target->index) : nullptr) {
+            if (name == "EActivateAIElement" && !actor->active) {
+                // Waking queues the default command: the spline from its start, at full throttle.
+                actor->active = true;
+                actor->time = 0;
+                actor->throttle = actor->desired = 1;
+                if (actor->spline >= 0 && splines_[std::size_t(actor->spline)])
+                    actor->pose = splines_[std::size_t(actor->spline)]->pose(0);
+            } else if (name == "EDeactivateAIElement") {
+                actor->active = false;   // ForceVehicleToSleep: gone at once
+            } else if (name == "EKillAIElement") {
+                actor->wrecked = true;
+            }
+            return;
+        }
         Guard* guard = target ? soldier(target->index) : nullptr;
         if (!guard) return;
         if (name == "EActivateAIElement") {
@@ -623,22 +668,76 @@ void AlpineEscape::event(const ScriptEvent& event, bool) {
         script_sounds_->push_back({sound->text, script_->triggers()[std::size_t(where->index)].pos, 0.85f, false,
                                    bank->text});
     } else if (name == "EStreamEvent") {
-        // Speech lines and the cutscene tracks ("NIS": garagedeux is the whole garage scene, with Zoe
-        // hot-wiring the sled). Music streams are left to the mission's music player.
+        // Speech lines, the cutscene tracks ("NIS": garagedeux is the whole garage scene, with Zoe hot-wiring
+        // the sled) and the music (`nointro`, queued as the garage blows up). The fourth word is the loop
+        // flag; a non-zero last word only prebuffers the stream, and a later EReleaseStream starts it.
         const ScriptArg* kind = arg(0, Kind::Text);
         const ScriptArg* stream = arg(1, Kind::Text);
-        if (!kind || !stream || !script_sounds_ || (kind->text != "speech" && kind->text != "NIS")) return;
+        if (!kind || !stream || !script_sounds_) return;
+        const bool music = kind->text == "music";
+        if (!music && kind->text != "speech" && kind->text != "NIS") return;
         std::string file = stream->text + ".asf";
         std::ranges::transform(file, file.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-        script_sounds_->push_back({file, {}, 1.0f, true});
+        const bool loop = event.args.size() > 3 && event.args[3].as_int() != 0;
+        SoundEvent sound{file, {}, 1.0f, true, music ? (loop ? "music-loop" : "music") : ""};
+        if (event.args.size() > 5 && event.args[5].as_int() != 0) held_stream_ = std::move(sound);
+        else script_sounds_->push_back(std::move(sound));
+    } else if (name == "EReleaseStream") {
+        if (held_stream_ && script_sounds_) script_sounds_->push_back(std::move(*held_stream_));
+        held_stream_.reset();
     } else if (name == "EAICommand") {
         // Thirty seconds into the gate hold the helicopter (element 48) is ordered to fire at the gate
         // (command 49, easy and medium). The helicopter and its rocket are not drawn or flown yet; the
         // strike lands after a flight time that is the port's.
         const ScriptArg* command = arg(0, Kind::AiController);
         const ScriptArg* who = arg(2, Kind::AiElement);
-        if (command && who && command->index == 49 && who->index == 48 && gate_rocket_at_ < 0)
-            gate_rocket_at_ = clock_ + kGateRocketSeconds;
+        if (SceneActor* actor = command && who ? scene_actor(who->index) : nullptr; actor && actor->helicopter) {
+            if (actor->command == command->index) return;   // a repeat of the command in force is ignored
+            actor->command = command->index;
+            // AIHelicopter::NewState 0x138fa8. Attack mode 10 fires rockets at the command's fixed point
+            // (count from +0x68: 1, or without limit when 0); navigate 5 moves it to another spline;
+            // navigate 1 or 2 flies it to the command's point. Any command replaces the rocket order.
+            struct Order {
+                int command;
+                int kind;   // 0 rockets, 1 spline, 2 fly to a point
+                Vec3 point;
+                int rockets;
+                std::string_view spline;
+            };
+            static constexpr Order orders[] = {
+                {18, 0, {1726.2f, -195.6f, 196.4f}, 1, {}}, {19, 0, {1717.5f, -198.4f, 176.8f}, 1, {}},
+                {20, 0, {1728.5f, -202.5f, 155.6f}, 1, {}}, {21, 0, {1753.4f, -205.4f, 156.9f}, 1, {}},
+                {22, 0, {1761.3f, -209.4f, 131.8f}, 1, {}}, {30, 0, {1794.9f, -214.9f, 140.4f}, 1, {}},
+                {31, 0, {1800.5f, -218.6f, 138.6f}, 1, {}}, {32, 0, {1806.6f, -219.5f, 134.9f}, 1, {}},
+                {33, 0, {1822.5f, -236.6f, 53.6f}, 1, {}},  {35, 0, {1817.5f, -235.7f, 55.9f}, 1, {}},
+                {37, 0, {2214.3f, -309.2f, -255.6f}, 1, {}}, {38, 0, {2203.6f, -309.4f, -261.3f}, 1, {}},
+                {49, 0, {1640.2f, -169.7f, 278.0f}, 1, {}}, {50, 0, {1633.0f, -172.9f, 278.6f}, -1, {}},
+                {25, 1, {}, 0, "path_HeliChalet"}, {39, 1, {}, 0, "path_HeliCaveJump"},
+                {36, 2, {2234.9f, -302.2f, -246.1f}, 0, {}}, {57, 2, {2361.5f, -296.3f, -112.5f}, 0, {}},
+                {48, 2, {1581.6f, -158.4f, 284.5f}, 0, {}},
+            };
+            // Command 9, the rocket at the bridge, is left to the port's staged bridge scene.
+            const auto order = std::ranges::find(orders, command->index, &Order::command);
+            if (order == std::end(orders)) return;
+            // In the original any later command stops the firing. Here a counted rocket still owed is kept
+            // when the helicopter is merely sent to a point, because the port's helicopter reaches its
+            // triggers at slightly different times and the gate scene depends on that one rocket.
+            if (order->kind != 2 || actor->rockets < 0) actor->rockets = 0;
+            if (order->kind == 0) {
+                actor->rockets = order->rockets;
+                actor->aim = order->point;
+                actor->ordered_at = clock_;
+            } else if (order->kind == 1) {
+                actor->spline = spline_index(order->spline);
+                actor->next = -1;
+                actor->time = 0;
+                actor->goal.reset();
+                if (actor->throttle <= 0) actor->throttle = actor->desired = 1;
+            } else {
+                actor->goal = order->point;
+            }
+            return;
+        }
         // A new command replaces a sled's route, speed rule and turret settings.
         if (Guard* sled = command && who ? soldier(who->index) : nullptr; sled && sled->sled)
             set_command(*sled, command->index);
@@ -658,7 +757,43 @@ void AlpineEscape::event(const ScriptEvent& event, bool) {
         const bool snow = event.args.size() > 5 && event.args[5].as_int() == 9;
         blasts_.push_back({pos, 0.72f, snow ? "snowspecificexplosion" : "Ex_Small"});
         if (script_sounds_) script_sounds_->push_back({"SFX_sno_MedExp", pos, 1.0f});
+    } else if (name == "ESetNextAISpline") {
+        // The path to carry on along when the current one runs out.
+        const ScriptArg* who = arg(0, Kind::AiElement);
+        const ScriptArg* spline = arg(1, Kind::AiSpline);
+        if (SceneActor* actor = who && spline ? scene_actor(who->index) : nullptr) actor->next = spline->index;
+    } else if (name == "EPathSetDesiredThrottleStatic" || name == "EPathSetTimeStatic") {
+        const ScriptArg* who = arg(1, Kind::AiElement);
+        SceneActor* actor = who ? scene_actor(who->index) : nullptr;
+        if (!actor || event.args.size() < 3) return;
+        if (name == "EPathSetDesiredThrottleStatic") {
+            // Taken to apply at once; the rate the original eases at without EPathChangeThrottle was not read.
+            actor->throttle = actor->desired = event.args[2].as_float();
+        } else if (actor->spline >= 0 && splines_[std::size_t(actor->spline)]) {
+            actor->time = event.args[2].as_float() * splines_[std::size_t(actor->spline)]->end_frame();
+        }
+    } else if (name == "EControlToSpline") {
+        // The player's sled handed to a spline. Only the road collision is taken from here; the bridge, the
+        // chalet and the cave jump are still started by the port's own stages at the same places.
+        const ScriptArg* spline = arg(1, Kind::AiSpline);
+        if (!spline || std::size_t(spline->index) >= spline_names_.size()) return;
+        if (spline_names_[std::size_t(spline->index)] != "path_CollisionSnowMobile") return;
+        stage_ = Stage::RoadCut;
+        stage_time_ = 0;
+        road_scripted_ = true;
+        road_released_ = cut_over_ = false;
+        lock_.reset();
+    } else if (name == "EEndControlToSpline") {
+        if (stage_ == Stage::RoadCut && road_scripted_ && !road_released_) road_release_pending_ = true;
     } else if (name == "EPathChangeThrottleStatic") {
+        // A spline vehicle eases to a new throttle: wait `delay` updates, then move by `accel` an update.
+        if (const ScriptArg* who = arg(1, Kind::AiElement); who && event.args.size() >= 5)
+            if (SceneActor* actor = scene_actor(who->index)) {
+                actor->delay = event.args[2].as_int();
+                actor->accel = event.args[3].as_float();
+                actor->desired = event.args[4].as_float();
+                return;
+            }
         // The castle gate's leaves swing shut along a path. The cut starts them (target throttle 0.12) and
         // shooting the gate control (trigger 104) sets the throttle to zero, which stops them part open.
         const ScriptArg* target = arg(0, Kind::Instance);
@@ -800,7 +935,39 @@ void AlpineEscape::advance_driver(DriveSession& session) {
         exit_door_lift_ = script_ ? 3.2f * shutter_frame(1) / 15.0f : 3.2f * std::clamp(stage_time_ / 1.4f, 0.0f, 1.0f);
         if (exit_door_lift_ < 3.2f) return;
     }
-    if (stage_ == Stage::RoadCut) {
+    if (stage_ == Stage::RoadCut && road_scripted_) {
+        // The road collision: the sled rides path_CollisionSnowMobile on the path's own keys until the
+        // script ends it (EEndControlToSpline, 9.7 s in), is put back on the trail where command 43 sets it
+        // down, and the outside view lasts until EEndCameraAnim a little farther on.
+        const int spline = spline_index("path_CollisionSnowMobile");
+        if (road_release_pending_) {
+            road_release_pending_ = false;
+            road_released_ = true;
+            // Command 43 for the player: at (525.7, -35.1, -42.2), which is the spline's last key, 15 a second.
+            const std::size_t point = opening_end_ - 12;
+            waypoint_ = point + 1;
+            chase_distance_ = chase_distances_[point];
+            heading_ = yaw_to(chase_path_[waypoint_] - chase_path_[point]);
+            turn_rate_ = 0;
+            course_y_ = chase_path_[point][1];
+            heave_speed_ = 0;
+            sled_up_ = kUp;
+            speed_ = 15.0f;
+            follow_ground(session, chase_path_[point] + kUp * Snowmobile::kRideHeight);
+        }
+        if (!road_released_ && spline >= 0 && splines_[std::size_t(spline)]) {
+            follow_scene_sled(session, splines_[std::size_t(spline)]->pose(stage_time_ * kSceneFps), 0.70f);
+            // A backstop only: the script ends the ride well before this.
+            if (stage_time_ > 14.0f) road_release_pending_ = true;
+            return;
+        }
+        if (cut_over_ || stage_time_ > 16.0f) {
+            stage_ = Stage::Chase;
+            stage_time_ = 0;
+            road_scripted_ = false;
+            reset_aim();
+        }
+    } else if (stage_ == Stage::RoadCut) {
         if (stage_time_ >= 2.5f) {
             stage_ = Stage::Chase;
             stage_time_ = 0;
@@ -1063,25 +1230,31 @@ void AlpineEscape::update_chalet(const DriveSession& session, std::vector<SoundE
             sounds.push_back({"SFX_WoodStruct1", kChaletRails[i], 0.85f});
         }
     }
-    // AICharacterPedestrian::CheckVehicleThreat (0x129d80) for the player's sled: a guest reacts when the
-    // sled is within 35 units and 5 of its height, the guest is inside the sled's corridor (its half width,
-    // widening by up to 2.5 inside 15 units ahead), no farther than speed x 1.1 + 2.5, and either within
-    // 45 degrees ahead of it or inside half that reach. The original also tests AI vehicles and gunfire
-    // noise; neither is done here.
-    const Vec3 forward = session.player_forward(), right = unit(cross(kUp, forward));
-    const float speed = std::abs(speed_);
-    for (auto& guest : chalet_guests_) {
-        if (guest.reacted_at >= 0) continue;
-        const Vec3 offset = guest.position - sled;
+    // AICharacterPedestrian::CheckVehicleThreat (0x129d80), for the player's sled and every live enemy sled:
+    // a guest reacts when the vehicle is within 35 units and 5 of its height, the guest is inside the
+    // vehicle's corridor (its half width, widening by up to 2.5 inside 15 units ahead), no farther than
+    // speed x 1.1 + 2.5, and either within 45 degrees ahead of it or inside half that reach. An enemy sled is
+    // given the player's half width; its own was not read.
+    const auto threatens = [&](const Vec3& at, const Vec3& forward, float speed, const ChaletGuest& guest) {
+        const Vec3 right = unit(cross(kUp, forward));
+        const Vec3 offset = guest.position - at;
         const float distance = length(offset);
-        if (std::abs(offset[1]) > 5.0f || distance > 35.0f) continue;
+        if (std::abs(offset[1]) > 5.0f || distance > 35.0f) return false;
         const float ahead = dot(forward, offset);
         const float corridor = kSledTriggerHalf[0] +
             (std::abs(ahead) < 15.0f ? std::min((15.0f - std::abs(ahead)) * 0.175f, 2.5f) : 0.0f);
-        if (std::abs(dot(right, offset)) > corridor && speed > 1.0f) continue;
+        if (std::abs(dot(right, offset)) > corridor && speed > 1.0f) return false;
         const float reach = speed * 1.1f + 2.5f;
-        if (distance > reach) continue;
-        if ((ahead > 0 && ahead > 0.707f * distance) || distance < reach * 0.5f) guest.reacted_at = clock_;
+        if (distance > reach) return false;
+        return (ahead > 0 && ahead > 0.707f * distance) || distance < reach * 0.5f;
+    };
+    for (auto& guest : chalet_guests_) {
+        if (guest.reacted_at >= 0) continue;
+        if (threatens(sled, session.player_forward(), std::abs(speed_), guest)) guest.reacted_at = clock_;
+        for (const Guard& g : guards_)
+            if (guest.reacted_at < 0 && g.sled && g.active && g.health > 0 &&
+                threatens(g.position, direction(g.yaw, 0), std::abs(g.drive_speed), guest))
+                guest.reacted_at = clock_;
     }
 }
 
@@ -1112,7 +1285,14 @@ void AlpineEscape::guard_shot(std::size_t guard, const DriveSession& session) {
     puppet_shots_.push_back(g.position);
     if (exterior()) return;
     if (!visible(session, aim_point(g))) return;
-    puppet_damage_ += soldier_shot(g, length(session.player_position() - g.position));
+    const float distance = length(session.player_position() - g.position);
+    // A single-seat sled's rider rolls with his own record (AICharacterEnemySnow shares the soldiers' branch).
+    puppet_damage_ += g.sled ? soldier_shot(g.riders[0].accuracy, g.riders[0].damage_modifier, distance)
+                             : soldier_shot(g, distance);
+}
+
+void AlpineEscape::rider_puppet(std::size_t guard) {
+    if (guard < guards_.size() && guards_[guard].sled) guards_[guard].puppet = true;
 }
 
 void AlpineEscape::begin_chalet_chase(std::size_t route_point) {
@@ -1126,7 +1306,113 @@ void AlpineEscape::begin_chalet_chase(std::size_t route_point) {
     helicopter_attack_at_ = clock_ + 1.2f;
 }
 
+AlpineEscape::SceneActor* AlpineEscape::scene_actor(int element) {
+    const auto it = std::ranges::find(scene_actors_, element, &SceneActor::element);
+    return it == scene_actors_.end() ? nullptr : &*it;
+}
+
+int AlpineEscape::spline_index(std::string_view name) const {
+    const auto it = std::ranges::find(spline_names_, name);
+    return it == spline_names_.end() ? -1 : int(it - spline_names_.begin());
+}
+
+// The script's spline vehicles, stepped the way RPathHandle::Update (0x1b14b8) steps a path: the throttle
+// eases towards the wanted one, path time advances by 30 units a second times the throttle, a path that
+// runs out hands over to the next one or holds its last pose. Position and orientation are the path's
+// keys; nothing is snapped to the ground.
+float AlpineEscape::tick_scene_actors(const DriveSession& session, std::vector<SoundEvent>& sounds) {
+    float damage = 0;
+    const Vec3 player = session.player_position();
+    for (SceneActor& actor : scene_actors_) {
+        if (!actor.active) continue;
+        const Vec3 before{actor.pose[12], actor.pose[13], actor.pose[14]};
+        if (actor.goal) {
+            // Free flight to a point (navigate 2). The original flies a physical helicopter there; here it
+            // glides at a speed that is the port's and keeps the attitude it had.
+            const Vec3 gap = *actor.goal - before;
+            const float step = std::min(length(gap), 20.0f * kStep);
+            const Vec3 at = step > 1e-4f ? before + unit(gap) * step : before;
+            actor.pose[12] = at[0], actor.pose[13] = at[1], actor.pose[14] = at[2];
+        } else if (actor.spline >= 0 && splines_[std::size_t(actor.spline)]) {
+            if (actor.delay > 0) --actor.delay;
+            else actor.throttle += std::clamp(actor.desired - actor.throttle, -actor.accel, actor.accel);
+            actor.time += kStep * kSceneFps * actor.throttle;
+            float duration = splines_[std::size_t(actor.spline)]->end_frame();
+            if (actor.time > duration) {
+                if (actor.next >= 0 && actor.next != actor.spline && splines_[std::size_t(actor.next)]) {
+                    actor.time -= duration;
+                    actor.spline = actor.next;
+                    duration = splines_[std::size_t(actor.spline)]->end_frame();
+                }
+                actor.time = std::min(actor.time, duration);
+            }
+            actor.pose = splines_[std::size_t(actor.spline)]->pose(actor.time);
+        }
+        const Vec3 at{actor.pose[12], actor.pose[13], actor.pose[14]};
+        const Vec3 nose = unit(Vec3{actor.pose[0], 0, actor.pose[2]});
+        if (script_ && !actor.wrecked) {
+            // Several of the script's triggers are there for these vehicles to cross.
+            ScriptToucher body;
+            body.pos = at;
+            body.velocity = (at - before) * (1.0f / kStep);
+            body.forward = nose;
+            body.right = unit(cross(kUp, nose));
+            body.up = kUp;
+            // Sizes are the port's: a helicopter is offered as little more than its centre, so it reaches
+            // its triggers about when the original's does.
+            body.radius = actor.helicopter ? 1.0f : 3.0f;
+            body.half = actor.helicopter ? Vec3{1.0f, 1.0f, 1.0f} : Vec3{1.4f, 1.2f, 3.2f};
+            script_->touch(body, ScriptRuntime::kToucherAi, *this);
+        }
+        // The gate helicopter has no "never sleeps" flag: it is put to sleep 220 units from the player.
+        if (actor.element == 48 && length(at - player) > 220.0f) actor.active = false;
+        actor.cooldown = std::max(0.0f, actor.cooldown - kStep);
+        if (!actor.helicopter || actor.rockets == 0 || actor.cooldown > 0) continue;
+        // AIHelicopter's rocket test 0x138b88: the aim point within about 32.5 degrees of the nose, both
+        // flattened, and at least half a second between rockets. The port lets one go regardless once the
+        // order is 4 seconds old, so a scene never hangs on the helicopter's heading.
+        const Vec3 to_aim = actor.aim - at;
+        const Vec3 flat = unit(Vec3{to_aim[0], 0, to_aim[2]});
+        if (dot(flat, nose) <= 0.8434f && clock_ - actor.ordered_at < 4.0f) continue;
+        const Vec3 muzzle = at - kUp * 0.55f;
+        // The rocket's speed is taken as 55 a second, a value seen in the weapon code but not tied to it.
+        rockets_.push_back({muzzle, actor.aim, clock_, clock_ + length(actor.aim - muzzle) / 55.0f});
+        sounds.push_back({"SFX_RocketFire", muzzle, 1.0f});
+        actor.cooldown = std::max(0.5f, actor.rate);
+        if (actor.rockets > 0) --actor.rockets;
+    }
+    for (std::size_t i = 0; i < rockets_.size();) {
+        if (clock_ < rockets_[i].lands_at) {
+            ++i;
+            continue;
+        }
+        const Vec3 impact = rockets_[i].to;
+        rockets_.erase(rockets_.begin() + std::ptrdiff_t(i));
+        if (length(impact - kGateCenter) < 4.0f && !gate_destroyed_ && !gate_stopped_) {
+            gate_destroyed_ = true;
+            explode(kGateCenter, 1.0f, 6.6f, "SFX_sno_LrgExp", session, sounds);
+            if (script_) script_->call_stage(16, *this);
+            continue;
+        }
+        // The blast triggers at the rockets' aim points spawn the snow bursts. What a rocket does to the
+        // sled was not read; the port's helicopter round did 4 points inside 3.2 units and that is kept.
+        explode(impact, 0.72f, 6.6f, "SFX_sno_MedExp", session, sounds);
+        if (script_) script_->blast(impact, kBlastTriggerRadius, *this);
+        if (length(impact - player) < 3.2f) damage += 4.0f;
+    }
+    return damage;
+}
+
 void AlpineEscape::update_helicopter() {
+    if (script_ && std::ranges::any_of(scene_actors_, [](const SceneActor& a) { return a.helicopter && a.active; })) {
+        // With the script running, the helicopter on screen is the script's own: element 29 from the bridge
+        // on, element 48 at the gate before that.
+        const SceneActor* shown = nullptr;
+        for (const SceneActor& actor : scene_actors_)
+            if (actor.helicopter && actor.active && (!shown || actor.element == 29)) shown = &actor;
+        helicopter_ = shown->pose;
+        return;
+    }
     if (stage_ == Stage::BridgeCut) {
         const float frame = stage_time_ * kSceneFps;
         helicopter_ = frame <= bridge_heli_.end_frame() ? bridge_heli_.pose(frame)
@@ -1153,12 +1439,21 @@ std::optional<Vec3> AlpineEscape::bridge_rocket() const {
 }
 
 std::optional<Vec3> AlpineEscape::helicopter_round() const {
+    if (!rockets_.empty()) {
+        const Rocket& r = rockets_.front();
+        return r.from + (r.to - r.from) * std::clamp((clock_ - r.fired_at) / std::max(r.lands_at - r.fired_at, 1e-3f), 0.0f, 1.0f);
+    }
     if (!strafe_) return std::nullopt;
     const float progress = std::clamp((clock_ - strafe_->starts_at) / kStrafeTravel, 0.0f, 1.0f);
     return strafe_->muzzle + (strafe_->impact - strafe_->muzzle) * progress;
 }
 
 float AlpineEscape::tick_helicopter_attack(const DriveSession& session, std::vector<SoundEvent>& sounds) {
+    // With the script running the helicopter fires only the rockets the script orders (tick_scene_actors).
+    if (script_) {
+        strafe_.reset();
+        return tick_scene_actors(session, sounds);
+    }
     if ((!pursuing_helicopter() && !chalet_chase()) || !helicopter_) {
         strafe_.reset();
         return 0.0f;
@@ -1260,6 +1555,20 @@ void AlpineEscape::update_camera(const DriveSession& session) {
         camera_.target = camera_.eye + Vec3{pose[0], pose[1], pose[2]};
         camera_.up = {pose[4], pose[5], pose[6]};
         return;
+    }
+    if (road_scene()) {
+        // EPlayCameraSpline twice: path_CollisionCamera1 at once and path_CollisionCamera2 with a latency
+        // of 504 ticks (8.4 s, the first path's whole length), held until EEndCameraAnim.
+        const int first = spline_index("path_CollisionCamera1"), second = spline_index("path_CollisionCamera2");
+        if (first >= 0 && second >= 0 && splines_[std::size_t(first)] && splines_[std::size_t(second)]) {
+            const float frame = stage_time_ * kSceneFps, cut = 504.0f / 60.0f * kSceneFps;
+            const Mat4 pose = frame < cut ? splines_[std::size_t(first)]->pose(frame)
+                                          : splines_[std::size_t(second)]->pose(frame - cut);
+            camera_.eye = {pose[12], pose[13], pose[14]};
+            camera_.target = camera_.eye + Vec3{pose[0], pose[1], pose[2]};
+            camera_.up = {pose[4], pose[5], pose[6]};
+            return;
+        }
     }
     if (stage_ == Stage::BridgeCut) {
         const float frame = stage_time_ * kSceneFps;
@@ -1850,11 +2159,6 @@ float AlpineEscape::tick(const PadState& pad, DriveSession& session, std::vector
         // The drain grate is a pair of fire-once triggers: shot (123: 20000 points, and the sled passes
         // unharmed) or driven into (124: EDamagePlayer 800). Either way trigger 123 ends up disabled.
         if (!script_->triggers()[kGrateShotTrigger].enabled()) grate_broken_ = true;
-        if (gate_rocket_at_ >= 0 && clock_ >= gate_rocket_at_ && !gate_destroyed_ && !gate_stopped_) {
-            gate_destroyed_ = true;
-            explode(kGateCenter, 1.0f, 6.6f, "SFX_sno_LrgExp", session, sounds);
-            script_->call_stage(16, *this);
-        }
     }
     advance_driver(session);
     update_helicopter();

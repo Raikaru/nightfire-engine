@@ -557,8 +557,8 @@ std::vector<nf::net::MatchConfig> make_host_rotation(const AppContext& ctx, cons
 
 void usage(const char* prog) {
     std::fprintf(stderr,
-                 "usage: %s [<gamedir>] [--mission level.bin [--difficulty 0|1|2] [--channel CH=VAL]] [--mp MAP_OPTS] "
-                 "[--drive name [--car name]] [--movie hexid] [--logic-hz 30|60] [--lighting original|enhanced] [--debug LIST] [--frames N] [--shot out.bmp] "
+                 "usage: %s [<gamedir>] [--mission level.bin [--difficulty 1|2|3] [--channel CH=VAL]] [--mp MAP_OPTS] "
+                 "[--drive name [--car name] [--difficulty 1|2|3]] [--movie hexid] [--logic-hz 30|60] [--lighting original|enhanced] [--debug LIST] [--frames N] [--shot out.bmp] "
                  "[--inputs file] [--press a,b,...] [--page 0x40000002] [--size WIDTHxHEIGHT] [--mute] [--give ID] "
                  "[--prompts ps|xbox|keyboard] [--virtual-pads xbox,ps,...] [--hold pad0:r1,...]\n"
                  "[--local-players 1..4] [--net-sim-loss 0..100] [--net-sim-latency ms] [--net-sim-jitter] joins a network server.\n"
@@ -857,7 +857,10 @@ int run(int argc, char** argv) {
             }
             checkpoint = option->checkpoint;
         }
-        DriveSessionApp session(*ctx, window, ui, text, args.drive, args.car, cfg, args.mute, checkpoint, menu_audio_ptr);
+        // --difficulty counts from 1 like the missions on foot; without it the saved setting applies.
+        AppConfig drive_cfg = cfg;
+        if (args.difficulty >= 0) drive_cfg.difficulty = std::clamp(args.difficulty - 1, 0, 2);
+        DriveSessionApp session(*ctx, window, ui, text, args.drive, args.car, drive_cfg, args.mute, checkpoint, menu_audio_ptr);
         if (!session.ready()) return 1;
         if (args.frames >= 0 || !args.shot.empty() || !args.inputs.empty()) {
             DriveHeadless h;

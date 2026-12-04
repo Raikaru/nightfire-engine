@@ -257,6 +257,49 @@ int dump_driving_script(const std::filesystem::path& gamedir, const std::string&
     return 0;
 }
 
+int dump_driving_vehicle(const std::filesystem::path& gamedir, const std::string& level, const std::string& car) {
+    const driving::LevelDesc* desc = nullptr;
+    for (const auto& l : driving::driving_levels())
+        if (l.name == level) desc = &l;
+    if (!desc) {
+        std::fprintf(stderr, "unknown driving level '%s'\n", level.c_str());
+        return 1;
+    }
+    driving::DrivingLevel loaded(gamedir, *desc);
+    const driving::Attributes attrs = loaded.vehicle_attributes(car);
+    for (const char* key : {"AIC_ESNOW_POS", "AIC_EVGUN_POS", "AIC_EVDRI_POS", "AIC_BOND_POS", "AIC_PASS_POS"})
+        if (attrs.has(key)) {
+            const auto v = attrs.get_vec4(key);
+            std::printf("%s = (%.3f, %.3f, %.3f)\n", key, v[0], v[1], v[2]);
+        }
+    const auto bytes = loaded.read_file("data\\car\\model\\" + car + ".crp");
+    const CarpFile carp(bytes);
+    const auto parts = driving::build_vehicle_parts(carp, carp.load_elf(), true);
+    const auto bounds = [](const driving::SceneMesh& mesh, const char* label, int id) {
+        float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+        std::size_t count = 0;
+        for (const auto& batch : mesh.batches)
+            for (const auto& v : batch.vertices) {
+                for (int a = 0; a < 3; ++a) lo[a] = std::min(lo[a], v.pos[a]), hi[a] = std::max(hi[a], v.pos[a]);
+                ++count;
+            }
+        std::printf("%s %02x  %5zu verts  x %.2f..%.2f  y %.2f..%.2f  z %.2f..%.2f\n", label, id, count, lo[0],
+                    hi[0], lo[1], hi[1], lo[2], hi[2]);
+    };
+    for (const auto& part : parts) bounds(part.mesh, "part ", part.id);
+    for (int last : {9, 0x11, 0x40})
+        bounds(driving::build_bound_vehicle_body(carp, parts, last), "bound", last);
+    if (const CarpEntry* table = carp.find("in", 0)) {
+        const Bytes instances = carp.payload(*table);
+        for (std::size_t i = 0; i < table->count && (i + 1) * 64 <= instances.size(); ++i) {
+            const Bytes r = instances.subspan(i * 64, 64);
+            std::printf("in %2zu part %02x tag %04x at (%.3f, %.3f, %.3f)\n", i, load<std::uint16_t>(r, 28),
+                        load<std::uint16_t>(r, 30), load<float>(r, 48), load<float>(r, 52), load<float>(r, 56));
+        }
+    }
+    return 0;
+}
+
 int run_driving_script(const std::filesystem::path& gamedir, const std::string& level, int trigger, float seconds) {
     const driving::LevelDesc* desc = nullptr;
     for (const auto& l : driving::driving_levels())
