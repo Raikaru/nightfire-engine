@@ -77,6 +77,23 @@ public:
         bool two_seat = false;
         int role = 0;
         float activated_at = -1;
+        // The crew (AIEl +0x7C count, 32-byte records from +0x80). Seat type 14 is the armed rider of a
+        // single-seat sled; 16 the driver and 15 the rear gunner of a two-seater.
+        struct Rider {
+            int type = 0;
+            float health = 0;
+            int accuracy = 0, damage_modifier = 0;
+            float range = 0;
+            bool armed = false;
+            float hurt_at = -10;
+        };
+        std::array<Rider, 2> riders{};
+        int rider_count = 0;
+        // The two-seater's turret gun, from the element's AICo command: seconds between shots (below
+        // zero = off) and damage modifier in percent.
+        float turret_interval = -1;
+        int turret_modifier = 0;
+        float turret_sound_at = 0;
         // A script soldier's record values (AIEl +0x68, +0x64, +0x74): chance in percent of an exactly aimed
         // shot, damage modifier in percent, and firing range.
         int accuracy = 0, damage_modifier = 0;
@@ -233,6 +250,9 @@ private:
     std::vector<std::string> spline_names_;
     std::uint32_t soldier_random_ = 0x1234567u;
     float soldier_shot(const Guard& guard, float distance);
+    float soldier_shot(int accuracy, int damage_modifier, float distance);
+    void set_turret(Guard& guard, int command);
+    int difficulty_ = 0;
     bool head_on_cut_ = false, gate_cut_ = false, cut_over_ = false;
     float road_speed(const Vec3& position) const;
     void reset_aim();

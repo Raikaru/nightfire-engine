@@ -689,3 +689,39 @@ Inferred or missing:
   lines did nothing. The propane tank's three kills and its sound were among them.
 - **Balance note:** a headless run with no input now dies near x = 2150, because sleds live from their
   wake to their retirement and nobody shoots them. A run holding fire completes. Not played.
+
+### Alpine Escape: riders (uncommitted)
+
+Two decodes of DRIVING.ELF are kept as written, in `docs/driving-riders.md` and `docs/driving-vehicle-ai.md`
+(function names from DRIVING.SYM). Their data claims were checked against the level's records; their
+code claims were not re-read line by line.
+
+Built from them:
+
+- **Crew records.** AIEl +0x7C is the crew count and each rider is a 32-byte record from +0x80: seat type
+  (14 the armed rider of a single-seat sled, 16 the driver and 15 the rear gunner of a two-seater), weapon
+  (+8, 1 = `ssmg`), damage modifier (+0xC), accuracy (+0x10), health (+0x14), range class (+0x1C). The
+  word once read as a sled's "hp" at +0x90 is rider 0's accuracy.
+- **Three targets.** A shot that crosses a rider goes to the rider even when the sled is nearer
+  (`RayShell::ConsiderVictim` 0x19a548); otherwise it hits the sled. Riders are capsules of radius 0.35
+  with a head zone worth six times the damage (`Human::ApplyDamage` 0x17f6c0). At the gun's 30 a hit: a
+  single-seat rider (150/155) falls to 5 or 6 body hits or one head hit, a gunner (150 to 350) to 5 to 12,
+  a two-seater's driver (1000/1200) to 34 to 40, and the sled itself (800) to 27. Seat positions and the
+  seated height are the port's.
+- **Who dies, what follows.** Rear gunner: the turret stops and the sled drives on. Rider or driver: the
+  sled is disabled. In the original a disabled sled coasts to a stop; here it runs the port's wreck
+  sequence and the script sees it dead.
+- **Their shooting.** Single-seat: the rider fires like a soldier on foot, once every 60 ticks inside 75
+  units, with his own accuracy (20 to 60) and 10 points. Two-seat: the vehicle's turret fires single
+  shots at the interval of its AICo command (+0x64: 0.1, 0.2 or 0.8 s) with that command's damage
+  modifier (+0x94: -50 to 0, so 5 to 10 points), accuracy the difficulty bonus alone (0 / 12 / 25); two
+  late sleds start with the gun off until commands 26 and 44 switch it on. The port's invented sled
+  damage is gone for script sleds. Not modelled: the rider's +-120 degree arc, shots per fire animation,
+  the turret's traverse and arc, whether a single-seat sled's own machine gun also fires.
+- **Not built:** the gunner's figure and the two-seat model on screen, the injury animations
+  (`S_SM_D_Inj*`, `S_ESSM_D_Inj*`, `S_ESSM_G_Inj*`; hits set `hurt_at` for them), coasting wrecks.
+- **Routes.** Per the vehicle decode each sled's default command is "navigate 4" with its own route id
+  over tagged road segments, speed by attack mode 13, 14 or 15. Not built; the sleds still ride the
+  port's patterns.
+- Checked with headless runs: firing and idle runs both complete on easy, a firing run completes on
+  hard, and a tally showed single-seat riders dying in 5 hits and drivers in 34 to 40. Not played.

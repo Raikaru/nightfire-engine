@@ -25,6 +25,7 @@ constexpr float kGateCloseSeconds = 12.0f;
 constexpr float kBlastTriggerRadius = 1.0f;
 constexpr float kGateRocketSeconds = 2.0f;
 constexpr int kRidePursuit = 0, kRideOncoming = 1, kRideChalet = 2;
+constexpr float kRiderSeat = 0.45f, kRiderHeight = 1.2f, kRiderHead = 0.3f;
 constexpr std::size_t kGrateShotTrigger = 123;
 constexpr std::size_t kPropaneTankInstance = 3387;
 constexpr Vec3 kPropaneTank{204.6f, 11.4f, -430.6f};
@@ -242,6 +243,7 @@ AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const Mi
     if (scripted) {
         script_ = std::make_unique<ScriptRuntime>(carp);
         script_->set_difficulty(std::clamp(difficulty, 0, 2));
+        difficulty_ = std::clamp(difficulty, 0, 2);
         script_yaw_ = yaw_;
         for (const CarpEntry* entry : carp.find("AISp")) {
             const Bytes bytes = carp.payload(*entry, entry->size);
@@ -270,16 +272,17 @@ AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const Mi
                     // first wave is three single-seat sleds on easy and two-seaters as it gets harder.
                     // Where each rides is still the port's pattern, chosen here by element; the
                     // original's vehicle AI (AICo commands, wake distance) is not decoded.
-                    struct Ride { int element, role; float lane, lead; };
+                    // `command` is the element's default AICo command (AIEl +0xF8), which sets its turret gun.
+                    struct Ride { int element, role; float lane, lead; int command; };
                     constexpr Ride rides[] = {
-                        {0, kRidePursuit, -3.1f, 12.0f}, {55, kRidePursuit, -3.1f, 12.0f},
-                        {22, kRidePursuit, 3.9f, 27.0f}, {58, kRidePursuit, 3.9f, 27.0f},
-                        {46, kRidePursuit, 1.3f, -14.0f}, {57, kRidePursuit, 1.3f, -14.0f},
-                        {1, kRideOncoming, -0.8f, 0.0f},
-                        {25, kRidePursuit, -4.4f, 14.0f}, {26, kRidePursuit, 4.1f, -4.0f},
-                        {59, kRidePursuit, 4.1f, -4.0f},
-                        {2, kRideChalet, 0.45f, -11.5f},
-                        {47, kRidePursuit, -2.2f, -12.0f}, {36, kRidePursuit, 2.4f, -9.0f},
+                        {0, kRidePursuit, -3.1f, 12.0f, 23}, {55, kRidePursuit, -3.1f, 12.0f, 51},
+                        {22, kRidePursuit, 3.9f, 27.0f, 4}, {58, kRidePursuit, 3.9f, 27.0f, 53},
+                        {46, kRidePursuit, 1.3f, -14.0f, 41}, {57, kRidePursuit, 1.3f, -14.0f, 52},
+                        {1, kRideOncoming, -0.8f, 0.0f, 2},
+                        {25, kRidePursuit, -4.4f, 14.0f, 6}, {26, kRidePursuit, 4.1f, -4.0f, 7},
+                        {59, kRidePursuit, 4.1f, -4.0f, 54},
+                        {2, kRideChalet, 0.45f, -11.5f, 16},
+                        {47, kRidePursuit, -2.2f, -12.0f, 42}, {36, kRidePursuit, 2.4f, -9.0f, 17},
                     };
                     const auto ride = std::ranges::find(rides, element, &Ride::element);
                     if (ride == std::end(rides)) continue;
@@ -294,6 +297,21 @@ AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const Mi
                                        .damage_modifier = int(load<std::int32_t>(bytes, k + 0x64)),
                                        .range = kSoldierRange, .two_seat = model == "supersnow",
                                        .role = ride->role});
+                    Guard& sled = guards_.back();
+                    sled.rider_count = int(std::min<std::uint32_t>(load<std::uint32_t>(bytes, k + 0x7C), 2));
+                    for (int r = 0; r < sled.rider_count; ++r) {
+                        const std::size_t at = k + 0x80 + std::size_t(r) * 0x20;
+                        const auto range_class = load<std::uint32_t>(bytes, at + 0x1C);
+                        // Rider health is on the same scale as the soldiers': the gun's 30 is 12 here.
+                        sled.riders[std::size_t(r)] = {
+                            .type = int(load<std::uint32_t>(bytes, at)),
+                            .health = load<float>(bytes, at + 0x14) * kSoldierHealthScale,
+                            .accuracy = int(load<std::int32_t>(bytes, at + 0x10)),
+                            .damage_modifier = int(load<std::int32_t>(bytes, at + 0x0C)),
+                            .range = kSoldierRange * (range_class == 2 || range_class == 4 ? 2.0f : 1.0f),
+                            .armed = load<std::uint32_t>(bytes, at + 0x08) == 1};
+                    }
+                    if (sled.two_seat) set_turret(sled, ride->command);
                     continue;
                 }
                 if (load<std::uint32_t>(bytes, k + 0x44) != 0) continue;
@@ -317,17 +335,32 @@ AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const Mi
 // exactly; otherwise the aim wanders by up to 0.03 rad on each axis and may still land on the sled. A hit is
 // 10 points (weapon table entry 0) of the player's 8000, here on the port's scale of 100.
 float AlpineEscape::soldier_shot(const Guard& guard, float distance) {
+    return soldier_shot(guard.accuracy, guard.damage_modifier, distance);
+}
+
+// The turret gun's settings in the AICo commands that Alpine Escape gives its two-seat sleds (+0x64 seconds
+// between shots, +0x94 damage modifier). Commands not listed leave the gun off.
+void AlpineEscape::set_turret(Guard& guard, int command) {
+    struct Gun { int command; float interval; int modifier; };
+    constexpr Gun guns[] = {{51, 0.2f, -50}, {52, 0.2f, -50}, {53, 0.2f, -40}, {54, 0.1f, -30},
+                            {6, 0.1f, -50},  {17, 0.8f, 0},   {26, 0.1f, -50}, {44, 0.1f, -25}};
+    const auto gun = std::ranges::find(guns, command, &Gun::command);
+    guard.turret_interval = gun == std::end(guns) ? -1.0f : gun->interval;
+    guard.turret_modifier = gun == std::end(guns) ? 0 : gun->modifier;
+}
+
+float AlpineEscape::soldier_shot(int accuracy, int damage_modifier, float distance) {
     const auto roll = [&] {
         soldier_random_ = soldier_random_ * 1664525u + 1013904223u;
         return float(soldier_random_ >> 8) / 16777216.0f;
     };
-    bool hit = roll() * 100.0f < float(std::clamp(guard.accuracy, 0, 100));
+    bool hit = roll() * 100.0f < float(std::clamp(accuracy, 0, 100));
     if (!hit) {
         const float spread = 2.0f * 0.015f * distance;
         hit = std::abs((roll() * 2.0f - 1.0f) * spread) < kSledTriggerHalf[0] &&
               std::abs((roll() * 2.0f - 1.0f) * spread) < kSledTriggerHalf[1];
     }
-    const float modifier = float(std::clamp(guard.damage_modifier + 100, 0, 200)) / 100.0f;
+    const float modifier = float(std::clamp(damage_modifier + 100, 0, 200)) / 100.0f;
     return hit ? 10.0f * modifier * (100.0f / 8000.0f) : 0.0f;
 }
 
@@ -444,6 +477,9 @@ void AlpineEscape::event(const ScriptEvent& event, bool) {
         const ScriptArg* who = arg(2, Kind::AiElement);
         if (command && who && command->index == 49 && who->index == 48 && gate_rocket_at_ < 0)
             gate_rocket_at_ = clock_ + kGateRocketSeconds;
+        // A new command replaces a two-seater's turret settings (26 and 44 switch two late sleds' guns on).
+        if (Guard* sled = command && who ? soldier(who->index) : nullptr; sled && sled->two_seat)
+            set_turret(*sled, command->index);
     } else if (name == "EDamagePlayer") {
         // Points of the player's 8000, on the port's scale of 100 (driving into the drain grate: 800).
         if (!event.args.empty()) script_damage_ += event.args[0].as_float() * (100.0f / 8000.0f);
@@ -1274,9 +1310,33 @@ float AlpineEscape::tick_guards(const DriveSession& session, std::vector<SoundEv
                 const float lead = g.lead + std::sin(wave) * (g.forest ? 9.0f : 13.0f);
                 place_sled(g, session, chase_distance_ + lead, g.lane + std::cos(wave) * 1.3f, false, was_active);
                 const float distance = length(session.player_position() - g.position);
-                // What a sled's gun does to the player is the port's tuning. The sled records carry no
-                // accuracy (0); the riders' own records and the gun's rate of fire are not decoded.
-                if (g.hold_fire) {
+                if (g.element >= 0) {
+                    if (g.hold_fire || !visible(session, aim_point(g))) continue;
+                    if (g.two_seat) {
+                        // The vehicle's turret fires single shots at the command's interval while the rear
+                        // gunner lives (AIGroundVehicle::FireBullets 0x12f730). Accuracy is the difficulty
+                        // bonus alone; a miss wanders like a soldier's and can still land. The turret's
+                        // traverse (0.005 a tick) and firing arc are not modelled.
+                        const bool gunner = std::ranges::any_of(g.riders, [](const Guard::Rider& r) {
+                            return r.type == 15 && r.health > 0; });
+                        if (gunner && g.turret_interval >= 0 && clock_ >= g.fire_at && distance < kSoldierRange) {
+                            g.fire_at = clock_ + std::max(g.turret_interval, kStep);
+                            constexpr int bonus[] = {0, 12, 25};
+                            damage += soldier_shot(bonus[difficulty_], g.turret_modifier, distance);
+                            if (clock_ >= g.turret_sound_at) {
+                                g.turret_sound_at = clock_ + 0.25f;
+                                sounds.push_back({"SFX_par_hmachgun1", g.position, 0.43f});
+                            }
+                        }
+                    } else if (const Guard::Rider& rider = g.riders[0];
+                               rider.armed && rider.health > 0 && clock_ >= g.fire_at && distance < rider.range) {
+                        // The rider of a single-seat sled shoots like a soldier on foot: one fire animation
+                        // every 60 ticks, his own accuracy, 10 points (AICharacterEnemySnow::DoArmed
+                        // 0x11e9a0). The +-120 degree arc and shots per animation are not modelled.
+                        g.fire_at = clock_ + kSoldierFireInterval;
+                        sounds.push_back({"SFX_par_hmachgun1", g.position, 0.43f});
+                        damage += soldier_shot(rider.accuracy, rider.damage_modifier, distance);
+                    }
                 } else if (clock_ >= g.fire_at && distance < 38.0f && visible(session, aim_point(g))) {
                     g.fire_at = clock_ + 1.45f;
                     sounds.push_back({"SFX_par_hmachgun1", g.position, 0.43f});
@@ -1388,29 +1448,54 @@ void AlpineEscape::tick_gun(const PadState& pad, const DriveSession& session, st
     // along the ray before the background impact.
     float nearest = length(shot_end_ - camera_.eye) + 0.10f;
     Guard* victim = nullptr;
+    int victim_rider = -1;   // a rider of `victim`, or -1 for the soldier or the sled itself
+    bool head = false;
+    // The closest approach of the shot to an upright capsule: distance along the shot, and height up it.
+    const auto capsule = [&](const Vec3& base, float height, float radius, float& along, float& up) {
+        const Vec3 feet = base - camera_.eye;
+        const float fy = firing[1];
+        const float denom = 1.0f - fy * fy;
+        const float df = dot(feet, firing);
+        up = denom > 1e-4f ? std::clamp((df * fy - feet[1]) / denom, 0.0f, height) : 0.0f;
+        const Vec3 point = feet + kUp * up;
+        along = dot(point, firing);
+        return length(point - firing * along) < radius;
+    };
     for (Guard& g : guards_) {
         if (!g.active || g.health <= 0) continue;
-        float along = 0;
+        float along = 0, up = 0;
         bool struck = false;
+        int rider = -1;
+        bool rider_head = false;
         if (g.sled) {
             const Vec3 offset = aim_point(g) - camera_.eye;
             along = dot(offset, firing);
             struck = length(offset - firing * along) < 0.75f;
+            // A shot that crosses a rider goes to the rider, even when the sled is nearer
+            // (RayShell::ConsiderVictim 0x19a548). A rider is an upright capsule of radius 0.35; where it
+            // sits and its seated height are the port's. The top of it is the head zone.
+            const Vec3 back = direction(g.yaw, 0) * -0.8f;
+            for (int r = 0; r < g.rider_count; ++r) {
+                const Guard::Rider& crew = g.riders[std::size_t(r)];
+                if (crew.health <= 0) continue;
+                float rider_along = 0;
+                const Vec3 seat = g.position + kUp * kRiderSeat + (crew.type == 15 ? back : Vec3{});
+                if (!capsule(seat, kRiderHeight, 0.35f, rider_along, up) || rider_along <= 0) continue;
+                if (rider >= 0 && rider_along >= along) continue;
+                struck = true;
+                rider = r;
+                along = rider_along;
+                rider_head = up > kRiderHeight - kRiderHead;
+            }
         } else {
             // A standing figure: the closest approach of the shot to the line from shins to head.
-            const Vec3 feet = g.position + kUp * 0.25f - camera_.eye;
-            const float height = 1.45f;
-            const float fy = firing[1];
-            const float denom = 1.0f - fy * fy;
-            const float df = dot(feet, firing);
-            const float h = denom > 1e-4f ? std::clamp((df * fy - feet[1]) / denom, 0.0f, height) : 0.0f;
-            const Vec3 point = feet + kUp * h;
-            along = dot(point, firing);
-            struck = length(point - firing * along) < 0.42f;
+            struck = capsule(g.position + kUp * 0.25f, 1.45f, 0.42f, along, up);
         }
         if (struck && along > 0 && along < nearest && visible(session, aim_point(g))) {
             nearest = along;
             victim = &g;
+            victim_rider = rider;
+            head = rider_head;
         }
     }
     const float guard_distance = nearest;
@@ -1421,7 +1506,23 @@ void AlpineEscape::tick_gun(const PadState& pad, const DriveSession& session, st
     } else if (victim) {
         ++weapon_hits_;
         shot_end_ = camera_.eye + firing * guard_distance;
-        damage_guard(*victim, 12.0f, firing * 2.5f + kUp * 0.85f, sounds);
+        const Vec3 impulse = firing * 2.5f + kUp * 0.85f;
+        if (victim_rider < 0) {
+            damage_guard(*victim, 12.0f, impulse, sounds);
+        } else {
+            // Human::ApplyDamage (0x17f6c0): the head zone takes six times the damage. A hit restarts the
+            // rider's injury animation, which the renderer does not play yet.
+            Guard::Rider& crew = victim->riders[std::size_t(victim_rider)];
+            crew.health -= 12.0f * (head ? 6.0f : 1.0f);
+            crew.hurt_at = clock_;
+            if (crew.health <= 0) {
+                // The rear gunner's death only silences the turret. Losing its rider or driver disables
+                // the sled: in the original it coasts to a stop; here it goes through the sled's own
+                // wreck sequence, and the script sees it dead.
+                if (crew.type != 15) damage_guard(*victim, victim->health, impulse, sounds);
+                else sounds.push_back({"SFX_HDeath1", victim->position, 0.85f});
+            }
+        }
     }
 }
 
