@@ -259,6 +259,7 @@ struct DriveSessionApp::Impl {
     SshFile helicopter_shapes;
     driving_app::SceneRenderer::Handle helicopter_body{}, helicopter_rotor{};
     driving_app::SceneRenderer::Handle gun_handle{}, gun_mount{}, muzzle_flash{};
+    unsigned alpine_shots_seen = 0, flash_variant = 0;
     std::unique_ptr<Hud> health_hud;
     int shown_bond_tokens = 0;
     std::unique_ptr<CharacterBank> guard_bank;
@@ -1028,7 +1029,21 @@ struct DriveSessionApp::Impl {
             }
         }
         if (particles && running) {
-            for (const auto& blast : alpine->blasts()) particles->burst_explosion(blast.center, blast.scale);
+            for (const auto& blast : alpine->blasts()) {
+                // The game's own explosion effects where the level carries their atlas; the bridge-sized
+                // one for the garage and the bridge, the small snow one for barrels and grenades.
+                const std::string_view effect = !blast.effect.empty() ? blast.effect
+                    : blast.scale > 2.0f ? "snowbridgeexplosion" : blast.scale >= 0.5f ? "snowspecificexplosion" : "";
+                if (!(particle_renderer && particle_renderer->has_effects() && !effect.empty() &&
+                      particles->spawn_effect(effect, blast.center)))
+                    particles->burst_explosion(blast.center, blast.scale);
+            }
+            // One shot in three draws a bullet streak (BulletStreakCount 3).
+            if (alpine->shots_fired() != alpine_shots_seen) {
+                alpine_shots_seen = alpine->shots_fired();
+                if (alpine_shots_seen % 3 == 0 && !alpine->exterior())
+                    particles->add_tracer(alpine->camera().eye + Vec3{0, -0.33f, 0}, alpine->shot_end());
+            }
             const auto direction = mission->session().player_forward();
             if (!door_broken && alpine->chalet_door_broken())
                 particles->burst_prop_debris(driving_app::AlpineEscape::kChaletDoor, direction, false);
@@ -1572,7 +1587,7 @@ struct DriveSessionApp::Impl {
         if (level->snow_track()) {
             const auto& player = mission->session();
             renderer->set_view_lights(c.eye, level->render_extras().lamps, player.player_position(), player.player_forward());
-            renderer->draw_sky(sky_handle, vp, c.eye);
+            renderer->draw_sky(sky_handle, vp, c.eye, mission->hud().time_s);
             renderer->draw(snow_underlay, vp, identity(), true, 0.0f, c.znear);
         } else if (desc->viv == "MIS13A" || mission->island_finale()) {
             renderer->set_street_lights(c.eye, c.target, level->render_extras().street_lamps, true);
@@ -1875,21 +1890,6 @@ struct DriveSessionApp::Impl {
             if (mission->descent_grid_online(i))
                 renderer->draw_lamp_glows(vp, c.eye, c.target, c.up, level->descent_grid_meshes()[i * 2].light_sockets);
         if (alpine && !alpine->exterior()) {
-            if (alpine->shot_seconds() > 0) {
-                const Vec3 from = c.eye + Vec3{0, -0.33f, 0};
-                const Vec3 ray = alpine->shot_end() - from;
-                const float distance = length(ray);
-                if (distance > 2.0f) {
-                    const Vec3 dir = ray * (1.0f / distance);
-                    const Vec3 p = alpine->shot_end() - dir * std::min(4.0f, distance * 0.35f);
-                    const Vec3 side = cross(c.up, dir) * 0.025f;
-                    const Vec3 up = cross(dir, side);
-                    const Vec3 long_axis = dir * std::min(3.0f, distance * 0.25f);
-                    const Mat4 tracer{side[0], side[1], side[2], 0, up[0], up[1], up[2], 0,
-                                      long_axis[0], long_axis[1], long_axis[2], 0, p[0], p[1], p[2], 1};
-                    renderer->draw(muzzle_flash, vp, tracer, false);
-                }
-            }
             glClear(GL_DEPTH_BUFFER_BIT);
             Mat4 mount = identity();
             mount[10] = -1;
@@ -1903,9 +1903,12 @@ struct DriveSessionApp::Impl {
             gun[14] = -0.82f;
             if (alpine->shot_seconds() > 0) gun[14] += 0.06f;
             renderer->draw(gun_handle, projection, gun, false);
-            if (alpine->shot_seconds() > 0) {
-                const Mat4 flash{0.10f, 0, 0, 0, 0, 0.085f, 0, 0, 0, 0, 0.6f, 0, 0, -0.08f, -1.78f, 1};
-                renderer->draw(muzzle_flash, projection, flash, false);
+            if (alpine->shot_seconds() > 0 && particle_renderer) {
+                // RMuzzleFlash: a starburst that shrinks by a quarter each tick, a new texture and
+                // quarter-turn every frame. Where it sits on the port's gun model is the port's.
+                const float tick = std::max(0.0f, (0.055f - alpine->shot_seconds()) * 60.0f);
+                particle_renderer->draw_flash(projection, {0, -0.08f, -1.78f}, 0.078f * std::pow(0.75f, tick),
+                                              flash_variant++);
             }
         }
         if (paris_intro) {

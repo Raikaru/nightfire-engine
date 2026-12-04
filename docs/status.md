@@ -752,3 +752,69 @@ Built from them:
 - Checked with a traced run (sleds settle 12 to 15 units from the player and reach their kill triggers),
   one screenshot of the first wave, idle and firing runs on easy and an idle run on hard, all completing.
   Not played.
+
+### Alpine Escape: bomb countdown cut from the script (uncommitted)
+
+- The countdown cut used to start when the exit shutter opened and last 1.8 s. In the script it starts
+  when the sled crosses trigger 223 on its way out (`el#224`: letterbox, `EPlayCameraSpline` on
+  `path_BombCamera` with field of view 25, timer 3 set to 1 and started, stage 13) and ends at trigger 224
+  (`el#225`: `EEndCameraAnim`, speed 0.8); trigger 222 then blows the garage. Stage 13 beeps and plays
+  the bomb's display animation at timer 3 = 1, 2, 3, 4 and every quarter second to 6.
+- The port's cut now follows those events: 46.0 s to 49.8 s in a traced run, detonation at 50.35 s. The
+  camera still moves along the port's own line rather than the spline, and which digit the display shows
+  at each beep is not decoded (it is set to reach zero as the cut ends). The port's staged beeps are off
+  with the script; the script's own `SFX_timerbeep` plays.
+- **Prop animation rate.** `an` records carry the bytes `0f 02 01 xx` at +12 in every article; 15 a second
+  is consistent with the motion itself: the garage's highest piece rises about 12 units, which is 3.1 s
+  of flight under gravity against a 3.4 s track. No evidence was found that the tracks should play
+  slower. `ESetSimRate` (0.6, 0.7) appears only on two triggers that start disabled.
+
+### Alpine Escape: sky (uncommitted)
+
+The diagnosis is kept in `docs/driving-sky.md` (its scratch screenshots are not kept). Applied from it:
+
+- **Sky geometry.** In this track a primitive's setup CALLs the packet stored before it; the port read the
+  packet after it. For the two sky models (`sky01_G` dome, `sky02_G` cloud cap) the linked decoder is now
+  used, which restores the top of the dome and the cloud layer's outer ring and stops a barrel's packet
+  being drawn as sky. Checked in a screenshot looking up at the gate: the grey saw-tooth hole is gone.
+- **Palettes.** `read_palette` stopped at the named entry count, but the record stores more slots in
+  raster order (`sky3`: 49 named, 56 stored), so some texels decoded to transparent black. All stored
+  slots are read now. Three on-foot levels render byte-identical before and after.
+- **Cloud scroll.** The cloud layer scrolls 0.00007 of its texture per 60 Hz tick, as its microcode does.
+
+Not applied, and the larger finding: **the whole track is read one packet late, not just the sky.** With
+every model switched to the linked decoder in a scratch build, the white castle walls become stone and a
+missing tree and shed door appear, but the garage shutter draws differently and the work-arounds that
+compensate for the shift (the terrain reassignment block, `floor_packets`, the `CHAL_Door3Ext`, `bomb` and
+`DrainPipe` borrowings, the bounds checks that reject "neighbouring" packets) would each need retiring and
+checking. This is very likely the root of the map's remaining visual faults, including the missing
+shutter slat. Also not applied: removing the ambient tint from the sky (inferred, and it changes the look).
+
+### Alpine Escape: the game's explosion, tracer and muzzle flash effects (uncommitted)
+
+The decode is kept in `docs/driving-effects.md`. Built from it:
+
+- **Explosions** are effects from the GFX gallery (`MISC.VIV data\gfx\data\sav_gall1.gal`), drawn with
+  cells of the particle atlas `MAIN` (`MIS3.VIV data\render\sav_partic01.ssh`): painted fireballs
+  (`ex10`, `exp6`, `exp2`, `exp1`), smoke (`Isk1`, `puff`), sparks (`bla1`). `ParticleSystem::spawn_effect`
+  emits and simulates them as the original does (per tick: `pos += vel`, `vel *= drag`,
+  `vel.y -= gravity x 127 / 4096`; size from start to end; colour through three A,R,G,B keys; alpha
+  blended, or additive with flag 0x200) and `ParticleRenderer` draws them as rotated camera-facing quads.
+- **Three effects are carried, as tables copied from the gallery**, since the port does not parse `.gal`
+  yet: `snowspecificexplosion` (script explosions of kind 9, barrels, grenades), `Ex_Small` (kind 0) and
+  `snowbridgeexplosion` (used here for the garage and the bridge by size). Not carried: `Ex_Small2/3`,
+  `snowptanksideexp`, the props' own `ef` effects (event 33), velocity-aligned streak emitters, debris
+  chunks, glares, the dynamic light and camera shake.
+- **Alpha is as read**, file value over 512, so a sprite is at most half opaque. The vertex program was
+  not read; if explosions look thin against the original, doubling `kEffectAlpha` is the first thing to try.
+- **Tracers**: one shot in three leaves a bullet streak, an additive quad of `otrc` (`common.ssh`) 2.5 m
+  long and 0.028 m wide running to the hit point at 130 m/s, tinted 210, 140, 45. From the gunner's seat
+  it is a short fleck converging on the sight. It starts from the port's old origin under the camera, not
+  from the gun model's two barrels.
+- **Muzzle flash**: an additive starburst (`flb1`, `flb2`, `fla5`, a new one and a quarter-turn each
+  frame) that shrinks by a quarter each tick. Where it sits on the port's gun model is the port's.
+- `EPlaySystemAnim`'s fourth argument is a slot in the track's table of placed instances, not a particle
+  system (an earlier note here guessed otherwise).
+- Other missions fall back to the old procedural burst when their archive lacks the atlas.
+- Checked in screenshots: the garage explosion is a fireball with the debris flying through it, and the
+  flash is a starburst. A tracer was confirmed created but not picked out in a still. Not played.

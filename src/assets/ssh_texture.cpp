@@ -78,8 +78,13 @@ struct Palette {
 };
 
 Palette read_palette(Bytes file, const Record& r, std::uint32_t& entries_out) {
-    const std::uint32_t entries = load<std::uint16_t>(file, r.offset + 4);
+    const std::uint32_t named = load<std::uint16_t>(file, r.offset + 4);
     const std::size_t entry_bytes = r.code == kPalette32 ? 4 : 2;
+    // The record stores the colour table in raster order and can hold more slots than the named count
+    // (sky3: 49 named, 56 stored). Texels index every stored slot, so read them all.
+    std::uint32_t entries = named;
+    if (r.next > r.offset + kHeader)
+        entries = std::max<std::uint32_t>(named, std::uint32_t(std::min<std::size_t>(256, (r.next - r.offset - kHeader) / entry_bytes)));
     const Bytes data = slice(file, r.offset + kHeader, entries * entry_bytes);
     Palette p;
     p.bits = static_cast<std::uint8_t>(entry_bytes * 8);
@@ -94,7 +99,7 @@ Palette read_palette(Bytes file, const Record& r, std::uint32_t& entries_out) {
             p.colors.push_back(pack(c5(v & 31), c5(v >> 5 & 31), c5(v >> 10 & 31), v & 0x8000 ? 255 : 0));
         }
     }
-    entries_out = entries;
+    entries_out = named;
     return p;
 }
 

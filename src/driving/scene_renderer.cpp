@@ -241,6 +241,8 @@ void main() {
     if (v_depth < u_min_view_depth) discard;
     vec2 sample_uv = v_uv;
     if (u_sky_pass && u_sky_motion == 1) sample_uv += u_sky_time * vec2(0.006, -0.002);
+    // The Alpine cloud layer scrolls 0.00007 of the texture per 60 Hz tick (MatBondScrollTexturePacked0).
+    if (u_sky_motion == 3) sample_uv += fract(u_sky_time * 60.0 * 0.00007) * vec2(1.0, -1.0);
     if (u_sky_pass && u_sky_motion == 2) {
         vec2 swell_uv = v_uv + u_sky_time * vec2(-0.011, 0.016);
         vec2 ripple_uv = v_uv * 1.7 + u_sky_time * vec2(0.008, -0.009);
@@ -891,7 +893,7 @@ SceneRenderer::Handle SceneRenderer::upload(const SceneMesh& mesh, const std::ve
         g.sand = b.shape == "sand" || b.shape == "osnd";
         g.sensor_laser = b.shape == "las2" && track_ == "uw_mis11";
         g.finish = b.finish;
-        g.sky_motion = b.shape == "jcld" ? 1 : b.shape == "ocn1" ? 2 : 0;
+        g.sky_motion = b.shape == "jcld" ? 1 : b.shape == "ocn1" ? 2 : b.shape == "sky4" ? 3 : 0;
         g.reflection_normal = b.reflection_normal;
         g.water_surface = is_water_surface(b.shape) && g.sky_motion == 0;
         if (g.sensor_laser) g.translucent = true;
@@ -912,6 +914,10 @@ void SceneRenderer::draw_sky(Handle h, const Mat4& view_projection, const Vec3& 
         draw(h, view_projection, model, false);
         glUniform1i(u_sky_pass_, 0);
     } else {
+        // The time only drives the scrolling cloud layer. The sky keeps the scene's ambient tint here;
+        // whether the original tints it is not settled.
+        glUseProgram(program_);
+        glUniform1f(u_sky_time_, elapsed);
         draw(h, view_projection, model, false);
     }
     glClear(GL_DEPTH_BUFFER_BIT);

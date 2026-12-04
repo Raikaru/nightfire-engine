@@ -91,21 +91,140 @@ ParticleRenderer::ParticleRenderer(DrivingLevel& level) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glGenVertexArrays(1, &vao_);
     glGenBuffers(1, &vbo_);
+    // The game's own effect textures: the particle atlas and, from the shared sheet, the snowmobile gun's
+    // bullet streak and the three muzzle flash starbursts.
+    const auto load = [&](std::string_view file, std::string_view image, std::uint32_t& texture) {
+        if (!level.has_file(file)) return;
+        const auto sheet = parse_ssh(level.read_file(file));
+        const auto shape = sheet.find(image);
+        if (!shape) return;
+        const SshImage& source = sheet.images[*shape];
+        const SshMip pixels = source.sprite ? crop_sprite(sheet, source)
+                                            : SshMip{source.width, source.height, source.rgba};
+        if (pixels.width < 2 || pixels.height < 2) return;
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(pixels.width), GLsizei(pixels.height), 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, pixels.rgba.data());
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    };
+    load("data\\render\\sav_partic01.ssh", "MAIN", fx_textures_[0]);
+    load("data\\render\\common.ssh", "otrc", fx_textures_[1]);
+    load("data\\render\\common.ssh", "flb1", fx_textures_[2]);
+    load("data\\render\\common.ssh", "flb2", fx_textures_[3]);
+    load("data\\render\\common.ssh", "fla5", fx_textures_[4]);
 }
 
 ParticleRenderer::~ParticleRenderer() {
     glDeleteTextures(1, &texture_);
+    for (const std::uint32_t texture : fx_textures_)
+        if (texture) glDeleteTextures(1, &texture);
     GLuint buffers[1] = {vbo_};
     glDeleteBuffers(1, buffers);
     glDeleteVertexArrays(1, &vao_);
     glDeleteProgram(program_);
 }
 
+void ParticleRenderer::draw_flash(const Mat4& projection, const Vec3& position, float half, unsigned variant) {
+    const std::uint32_t texture = fx_textures_[2 + variant % 3];
+    if (!texture) return;
+    // A random quarter-turn of the unit square each frame; colour 1.0, alpha 0x68 of 0x80.
+    const float corners[4][2] = {{-half, -half}, {half, -half}, {half, half}, {-half, half}};
+    const float uvs[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+    const unsigned turn = variant / 3 % 4;
+    BillboardVertex verts[6];
+    const int idx[6] = {0, 1, 2, 0, 2, 3};
+    for (int k = 0; k < 6; ++k) {
+        const int c = idx[k];
+        verts[k] = {{position[0] + corners[c][0], position[1] + corners[c][1], position[2]},
+                    {uvs[(unsigned(c) + turn) % 4][0], uvs[(unsigned(c) + turn) % 4][1]}, 0xCFFFFFFFu};
+    }
+    glUseProgram(program_);
+    glUniformMatrix4fv(u_mvp_, 1, GL_FALSE, projection.data());
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glBindVertexArray(vao_);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+    glBufferData(GL_ARRAY_BUFFER, sizeof verts, verts, GL_STREAM_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(BillboardVertex), nullptr);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(BillboardVertex), reinterpret_cast<void*>(12));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(BillboardVertex), reinterpret_cast<void*>(20));
+    glDepthMask(GL_FALSE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+}
+
 void ParticleRenderer::draw(const ParticleSystem& system, const Mat4& vp, const Vec3& eye, const Vec3& right,
                             const Vec3& up) {
+    const Vec3 forward = cross(right, up);
+    // The game's effects: atlas sprites (alpha blended, then the additive ones) and the bullet streaks.
+    const auto batch = [&](std::uint32_t texture, const std::vector<BillboardVertex>& quads, bool additive) {
+        if (!texture || quads.empty()) return;
+        glUseProgram(program_);
+        glUniformMatrix4fv(u_mvp_, 1, GL_FALSE, vp.data());
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glBindVertexArray(vao_);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+        glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(quads.size() * sizeof(BillboardVertex)), quads.data(), GL_STREAM_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(BillboardVertex), nullptr);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(BillboardVertex), reinterpret_cast<void*>(12));
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(BillboardVertex), reinterpret_cast<void*>(20));
+        glEnable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, additive ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA);
+        glDrawArrays(GL_TRIANGLES, 0, GLsizei(quads.size()));
+        glDisable(GL_BLEND);
+        glDepthMask(GL_TRUE);
+    };
+    const auto quad = [](std::vector<BillboardVertex>& out, const Vec3 corners[4], const float uvs[4][2],
+                         std::uint32_t rgba) {
+        for (const int k : {0, 1, 2, 0, 2, 3})
+            out.push_back({{corners[k][0], corners[k][1], corners[k][2]}, {uvs[k][0], uvs[k][1]}, rgba});
+    };
+    std::vector<ParticleSystem::FxSprite> effects = system.effect_sprites();
+    std::ranges::sort(effects, [&](const auto& a, const auto& b) {
+        return dot(a.pos - eye, forward) > dot(b.pos - eye, forward);
+    });
+    std::vector<BillboardVertex> blended, added, streaks;
+    for (const ParticleSystem::FxSprite& s : effects) {
+        const float c = std::cos(s.angle) * s.half, n = std::sin(s.angle) * s.half;
+        const Vec3 across = right * c + up * n, along = up * c - right * n;
+        const Vec3 corners[4] = {s.pos - across + along, s.pos + across + along, s.pos + across - along,
+                                 s.pos - across - along};
+        const float uvs[4][2] = {{s.u0, s.v0}, {s.u0 + s.uv, s.v0}, {s.u0 + s.uv, s.v0 + s.uv}, {s.u0, s.v0 + s.uv}};
+        quad(s.additive ? added : blended, corners, uvs, s.rgba);
+    }
+    for (const ParticleSystem::Tracer& t : system.tracers()) {
+        // One quad facing the camera around its long axis, u running from the head to the tail.
+        // BulletStreakWidth 0.014 (half-width) and colour 210, 140, 45.
+        const Vec3 axis = t.head - t.tail;
+        const Vec3 side_raw = cross(axis, t.head - eye);
+        const float side_length = length(side_raw);
+        if (side_length < 1e-5f) continue;
+        const Vec3 side = side_raw * (0.014f / side_length);
+        const Vec3 corners[4] = {t.head - side, t.head + side, t.tail + side, t.tail - side};
+        const float uvs[4][2] = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
+        quad(streaks, corners, uvs, 210u | 140u << 8 | 45u << 16 | 255u << 24);
+    }
+    batch(fx_textures_[0], blended, false);
+    batch(fx_textures_[0], added, true);
+    batch(fx_textures_[1], streaks, true);
     std::vector<ParticleSystem::Sprite> sprites = system.sprites();
     if (sprites.empty()) return;
-    const Vec3 forward = cross(right, up);
     std::ranges::sort(sprites, [&](const auto& a, const auto& b) {
         return dot(a.pos - eye, forward) > dot(b.pos - eye, forward);
     });

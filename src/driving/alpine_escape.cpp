@@ -625,7 +625,10 @@ void AlpineEscape::event(const ScriptEvent& event, bool) {
         const ScriptArg* where = arg(0, Kind::Trigger);
         if (!where || std::size_t(where->index) >= script_->triggers().size()) return;
         const Vec3 pos = script_->triggers()[std::size_t(where->index)].pos;
-        blasts_.push_back({pos, 0.72f});
+        // The sixth argument is the kind: 9 draws `snowspecificexplosion`, 0 one of the `Ex_Small` set
+        // (ESpawnExplosion 0x15a098).
+        const bool snow = event.args.size() > 5 && event.args[5].as_int() == 9;
+        blasts_.push_back({pos, 0.72f, snow ? "snowspecificexplosion" : "Ex_Small"});
         if (script_sounds_) script_sounds_->push_back({"SFX_sno_MedExp", pos, 1.0f});
     } else if (name == "EPathChangeThrottleStatic") {
         // The castle gate's leaves swing shut along a path. The cut starts them (target throttle 0.12) and
@@ -644,11 +647,16 @@ void AlpineEscape::event(const ScriptEvent& event, bool) {
         const ScriptArg* spline = arg(0, Kind::AiSpline);
         if (!spline || std::size_t(spline->index) >= spline_names_.size()) return;
         const std::string& path = spline_names_[std::size_t(spline->index)];
+        if (path == "path_BombCamera") {
+            bomb_cut_ = true;
+            return;
+        }
         if (path == "path_ChickenCamera") head_on_cut_ = true;
         else if (path == "path_GateCamera") gate_cut_ = true;
         else return;
         cut_over_ = false;
     } else if (name == "EEndCameraAnim") {
+        bomb_cut_ = false;
         cut_over_ = true;
     } else if (name == "ESetAutoDriveCamOn" || name == "ESetAutoDriveCamOnMovie") {
         // Start yaw in degrees (the second argument is pitch). Taken as relative to the sled, like the port's
@@ -727,6 +735,10 @@ void AlpineEscape::start_at(DriveSession& session, DrivingCheckpoint checkpoint)
 }
 
 int AlpineEscape::timer_digit() const {
+    // The script's timer 3 runs from 1 to 6 over the cut, with a beep each second and then each quarter.
+    // Which digit the display shows at each beep is not decoded. The sled reaches the end of the cut near
+    // 4.8 here, so the display is set to reach zero then.
+    if (script_) return std::clamp(int(std::ceil(4.75f - script_->timer_seconds(3))), 0, 3);
     return std::clamp(int(std::ceil((kTimerZero - departure_) / 0.5f)), 0, 3);
 }
 
@@ -1153,7 +1165,8 @@ void AlpineEscape::update_camera(const DriveSession& session) {
     camera_.fovy = 0.88f;
     camera_.znear = 0.06f;
     if (timer_cut()) {
-        const float t = std::clamp((departure_ - kTimerCutStart) / (kTimerZero - kTimerCutStart), 0.0f, 1.0f);
+        const float t = script_ ? std::clamp((script_->timer_seconds(3) - 1.0f) / 5.0f, 0.0f, 1.0f)
+            : std::clamp((departure_ - kTimerCutStart) / (kTimerZero - kTimerCutStart), 0.0f, 1.0f);
         camera_.eye = bomb_camera_.empty() ? kBombPosition + Vec3{0.5f, 0.12f, 0.8f}
             : bomb_camera_.front() + (bomb_camera_.back() - bomb_camera_.front()) * (t * 0.42f);
         camera_.target = kBombPosition + Vec3{0, 0.015f, 0};
@@ -1715,16 +1728,13 @@ float AlpineEscape::tick(const PadState& pad, DriveSession& session, std::vector
         bridge_destroyed_at_ = clock_;
         explode(kBridgeCenter, 4.1f, 13.0f, "SFX_sno_HugeExp", session, sounds);
     }
-    if (stage_ == Stage::Escape && exit_door_lift_ >= 3.2f && departure_ < kDepartureCutEnd) {
+    if (!script_ && stage_ == Stage::Escape && exit_door_lift_ >= 3.2f && departure_ < kDepartureCutEnd) {
         const bool had_timer_cut = timer_cut();
         const int digit = timer_digit();
         departure_ += kStep;
         if (timer_cut() && (!had_timer_cut || digit != timer_digit()))
             sounds.push_back({"SFX_sno_timerbeep", kBombPosition, 0.92f});
-        // On the script the cut shows only the timer: the sled is back in the gunner's view, looking over
-        // the tail, when the garage goes up behind it.
-        if (script_ && departure_ >= kGarageDetonation) departure_ = kDepartureCutEnd;
-        if (!script_ && garage_blast_cut() && !garage_destroyed()) {
+        if (garage_blast_cut() && !garage_destroyed()) {
             garage_detonated_at_ = clock_;
             explode(kGarageBlast, 4.6f, 12.0f, "SFX_sno_HugeExp", session, sounds);
         }

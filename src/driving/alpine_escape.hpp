@@ -111,6 +111,8 @@ public:
     struct Blast {
         Vec3 center;
         float scale;
+        // The GFX gallery effect to draw, when the script names the kind; otherwise chosen from the scale.
+        std::string_view effect{};
     };
 
     struct ChaletGuest {
@@ -144,8 +146,15 @@ public:
     bool locked() const { return lock_.has_value(); }
     // A world point under the gun sight, which the aim assist slides away from the centre of the view.
     const Vec3& sight() const { return sight_; }
-    bool timer_cut() const { return departure_ >= kTimerCutStart && departure_ < kGarageDetonation; }
-    bool garage_blast_cut() const { return departure_ >= kGarageDetonation && departure_ < kDepartureCutEnd; }
+    // The bomb's countdown cut. With the script it runs from the sled crossing trigger 223 on its way out
+    // (EPlayCameraSpline on path_BombCamera) to trigger 224 (EEndCameraAnim), about five seconds, and the
+    // garage goes up just after. Without it, the port's short staged version.
+    bool timer_cut() const {
+        return script_ ? bomb_cut_ : departure_ >= kTimerCutStart && departure_ < kGarageDetonation;
+    }
+    bool garage_blast_cut() const {
+        return !script_ && departure_ >= kGarageDetonation && departure_ < kDepartureCutEnd;
+    }
     bool garage_destroyed() const { return garage_detonated_at_ >= 0; }
     float garage_blast_age() const { return clock_ - garage_detonated_at_; }
     bool token_visible() const { return token_revealed_ && !token_collected_; }
@@ -324,6 +333,7 @@ private:
     std::map<std::size_t, float> prop_played_at_;   // EPlaySystemAnim by instance
     float gate_closing_since_ = -1;   // EPathChangeThrottleStatic on the gate leaves
     float gate_rocket_at_ = -1;       // the helicopter's rocket reaches the gate (EAICommand 49)
+    bool bomb_cut_ = false;
     float script_damage_ = 0;         // EDamagePlayer, waiting for this tick's damage total
     bool script_won_ = false;         // EPlayerWin
     bool gate_stopped_ = false;       // the gate control was shot before the leaves met

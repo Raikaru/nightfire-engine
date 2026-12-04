@@ -651,7 +651,11 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
             chains = model_chains.find(base_name);
             if (chains == model_chains.end()) return pm;
         }
-        const Decoder& decoder = models_with_draw_lists.contains(chains->first) ? linked : dec;
+        // A sky primitive's geometry is the packet its setup CALLs, the one stored before it. Reading the
+        // packet after it (as the rest of this track still does) gave the cloud layer the dome's top,
+        // lost that top to the bounds check, and drew a barrel's packet as sky.
+        const bool sky_model = extras && !authored_draw_lists && a.name.starts_with("sky");
+        const Decoder& decoder = models_with_draw_lists.contains(chains->first) || sky_model ? linked : dec;
         for (std::uint32_t chain : chains->second) {
             ChainData cd;
             const bool island_cliff = a.name.starts_with("JA_Bcliff");
