@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -80,6 +81,14 @@ public:
         // SMissionRuleTarget::GetHealth (0x209820). `kind` 4 names an AI element by index.
         virtual float target_health(int kind, int ai_element) { (void)kind, (void)ai_element; return 1; }
         // SMissionRuleTarget::GetProperty (0x209aa0) compared by SRuleProperty.
+        // Where a rule's target is, for SRuleRange: kind 0 (with any element) is the player's vehicle, kind 4
+        // an AI element. No answer means the rule cannot fire.
+        virtual std::optional<Vec3> target_position(int kind, int ai_element) {
+            (void)kind, (void)ai_element;
+            return std::nullopt;
+        }
+        // SMissionRuleTarget::GetSpeed (0x209758): the length of the target's velocity, units a second.
+        virtual float target_speed(int kind, int ai_element) { (void)kind, (void)ai_element; return 0; }
         virtual bool target_property(int kind, int ai_element, std::uint32_t property, std::int32_t value) {
             (void)kind, (void)ai_element, (void)property, (void)value;
             return false;
@@ -118,6 +127,8 @@ public:
     void call_stage(int stage, Host& host);
     // 0 easy, 1 medium, 2 hard (manager +952), read by SRuleDifficulty.
     void set_difficulty(int difficulty) { difficulty_ = difficulty; }
+    // Whether a timer is running (timer_seconds gives its value; it counts down when started with scale -1).
+    bool timer_running(int timer) const { return timer >= 0 && timer < kTimers && timers_[std::size_t(timer)].running; }
 
     int stage() const { return stage_; }
     float timer_seconds(int timer) const;

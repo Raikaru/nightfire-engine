@@ -1,6 +1,7 @@
 #include "driving/mission.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 #include "driving/event_names.hpp"
@@ -82,8 +83,7 @@ void Mission::event(const ScriptEvent& event, bool) {
         script_scene_->event(event, clock_, &streams);
         // Lines the port's own bridge and extraction staging plays at its own moments are left to it.
         constexpr std::string_view staged[] = {kVanquishBridgeMix, kVanquishCargoMix, kVanquishDispatchRadio,
-                                               kVanquishApproachRadio, kVanquishHurryRadio, kVanquishPursuerRadio,
-                                               kVanquishFailureRadio};
+                                               kVanquishApproachRadio, kVanquishPursuerRadio};
         for (SoundEvent& stream : streams)
             if (stream.bank.empty() && std::ranges::find(staged, stream.name) == std::end(staged) &&
                 vanquish_radio_once(stream.name)) {
@@ -109,12 +109,51 @@ void Mission::event(const ScriptEvent& event, bool) {
         if (const auto role = role_of_command(command->index)) actor->driver->set_role(*role);
     } else if (name == "EChangeMaxTraffic") {
         if (!event.args.empty()) max_traffic_ = std::max(0, event.args[0].as_int());
+    } else if (name == "EPlayerLose") {
+        // The script's ways to fail: the countdown (timer 0) running out; slowing below 10 a second within 15
+        // units of a police car (elements 0, 5, 6 or 30) and not getting back above it before that car's
+        // five-second timer reaches one; driving off the mountain; the car destroyed. The wording is the
+        // port's; the event's arguments are not decoded.
+        if (state_ != MissionState::Running) return;
+        state_ = MissionState::Lost;
+        const bool arrested = std::ranges::any_of(std::array{6, 7, 8, 9}, [&](int timer) {
+            return script_->timer_running(timer) && script_->timer_seconds(timer) <= 1.05f; });
+        banner_ = arrested ? "MISSION FAILED - stopped by the police"
+                : clock_ > 10.0f && script_->timer_seconds(0) <= 0.2f ? "MISSION FAILED - time expired" : "MISSION FAILED";
+        hud_.lost = true;
+        hud_.banner = banner_;
     }
+}
+
+// SRuleProperty: the one property this script asks about is "SMOK" == "ED" on a police car, true once the
+// player's smoke has blinded it.
+bool Mission::target_property(int kind, int ai_element, std::uint32_t property, std::int32_t value) {
+    if (kind != 4 || property != 0x4b4f4d53 || value != 0x4445) return false;
+    const auto actor = std::ranges::find(ai_, ai_element, &AiCar::roster_slot);
+    return actor != ai_.end() && actor->smoke_evaded;
+}
+
+// Where a rule's target is. An element that is not on stage is where its record puts it.
+std::optional<Vec3> Mission::target_position(int kind, int ai_element) {
+    if (kind == 0) return session_.player_position();
+    if (kind != 4) return std::nullopt;
+    const auto actor = std::ranges::find(ai_, ai_element, &AiCar::roster_slot);
+    if (actor != ai_.end() && actor->driver && actor->active) return actor->driver->position();
+    const AiElement* element = script_scene_ ? script_scene_->ai().element(ai_element) : nullptr;
+    return element ? std::optional<Vec3>(element->position) : std::nullopt;
+}
+
+float Mission::target_speed(int kind, int ai_element) {
+    if (kind == 0) return std::abs(session_.player_speed());
+    const auto actor = std::ranges::find(ai_, ai_element, &AiCar::roster_slot);
+    return kind == 4 && actor != ai_.end() && actor->driver ? std::abs(actor->driver->speed()) : 0.0f;
 }
 
 // SRuleDeath and the health rules ask about AI elements by index. Elements this class does not model
 // (soldiers on foot) are reported alive.
 float Mission::target_health(int kind, int ai_element) {
+    // Kind 0 is the player's car: SRuleHealth watches it fall below 1.
+    if (kind == 0) return state_ == MissionState::Lost || !player_weapons_.alive() ? 0.0f : 100.0f;
     if (kind != 4) return 1;
     const auto actor = std::ranges::find(ai_, ai_element, &AiCar::roster_slot);
     if (actor == ai_.end() || !actor->driver) return 1;

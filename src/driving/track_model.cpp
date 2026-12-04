@@ -967,6 +967,24 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
             // cap, lift piston, platform, shell and emitter from the same article.
             for (const int piece : {7, 0, 1, 2, 3, 5, 6})
                 wanted.emplace_back(piece, identity());
+        } else if (part > 0 && article.smackable_parts.size() >= 128 && article.animated_parts.size() >= 128 &&
+                   std::size_t(part) < article.smackable_parts.size() / 64 &&
+                   (article.name.starts_with("PLSV") || article.name.starts_with("POHL"))) {
+            // An article made of several pieces (a street light: post, arm and a broken stump). The placement
+            // names one piece of the first bind table; the scenery is every piece of the second table that is
+            // not flagged as a fragment, each at its own bind transform. Drawing only the named piece left
+            // the lamp heads hanging with no posts. The same layout exists in other tracks (chairs, hydrants
+            // and traffic lights in Paris, hangar lights underwater, guard towers and freighters on the
+            // island); only the snow village and highway families here have been looked at with this rule.
+            const Bytes bind = article.animated_parts;
+            for (std::size_t off = 0; off + 64 <= bind.size(); off += 64) {
+                if (load<std::uint16_t>(bind, off + 30) != 0x6173 || (bind[off + 12] & 1)) continue;
+                Mat4 local;
+                for (std::size_t k = 0; k < local.size(); ++k) local[k] = f32(bind, off + 4 * k);
+                local[3] = local[7] = local[11] = 0;
+                local[15] = 1;
+                wanted.emplace_back(load<std::uint16_t>(bind, off + 28), local);
+            }
         } else if (part >= 0) {
             // Paris uses effect slots for the sky and river in its placement table.
             // The article's drawable base model is stored alongside those slots.

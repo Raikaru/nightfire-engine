@@ -294,6 +294,9 @@ private:
     void tick_mission_script();
     void event(const ScriptEvent& event, bool immediate) override;
     float target_health(int kind, int ai_element) override;
+    bool target_property(int kind, int ai_element, std::uint32_t property, std::int32_t value) override;
+    std::optional<Vec3> target_position(int kind, int ai_element) override;
+    float target_speed(int kind, int ai_element) override;
     std::optional<AiRole> role_of_command(int command) const;
     bool vanquish_radio_once(std::string_view stream);
     void start_vanquish_checkpoint(DrivingCheckpoint checkpoint);

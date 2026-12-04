@@ -154,6 +154,7 @@ uniform vec3 u_ambient;
 uniform float u_alpha_ref;
 uniform float u_fogged;
 uniform float u_min_view_depth;
+uniform float u_underlay_near;
 uniform bool u_light_enabled;
 uniform bool u_sky_pass, u_island_daylight;
 uniform float u_sky_time;
@@ -239,6 +240,14 @@ void main() {
         return;
     }
     if (v_depth < u_min_view_depth) discard;
+    if (u_underlay_near > 0.0) {
+        // The snow underlay is ground made from collision triangles, meant to be seen from above. Inside
+        // a tunnel the hill's collision surface sits below the drawn arch, so its underside cut across the
+        // roof. Drop any fragment whose upward-facing side is turned away from the eye.
+        vec3 n = cross(dFdx(v_world), dFdy(v_world));
+        if (n.y < 0.0) n = -n;
+        if (dot(n, u_eye - v_world) < 0.0) discard;
+    }
     vec2 sample_uv = v_uv;
     if (u_sky_pass && u_sky_motion == 1) sample_uv += u_sky_time * vec2(0.006, -0.002);
     // The Alpine cloud layer scrolls 0.00007 of the texture per 60 Hz tick (MatBondScrollTexturePacked0).

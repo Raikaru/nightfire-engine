@@ -2548,6 +2548,12 @@ void Mission::tick_objectives(float now) {
     if (state_ != MissionState::Running || paris_chase_) return;
     if (descent_) return;  // Deep Descent progresses through authored events, not race gates.
     if (level_.desc().viv == "MIS13A" && session_.car() == level_.desc().player_car) return;
+    if (level_.desc().viv == "MIS4" && script_) {
+        // The script's own countdown: timer 0, set by difficulty (301, 271 or 241 s) and started at the
+        // first trigger. Its rules play the one-minute warning and end the mission when it runs out.
+        hud_.time_remaining = std::max(0.0f, script_->timer_seconds(0));
+        return;
+    }
     if (level_.desc().viv == "MIS4") {
         hud_.time_remaining = std::max(0.0f, kVanquishTimeLimit - now);
         if (ticks_ == int((kVanquishTimeLimit - 60.0f) / kDt))

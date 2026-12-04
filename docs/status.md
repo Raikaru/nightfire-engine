@@ -1088,3 +1088,48 @@ Goal: another driving mission should run on the script without a hand-built host
 - Checkpoint starts do not run the script and keep the hand tables.
 - `ScriptScene` reads the stream kind without regard to case (`NIS` in Alpine Escape, `nis` here).
 
+### Enemies Vanquished (alps2): countdown, failing and the police from the script
+
+- **Two more rule types in `ScriptRuntime`.** `SRuleRange` (0x20a5f0): whole units between the target and
+  the player's vehicle, below the threshold (mode 0) or above it; a level test. `SRuleSpeed` (0x20a788): fires
+  on the tick the target's whole speed (length of its velocity, 0x209758) passes the threshold downwards
+  (mode 0) or upwards. The host answers `target_position` and `target_speed`. Alpine Escape's host gives no
+  answer, so nothing changes there. `SRuleDamage` (used here for "shot a police car" lines) is still not
+  implemented.
+- **Countdown.** The HUD clock is the script's timer 0: 301, 271 or 241 seconds by difficulty, started at the
+  first trigger. Before this it was a fixed 300. The one-minute warning and the failure line are the
+  script's own streams.
+- **Failing.** `EPlayerLose` ends the mission. The script's rules for it: the countdown running out (then 4
+  seconds more); the car's health gone; driving off the mountain (a trigger); and the police. Slowing below
+  10 units a second within 15 units of police car 0, 5, 6 or 30 starts that car's five-second timer; getting
+  back above 10, or (checked when the car next slows) being out of range, stops it; at one second left the
+  mission is lost. A headless run with no input shows it: the car rolls down to police car 0, stops beside it
+  and fails 25 seconds in. The banner wording ("stopped by the police", "time expired") is the port's.
+- **Smoke.** `SRuleProperty("SMOK" == "ED")` on a police car is true once the player's smoke has blinded it;
+  the script then gives that car command 35 (drive to a point and hold). The port's own reaction and bonus
+  token still run as well.
+- **Range orders.** Henchman cars 28 and 29 get their chase command when the player comes within 30 units.
+- Rules for stages 1, 2, 3, 5 and 13 are never reached (no event enters those stages); the live arrest logic is
+  the any-stage rules with stage 18.
+- **Still not on the script:** the bridge jump and the whole extraction and airstrip sequence
+  (`EForceCarStop`, `EResetPlayerCarPos`, the camera events, the second countdown, `EPlayerWin`). The port's
+  own staging of those runs beside the script and the two are close in content but not in timing: the
+  script's version is stage 11 on timers 5 and 2 (12 s and 18 s), counting six deaths with counter 47. Not
+  played; checked by the idle run above, the five checkpoint starts and the other levels.
+
+### Enemies Vanquished: tunnel roof and street lights
+
+- **Tunnel roof.** The grey shape across the tunnel ceiling was the snow underlay (ground built from
+  collision triangles to fill seams in the snow) seen from underneath: over a tunnel the hill's collision
+  surface is lower than the drawn arch. The underlay now drops any fragment whose upward side faces away from
+  the eye. The roof articles themselves were complete. Seen fixed in a still inside the first tunnel; the
+  open road and Alpine Escape's forest look as before. The second tunnel was not looked at.
+- **Street lights.** An article made of several pieces (post, arm, broken stump) is placed by naming one piece
+  of its first bind table, and only that piece was drawn, which left lamp heads with no posts. For the snow
+  village (`PLSV*`) and highway light (`POHL*`) families every unflagged piece of the second bind table is now
+  drawn at its own transform: 41 street lights, 16 highway lights, 8 bins. Seen in a still of a highway light
+  by the tunnel mouth.
+- The same piece layout exists elsewhere and is still drawn one piece at a time: chairs, hydrants, umbrellas
+  and traffic lights in Paris; hangar lights, fish and sharks underwater; guard towers, flood lights and
+  freighters on the island. Not changed because none of it was looked at.
+

@@ -2,6 +2,7 @@
 
 #include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <map>
 
@@ -409,6 +410,24 @@ bool ScriptRuntime::test(ScriptRule& rule, Host& host) {
         const int event = p[0].as_int();
         return event >= 0 && std::size_t(event) < programmer_events_.size() && programmer_events_[std::size_t(event)];
     }
+    case 7: {                                                                   // SRuleRange (0x20a5f0)
+        // The whole units between the target and the player's vehicle, below the threshold (mode 0) or
+        // above it. A level test: it holds for as long as the distance does. Target kind 3 is not read.
+        const auto there = host.target_position(target_kind, target), here = host.target_position(0, -1);
+        if (!there || !here || target_kind == 3) return false;
+        const int range = int(length(*there - *here)), threshold = p[3].as_int();
+        return p[2].as_int() == 0 ? range < threshold : range > threshold;
+    }
+    case 8: {                                                                   // SRuleSpeed (0x20a788)
+        // Fires on the tick the target's whole speed passes the threshold: downwards (mode 0) or upwards.
+        const int speed = int(host.target_speed(target_kind, target)), threshold = p[3].as_int();
+        // The remembered speed starts at zero, so a vehicle standing still at the start does not count as
+        // having just slowed down.
+        const int before = int(rule.previous);
+        rule.previous = float(speed);
+        if (p[2].as_int() == 0) return speed < threshold && !(before < threshold);
+        return speed > threshold && !(before > threshold);
+    }
     case 9: {                                                                   // SRuleTimer (0x20a940)
         const int timer = p[0].as_int();
         if (timer < 0 || timer >= kTimers || !timers_[std::size_t(timer)].running) return false;
@@ -431,7 +450,7 @@ bool ScriptRuntime::test(ScriptRule& rule, Host& host) {
         default: return false;
         }
     }
-    // Not implemented yet: ammo, damage, PIP, range, speed, player dir. SRuleCollision (type 11, 0x20aec0)
+    // Not implemented yet: ammo, damage, PIP, player dir. SRuleCollision (type 11, 0x20aec0)
     // is `return 0` in the original.
     default: return false;
     }
