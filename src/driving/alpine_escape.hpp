@@ -72,6 +72,11 @@ public:
         int element = -1;      // AIEl record of a soldier the mission script controls
         bool dormant = false;  // waiting for the script's EActivateAIElement
         bool hold_fire = false;  // EAIElementFireOff
+        // A script sled (AIEl kind 1). `supersnow` is the two-seat model with a rear gunner; the gunner is
+        // not modelled yet. `role` picks which of the port's movement patterns it rides.
+        bool two_seat = false;
+        int role = 0;
+        float activated_at = -1;
         // A script soldier's record values (AIEl +0x68, +0x64, +0x74): chance in percent of an exactly aimed
         // shot, damage modifier in percent, and firing range.
         int accuracy = 0, damage_modifier = 0;

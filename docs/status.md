@@ -665,3 +665,27 @@ Inferred or missing:
   the splines `path_CollisionSnowMobile`, `path_CollisionCamera1/2` belong to it); enemy sleds are
   kind-1 AI elements of two models, `small_snowmobile` and `supersnow`, whose records differ in the
   words at +0x7C onward (1 against 2, the likely rider count).
+
+### Alpine Escape: enemy sleds from the script (uncommitted)
+
+- **Who and when.** On a fresh start the hand-placed sleds are gone. Every `small_snowmobile` /
+  `supersnow` AI element (kind 1) the script uses becomes a dormant sled: 0, 1, 2, 22, 25, 26, 36, 46, 47,
+  55, 57, 58, 59. `EActivateAIElement` wakes them, so the difficulty rules now pick the first wave: three
+  single-seat sleds on easy (0, 22, 46), two-seat `supersnow` in their place as it gets harder (55, 58,
+  57). Health is the record's +0x4C (800; 400 for the head-on rider) on the soldiers' scale.
+- **How they leave.** Sleds are offered to the triggers as AI vehicles (type `0x8`). Trigger 188 at the
+  drain grate (`0x042b`, no player bit) kills the whole first wave when one of them reaches it; 242, 251,
+  252, 272 and 273 are the same kind. `SRuleDeath` on element 1 (the head-on rider) now sees a real death.
+- **Where they ride is still the port's.** Each element is given one of the old lane/lead patterns along
+  the player's trail. The original's vehicle AI (`AICo` commands, wake distance, own routes) is not
+  decoded. The forest pair leave on routes of their own in the original; here they are retired when the
+  forest ends. Gun damage to the player is also the port's tuning: the sled records carry accuracy 0, and
+  the riders' records and the gun's rate of fire are not decoded.
+- **Not built:** the rear gunner of the two-seat sleds (they are flagged `two_seat` and drawn as
+  single-seat), shooting riders separately from the sled, riders recoiling, the van and car of the road
+  collision (elements 21 and 4), the helicopters as script elements (3, 29, 48).
+- **Bug fixed:** the sink for script sounds was cleared right after the trigger pass, so events fired
+  later in the tick (by shots, blasts and now enemy sleds) lost their sounds and their `EKillAIElement`
+  lines did nothing. The propane tank's three kills and its sound were among them.
+- **Balance note:** a headless run with no input now dies near x = 2150, because sleds live from their
+  wake to their retirement and nobody shoots them. A run holding fire completes. Not played.

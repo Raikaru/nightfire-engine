@@ -24,6 +24,7 @@ constexpr float kAimRange = 120.0f;
 constexpr float kGateCloseSeconds = 12.0f;
 constexpr float kBlastTriggerRadius = 1.0f;
 constexpr float kGateRocketSeconds = 2.0f;
+constexpr int kRidePursuit = 0, kRideOncoming = 1, kRideChalet = 2;
 constexpr std::size_t kGrateShotTrigger = 123;
 constexpr std::size_t kPropaneTankInstance = 3387;
 constexpr Vec3 kPropaneTank{204.6f, 11.4f, -430.6f};
@@ -221,17 +222,19 @@ AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const Mi
     // course. Checkpoint starts cannot restore the script's state yet and keep the staged waves.
     const bool scripted = checkpoint == DrivingCheckpoint::Garage;
     if (scripted) guards_.clear();
-    // The pursuit sleds enter from different sides of the trail and trade
-    // positions as the player reaches the culvert.
-    guards_.push_back({.health=60, .sled=true, .lane=-3.1f, .lead=12.0f});
-    guards_.push_back({.health=60, .sled=true, .lane=3.9f, .lead=27.0f});
-    guards_.push_back({.health=60, .sled=true, .lane=1.3f, .lead=-14.0f});
-    oncoming_rider_ = guards_.size();
-    guards_.push_back({.health=60, .sled=true, .lane=-0.8f});
-    guards_.push_back({.health=60, .sled=true, .lane=-4.4f, .lead=14.0f, .forest=true});
-    guards_.push_back({.health=48, .sled=true, .lane=4.1f, .lead=-4.0f, .forest=true});
-    chalet_pursuer_ = guards_.size();
-    guards_.push_back({.health=60, .sled=true, .lane=0.45f, .lead=-11.5f});
+    if (!scripted) {
+        // The pursuit sleds enter from different sides of the trail and trade
+        // positions as the player reaches the culvert.
+        guards_.push_back({.health=60, .sled=true, .lane=-3.1f, .lead=12.0f});
+        guards_.push_back({.health=60, .sled=true, .lane=3.9f, .lead=27.0f});
+        guards_.push_back({.health=60, .sled=true, .lane=1.3f, .lead=-14.0f});
+        oncoming_rider_ = guards_.size();
+        guards_.push_back({.health=60, .sled=true, .lane=-0.8f});
+        guards_.push_back({.health=60, .sled=true, .lane=-4.4f, .lead=14.0f, .forest=true});
+        guards_.push_back({.health=48, .sled=true, .lane=4.1f, .lead=-4.0f, .forest=true});
+        chalet_pursuer_ = guards_.size();
+        guards_.push_back({.health=60, .sled=true, .lane=0.45f, .lead=-11.5f});
+    }
     // The stock gunner camera starts looking out the rear shutter while
     // the sled points the other way, toward the escape route.
     yaw_ = std::numbers::pi_v<float>;
@@ -260,9 +263,40 @@ AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const Mi
         for (const CarpEntry* entry : carp.find("AIEl")) {
             const Bytes bytes = carp.payload(*entry, entry->size);
             for (std::size_t k = 0; k + 256 <= bytes.size(); k += 256, ++element) {
-                if (load<std::uint32_t>(bytes, k + 0x44) != 0) continue;
                 const Vec3 position{load<float>(bytes, k + 0x30), load<float>(bytes, k + 0x34),
                                     load<float>(bytes, k + 0x38)};
+                if (load<std::uint32_t>(bytes, k + 0x44) == 1) {
+                    // The enemy sleds. Which of them the script wakes depends on the difficulty: the
+                    // first wave is three single-seat sleds on easy and two-seaters as it gets harder.
+                    // Where each rides is still the port's pattern, chosen here by element; the
+                    // original's vehicle AI (AICo commands, wake distance) is not decoded.
+                    struct Ride { int element, role; float lane, lead; };
+                    constexpr Ride rides[] = {
+                        {0, kRidePursuit, -3.1f, 12.0f}, {55, kRidePursuit, -3.1f, 12.0f},
+                        {22, kRidePursuit, 3.9f, 27.0f}, {58, kRidePursuit, 3.9f, 27.0f},
+                        {46, kRidePursuit, 1.3f, -14.0f}, {57, kRidePursuit, 1.3f, -14.0f},
+                        {1, kRideOncoming, -0.8f, 0.0f},
+                        {25, kRidePursuit, -4.4f, 14.0f}, {26, kRidePursuit, 4.1f, -4.0f},
+                        {59, kRidePursuit, 4.1f, -4.0f},
+                        {2, kRideChalet, 0.45f, -11.5f},
+                        {47, kRidePursuit, -2.2f, -12.0f}, {36, kRidePursuit, 2.4f, -9.0f},
+                    };
+                    const auto ride = std::ranges::find(rides, element, &Ride::element);
+                    if (ride == std::end(rides)) continue;
+                    if (ride->role == kRideOncoming) oncoming_rider_ = guards_.size();
+                    if (ride->role == kRideChalet) chalet_pursuer_ = guards_.size();
+                    const std::string_view model = load_cstr(bytes.subspan(k, 256), 0x54);
+                    guards_.push_back({.position = position, .health = load<float>(bytes, k + 0x4C) * kSoldierHealthScale,
+                                       .sled = true, .lane = ride->lane, .lead = ride->lead,
+                                       .forest = element == 25 || element == 26 || element == 59,
+                                       .element = element, .dormant = true,
+                                       .accuracy = int(load<std::int32_t>(bytes, k + 0x68)),
+                                       .damage_modifier = int(load<std::int32_t>(bytes, k + 0x64)),
+                                       .range = kSoldierRange, .two_seat = model == "supersnow",
+                                       .role = ride->role});
+                    continue;
+                }
+                if (load<std::uint32_t>(bytes, k + 0x44) != 0) continue;
                 // Health is the float at +0x4C (75, 150 or 300 here). The port's gun does 12 a hit where the
                 // snowmobile gun's table entry reads 30, so health is scaled by the same 12 / 30.
                 const auto range_class = load<std::uint32_t>(bytes, k + 0x74);
@@ -352,9 +386,12 @@ void AlpineEscape::event(const ScriptEvent& event, bool) {
         if (!guard) return;
         if (name == "EActivateAIElement") {
             if (guard->dormant) guard->fire_at = clock_ + 1.2f;
+            if (guard->dormant) guard->activated_at = clock_;
             guard->dormant = false;
         } else if (name == "EDeactivateAIElement") {
             guard->dormant = true;
+        } else if (guard->dormant) {
+            guard->health = 0;   // killed before it ever appeared: nothing to see or hear
         } else if (script_sounds_) {
             damage_guard(*guard, guard->health, {}, *script_sounds_);
         }
@@ -1177,6 +1214,20 @@ float AlpineEscape::tick_guards(const DriveSession& session, std::vector<SoundEv
             continue;
         }
         if (clock_ < g.appears_at) continue;
+        if (g.sled && g.element >= 0 && g.active && script_) {
+            // Enemy vehicles fire the script's AI-vehicle triggers (type 0x8), which is how the script
+            // retires them: the first wave is killed when one of them reaches the drain grate.
+            ScriptToucher sled;
+            sled.pos = g.position;
+            sled.forward = direction(g.yaw, 0);
+            sled.velocity = sled.forward * 10.0f;
+            sled.radius = kSledTriggerRadius;
+            sled.right = unit(cross(kUp, sled.forward));
+            sled.up = cross(sled.forward, sled.right);
+            sled.half = kSledTriggerHalf;
+            script_->touch(sled, ScriptRuntime::kToucherAi, *this);
+            if (g.health <= 0) continue;
+        }
         if (g.sled) {
             const bool was_active = g.active;
             if (i == chalet_pursuer_) {
@@ -1198,13 +1249,24 @@ float AlpineEscape::tick_guards(const DriveSession& session, std::vector<SoundEv
                 continue;
             }
             const bool oncoming = i == oncoming_rider_;
-            g.active = oncoming ? stage_ == Stage::HeadOn
+            // A script sled rides from the moment the script wakes it until the script or the player kills it.
+            // The forest pair leave on routes of their own in the original and are killed by triggers out
+            // there (251, 252). They ride the player's trail here, so they are retired when the forest ends.
+            if (g.element >= 0 && g.forest && stage_ != Stage::ForestRun && stage_ != Stage::HeadOn &&
+                stage_ != Stage::Pursuit) {
+                g.dormant = true;
+                g.active = false;
+                continue;
+            }
+            g.active = g.element >= 0 ? true
+                : oncoming ? stage_ == Stage::HeadOn
                 : g.forest ? stage_ == Stage::ForestRun && session.player_position()[0] > 1215.0f
                 : stage_ == Stage::Pursuit && !grate_broken_;
             if (!g.active) continue;
             if (oncoming) {
                 // A separate opposing line keeps the two sleds clear when they pass.
-                const float gap = 36.0f - 16.0f * stage_time_;
+                const float approach = g.element >= 0 ? clock_ - g.activated_at : stage_time_;
+                const float gap = 36.0f - 16.0f * approach;
                 place_sled(g, session, chase_distance_ + gap,
                            g.lane - 2.8f * std::clamp(stage_time_ - 0.9f, 0.0f, 1.0f), true, was_active);
             } else {
@@ -1212,7 +1274,10 @@ float AlpineEscape::tick_guards(const DriveSession& session, std::vector<SoundEv
                 const float lead = g.lead + std::sin(wave) * (g.forest ? 9.0f : 13.0f);
                 place_sled(g, session, chase_distance_ + lead, g.lane + std::cos(wave) * 1.3f, false, was_active);
                 const float distance = length(session.player_position() - g.position);
-                if (clock_ >= g.fire_at && distance < 38.0f && visible(session, aim_point(g))) {
+                // What a sled's gun does to the player is the port's tuning. The sled records carry no
+                // accuracy (0); the riders' own records and the gun's rate of fire are not decoded.
+                if (g.hold_fire) {
+                } else if (clock_ >= g.fire_at && distance < 38.0f && visible(session, aim_point(g))) {
                     g.fire_at = clock_ + 1.45f;
                     sounds.push_back({"SFX_par_hmachgun1", g.position, 0.43f});
                     damage += g.forest ? 0.55f : distance < 16.0f ? 1.6f : 0.6f;
@@ -1426,7 +1491,6 @@ float AlpineEscape::tick(const PadState& pad, DriveSession& session, std::vector
             explode(kGateCenter, 1.0f, 6.6f, "SFX_sno_LrgExp", session, sounds);
             script_->call_stage(16, *this);
         }
-        script_sounds_ = nullptr;
     }
     advance_driver(session);
     update_helicopter();
@@ -1525,6 +1589,9 @@ float AlpineEscape::tick(const PadState& pad, DriveSession& session, std::vector
         grenade_ammo_ = 3;
         sounds.push_back({"SFX_PowerupWeap", session.player_position(), 0.85f});
     }
+    // Shots, blasts and enemy vehicles fire script events for the rest of the tick too, so the sink for
+    // their sounds stays set until here.
+    script_sounds_ = nullptr;
     return damage - absorbed;
 }
 
