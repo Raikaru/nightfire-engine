@@ -11,6 +11,7 @@
 
 #include "assets/big_archive.hpp"
 #include "assets/carp_file.hpp"
+#include "driving/ai_records.hpp"
 #include "driving/attributes.hpp"
 #include "driving/camera_ini.hpp"
 #include "driving/driving_level.hpp"
@@ -254,6 +255,43 @@ int dump_driving_script(const std::filesystem::path& gamedir, const std::string&
     }
     std::printf("\n");
     (void)u16;
+    return 0;
+}
+
+int dump_driving_ai(const std::filesystem::path& gamedir, const std::string& level) {
+    const driving::LevelDesc* desc = nullptr;
+    for (const auto& l : driving::driving_levels())
+        if (l.name == level) desc = &l;
+    if (!desc) {
+        std::fprintf(stderr, "unknown driving level '%s'\n", level.c_str());
+        return 1;
+    }
+    driving::DrivingLevel loaded(gamedir, *desc);
+    const driving::AiRecords ai = driving::AiRecords::load(loaded.carp());
+    for (std::size_t i = 0; i < ai.splines.size(); ++i) std::printf("spline %2zu %s\n", i, ai.splines[i].c_str());
+    for (std::size_t i = 0; i < ai.elements.size(); ++i) {
+        const auto& e = ai.elements[i];
+        std::printf("element %2zu kind %d flags %02x diff %d hp %g at (%.1f, %.1f, %.1f) default %d", i, e.kind, e.flags,
+                    e.difficulty_filter, e.health, e.position[0], e.position[1], e.position[2], e.default_command);
+        if (e.kind == 1) {
+            std::printf(" %s%s", e.model.c_str(), e.helicopter ? " (helicopter)" : "");
+            for (const auto& c : e.crew)
+                std::printf(" [seat %d model %d weapon %d dmg %d acc %d hp %g range %d]", c.seat, c.model, c.weapon,
+                            c.damage_modifier, c.accuracy, c.health, c.range_class);
+        } else {
+            std::printf(" soldier kind %d char %d weapon %d dmg %d acc %d entry %d range %d", e.soldier_kind, e.character,
+                        e.weapon, e.damage_modifier, e.accuracy, e.entry, e.range_class);
+        }
+        std::printf("\n");
+    }
+    for (std::size_t i = 0; i < ai.commands.size(); ++i) {
+        const auto& c = ai.commands[i];
+        std::printf("command %2zu nav %d attack %d target %d (%.1f, %.1f, %.1f) min %g height %g scaler %g limit %g rof %g "
+                    "count %g start %g route %d spline %d%s%s%s%s acc %d dmg %d\n", i, c.navigate, c.attack, c.target_mode,
+                    c.target[0], c.target[1], c.target[2], c.min_distance, c.height, c.speed_scaler, c.speed_limit,
+                    c.rate_of_fire, c.count, c.start_speed, c.route, c.spline, c.teleport ? " teleport" : "",
+                    c.guns ? " guns" : "", c.rockets ? " rockets" : "", c.missiles ? " missiles" : "", c.accuracy, c.damage);
+    }
     return 0;
 }
 

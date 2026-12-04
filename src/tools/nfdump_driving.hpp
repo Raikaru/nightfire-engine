@@ -26,4 +26,7 @@ int run_driving_script(const std::filesystem::path& gamedir, const std::string& 
 // markers of its attribute file. `car` is the model's file stem (supersnow, small_snowmobile, ...).
 int dump_driving_vehicle(const std::filesystem::path& gamedir, const std::string& level, const std::string& car);
 
+// Prints a driving track's AI records as decoded by driving/ai_records: splines, elements and commands.
+int dump_driving_ai(const std::filesystem::path& gamedir, const std::string& level);
+
 }  // namespace nf

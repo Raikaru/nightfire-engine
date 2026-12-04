@@ -264,7 +264,7 @@ int cmd_validate(GameFiles& gf) {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s <gamedir> files|maps|placements|validate|collision|chars|sounds|sp|script|nav|ssh|arena|weapons|diff-acc|diff-refind|diff-combat|diff-mpweap|coder-spawn|drive-script <level>|drive-run <level> <trigger> [seconds]|drive-vehicle <level> <car>\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <gamedir> files|maps|placements|validate|collision|chars|sounds|sp|script|nav|ssh|arena|weapons|diff-acc|diff-refind|diff-combat|diff-mpweap|coder-spawn|drive-script <level>|drive-run <level> <trigger> [seconds]|drive-vehicle <level> <car>|drive-ai <level>\n", argv[0]);
         return 2;
     }
     try {
@@ -299,6 +299,7 @@ int main(int argc, char** argv) {
         }
         if (cmd == "collision") return validate_game(gf, argv[1]) == 0 ? 0 : 1;
         if (cmd == "drive-script") return dump_driving_script(argv[1], argc > 3 ? argv[3] : "alps");
+        if (cmd == "drive-ai") return dump_driving_ai(argv[1], argc > 3 ? argv[3] : "alps");
         if (cmd == "drive-vehicle") return dump_driving_vehicle(argv[1], argc > 3 ? argv[3] : "alps", argc > 4 ? argv[4] : "supersnow");
         if (cmd == "drive-run")
             return run_driving_script(argv[1], argc > 3 ? argv[3] : "alps", argc > 4 ? std::atoi(argv[4]) : -1,

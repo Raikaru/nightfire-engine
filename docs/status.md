@@ -1010,3 +1010,32 @@ helicopters").
 - Not heard: headless runs open no audio device, so this is checked by trace of the events and by the names
   being present in the archives, not by ear.
 
+### Generic script host, first step: decoded AI records and a shared scene class
+
+Goal: another driving mission should run on the script without a hand-built host. Two pieces are out of
+`AlpineEscape` and mission-neutral.
+
+- **`src/driving/ai_records.*`** decodes a track's `AIEl`, `AICo` and `AISp` records once: elements (kind,
+  flags, health, model, helicopter flag, crew, default command), commands (target, navigate / attack / target
+  modes, route, spline, speeds, rate of fire, rocket count, teleport, gun flags, accuracy, damage) and spline
+  names. `nfdump <gamedir> drive-ai <level>` prints them. It reads the other missions too: alps2 has 33
+  elements, 37 commands, 7 splines; paris 25 / 61 / 19; underwater 45 / 68 / 38.
+- **`src/driving/script_scene.*`** (`ScriptScene`) owns what is the same in every mission: vehicles the
+  script moves along splines (chosen from the records: any vehicle element whose default command is navigate
+  5), path stepping and the path events, the player's own vehicle on a spline (`EControlToSpline` /
+  `EEndControlToSpline`, with the teleport of an `EAICommand` addressed to the player kept for the mission),
+  the camera spline queue with latencies, helicopter orders and rockets, and the audio streams with prebuffer
+  and release. The mission hands it each script event and a tick, and decides what an explosion does.
+- **Gone from Alpine Escape:** the typed-in table of 14 sled commands, the 19 helicopter orders, the list of
+  which element rides which spline, and each sled's default command number. All now come from the records.
+- **Checked:** easy and hard hold-fire runs end at the same place with the same rounds left as before the
+  change; three road-collision stills look the same (not byte-identical); six checkpoints, alps2, paris and
+  underwater exit 0.
+- **Still mission-specific in `AlpineEscape`:** the bridge, chalet and cave scenes run on the port's own
+  stages and timings although the script has `EControlToSpline` / `EEndControlToSpline` for all three (the
+  scene class already records them); the enemy sleds' lane / role table and their route driving; soldiers on
+  foot; the garage, gate, tokens and trail follower; the rocket at the bridge (command 9). Only the road
+  collision takes the player's pose and camera from the scene class.
+- Next: move the bridge, chalet and cave onto the recorded player path and camera queue, then lift sleds and
+  soldiers into shared classes, then stand up alps2 on `ScriptRuntime` + `ScriptScene`.
+

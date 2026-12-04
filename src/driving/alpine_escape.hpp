@@ -3,6 +3,7 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -11,7 +12,9 @@
 #include "driving/car_weapons.hpp"
 #include "driving/drive_session.hpp"
 #include "driving/mission_data.hpp"
+#include "driving/ai_records.hpp"
 #include "driving/scene_path.hpp"
+#include "driving/script_scene.hpp"
 #include "driving/script_runtime.hpp"
 
 namespace nf::driving {
@@ -145,24 +148,12 @@ public:
         float reacted_at = -1;
     };
     const auto& chalet_guests() const { return chalet_guests_; }
-    // A vehicle the script moves along authored splines (AI navigate mode 5): the van and the 4x4 of the
-    // road collision and the two helicopters. `pose` is the spline's own key pose at `time` (path units, 30
-    // a second at throttle 1); its first column is the way the vehicle faces.
-    struct SceneActor {
-        int element = -1;
-        std::string_view model;
-        bool helicopter = false;
-        bool active = false, wrecked = false;
-        int spline = -1, next = -1, command = -1;
-        float time = 0, throttle = 1, desired = 1, accel = 1;
-        int delay = 0;
-        Mat4 pose = identity();
-        std::optional<Vec3> goal;      // a point to fly to once ordered off its spline
-        int rockets = 0;               // rockets still to fire at `aim` (below zero: no limit)
-        float rate = 0.5f, cooldown = 0, ordered_at = -1;
-        Vec3 aim{};
-    };
-    const std::vector<SceneActor>& scene_actors() const { return scene_actors_; }
+    // The vehicles the script moves along authored splines: the van and the 4x4 of the road collision and
+    // the two helicopters (see ScriptScene). Empty without the script.
+    using SceneActor = ScriptScene::Actor;
+    std::span<const SceneActor> scene_actors() const {
+        return scene_ ? std::span<const SceneActor>(scene_->actors()) : std::span<const SceneActor>();
+    }
     // The road collision as the script stages it: seconds since the sled was put on its spline, or below
     // zero outside the scene.
     bool road_scene() const { return stage_ == Stage::RoadCut && road_scripted_; }
@@ -371,17 +362,8 @@ private:
     float puppet_damage_ = 0;
     std::vector<Vec3> puppet_shots_;   // where soldiers fired from since the last tick, for the sound
     std::optional<Mat4> helicopter_;
-    std::vector<SceneActor> scene_actors_;
-    std::optional<SoundEvent> held_stream_;   // a prebuffered stream waiting for EReleaseStream
-    std::vector<std::optional<ScenePath>> splines_;   // by AISp index; empty when the track has no such path
-    struct Rocket {
-        Vec3 from, to;
-        float fired_at, lands_at;
-    };
-    std::vector<Rocket> rockets_;
+    std::unique_ptr<ScriptScene> scene_;   // with the script: its spline vehicles, cameras, streams and records
     bool road_scripted_ = false, road_released_ = false, road_release_pending_ = false;
-    SceneActor* scene_actor(int element);
-    int spline_index(std::string_view name) const;
     float tick_scene_actors(const DriveSession& session, std::vector<SoundEvent>& sounds);
     float bridge_destroyed_at_ = -1;
     float helicopter_attack_at_ = 0;
