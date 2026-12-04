@@ -818,3 +818,33 @@ The decode is kept in `docs/driving-effects.md`. Built from it:
 - Other missions fall back to the old procedural burst when their archive lacks the atlas.
 - Checked in screenshots: the garage explosion is a fireball with the debris flying through it, and the
   flash is a starburst. A tracer was confirmed created but not picked out in a still. Not played.
+
+### Alpine Escape: the whole track read from the right packets (uncommitted)
+
+- **Root cause.** In `snow1a_mis3` a primitive's geometry is the packet its setup CALLs, the one stored
+  before it (as in the tracks with authored draw lists). The port read the packet after it, so every
+  model drew its neighbour's geometry; most of this track's special cases were patches for that. The
+  linked reading is now used for the whole track (`all_linked` in `build_track_scene`, chosen by the
+  presence of `sky01_G`), and the terrain reassignment block, the chalet `floor_packets` table and the
+  `CHAL_Door3Ext`, `bomb` and `DrainPipe` borrowings are skipped under it.
+- **What changed on screen** (screenshots, old against new): the chalet gains its balcony balustrade,
+  stained-glass windows and terrace lattice; the castle's white slabs become stone walls; bare trees, a
+  door awning and a shed door appear; the garage shutters are complete (the missing slat was this).
+- **Bomb display.** With the right packets, part 8 is the case and parts 9, 11, 13, 14 the quads for 03,
+  02, 01, 00; the old numbers (8, 13, 12, 10) were the same quads one packet late.
+- **Other tracks are unchanged** (paris, alps2, underwater, jungle1 to 3 and race render byte-identical
+  with and without the change). underwater, the jungle tracks and race still use the old reading and may
+  have the same fault; each needs the same check before switching.
+- Still in place and now suspect: the bounds checks that reject "neighbouring" packets, and any other
+  per-article exception in `build_track_scene` written against the shifted geometry.
+
+### Alpine Escape: fences that smash (uncommitted)
+
+- The road fences the sled breaks (`fence_00_Smack`, `fence_00_l_Smack`, `fence_05_l_Smack`) are scripted
+  props now. The script wakes each (`EWakeupSmackable`) and smashes it with `EPlaySystemAnim` type 4 from
+  a trigger the sled crosses: five on the port's route (instances 3660, 3663, 3582, 3585, 3587).
+- On a smash the intact piece goes and the broken pieces appear. Type 4 hands them to the original's
+  physics, which is not decoded; here they are tossed along the sled's travel and come to rest (the
+  renderer's `prop_push` branch). Other smackables (crates, barrels, lights, the wider fence set) are
+  still static.
+- Checked in a screenshot of the first fence (rails thrown aside during the road cut). Not played.

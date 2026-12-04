@@ -1815,8 +1815,27 @@ struct DriveSessionApp::Impl {
                 const auto& a = piece.frames[first];
                 const auto& b = piece.frames[next];
                 const float t = f - float(first);
-                renderer->draw(handles[k], vp, mul(piece.placement, quat_trans_to_mat(
-                    slerp(a.rotation, b.rotation, t), a.position + (b.position - a.position) * t)));
+                Mat4 pose = mul(piece.placement, quat_trans_to_mat(
+                    slerp(a.rotation, b.rotation, t), a.position + (b.position - a.position) * t));
+                if (const Vec3 push = alpine ? alpine->prop_push(instance) : Vec3{};
+                    frame >= 0 && piece.frames.size() == 1 && dot(push, push) > 0.01f) {
+                    // A smashed fence: the original's physics throws the pieces. This is a plain toss along
+                    // the sled's travel, spread by piece, falling until it has dropped half a metre.
+                    const float seconds = frame / 15.0f;
+                    const float spread = float((k * 37 + instance * 11) % 9) / 4.0f - 1.0f;
+                    const Vec3 side = cross(Vec3{0, 1, 0}, push);
+                    const Vec3 velocity = push * (0.45f + 0.08f * float(k % 4)) + side * (0.22f * spread) +
+                                          Vec3{0, 2.6f + 0.5f * float(k % 3), 0};
+                    Vec3 offset = velocity * seconds + Vec3{0, -4.9f * seconds * seconds, 0};
+                    if (offset[1] < -0.5f) {
+                        const float land = (velocity[1] + std::sqrt(velocity[1] * velocity[1] + 9.8f)) / 9.8f;
+                        offset = velocity * land + Vec3{0, -4.9f * land * land, 0};
+                    }
+                    pose[12] += offset[0];
+                    pose[13] += offset[1];
+                    pose[14] += offset[2];
+                }
+                renderer->draw(handles[k], vp, pose);
             }
         }
         // The shutters are blended (their material is "texalpha=deepA") and write no depth, so they go after

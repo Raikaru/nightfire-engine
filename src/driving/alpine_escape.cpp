@@ -578,6 +578,9 @@ void AlpineEscape::event(const ScriptEvent& event, bool) {
             blasts_.push_back({kPropaneTank, 1.6f});
             if (script_sounds_) script_sounds_->push_back({"SFX_sno_LrgExp", kPropaneTank, 1.0f});
         }
+        // Type 4 is a smack: the original hands the pieces to its physics. Here they are thrown along the
+        // sled's travel (see the renderer), so the push is remembered.
+        if (event.args.size() > 1 && event.args[1].as_int() == 4) prop_push_.try_emplace(instance, player_velocity_);
         prop_played_at_.try_emplace(instance, clock_);
         if (instance == kHillShackInstance) token_revealed_ = true;
         const auto it = std::ranges::find(kShutters, instance);
@@ -1701,6 +1704,7 @@ float AlpineEscape::tick(const PadState& pad, DriveSession& session, std::vector
         ScriptToucher sled;
         sled.pos = session.player_position();
         sled.velocity = forward * speed_;
+        player_velocity_ = sled.velocity;
         sled.radius = kSledTriggerRadius;
         sled.forward = forward;
         sled.right = unit(cross(kUp, forward));

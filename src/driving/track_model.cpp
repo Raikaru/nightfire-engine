@@ -27,7 +27,9 @@ float f32(Bytes b, std::size_t off) { return load<float>(b, off); }
 // Props whose pieces the mission script animates with EPlaySystemAnim.
 bool is_scripted_prop(std::string_view name) {
     return name == "LookOutTowerExplosion" || name == "ammo_shack" || name == "PTank" ||
-           name == "falling_gondola" || name == "castlegate_button" || name == "CastleShed";
+           name == "falling_gondola" || name == "castlegate_button" || name == "CastleShed" ||
+           // Road fences the sled can smash through (EWakeupSmackable, then EPlaySystemAnim type 4).
+           name == "fence_00_Smack" || name == "fence_00_l_Smack" || name == "fence_05_l_Smack";
 }
 
 struct Article {
@@ -445,9 +447,16 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
     if (!inst_table) throw FormatError("track world group has no instance table");
     const Bytes inst = carp.payload(*inst_table);
 
-    const Decoder dec{elf, state_of, kTrackUvScale, draw_lists == TrackDrawLists::LinkedDescriptors};
+    // In the snow track a primitive's geometry is the packet its setup CALLs, the one stored before it, as
+    // in the tracks with authored draw lists. Reading the packet after it shifted every model's geometry by
+    // one packet, which the terrain reassignment, the chalet floor table and the door, bomb and drain-pipe
+    // borrowings below then patched; those are skipped here. Other tracks keep the old reading until each
+    // has been checked.
+    const bool all_linked = draw_lists == TrackDrawLists::PrimitiveNames &&
+                            extras && article_by_name.contains("sky01_G");
+    const Decoder dec{elf, state_of, kTrackUvScale, draw_lists == TrackDrawLists::LinkedDescriptors || all_linked};
     const Decoder linked{elf, state_of, kTrackUvScale, true};
-    if (extras && !authored_draw_lists) {
+    if (extras && !authored_draw_lists && !all_linked) {
         // A terrain model's first geometry packet can carry the preceding
         // model's GeoPrim name. Use the order in the ELF and the two CARP
         // bounds to recover it before instancing the meshes.
@@ -551,6 +560,7 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
             {"CHAL_WallTall_fix", "CHAL_FloorTOP"},
         };
         for (const auto& [from, to] : floor_packets) {
+            if (all_linked) break;
             const auto source = article_by_name.find(from), target = article_by_name.find(to);
             if (source == article_by_name.end() || target == article_by_name.end()) continue;
             const Article& floor = articles[target->second];
@@ -673,7 +683,7 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                     pm.chains.push_back(std::move(inline_packet));
             }
         }
-        if (extras && a.name == "CHAL_Door3Ext") {
+        if (extras && !all_linked && a.name == "CHAL_Door3Ext") {
             // The packed door panel travels with the preceding roof list.
             const auto shared = model_chains.find("__Model:::CHAL_RoofCeiling::{as  0000}::Model[0].00");
             if (shared != model_chains.end())
@@ -684,7 +694,7 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                     pm.chains.push_back(std::move(panel));
                 }
         }
-        if (extras && !detached.empty() && a.name == "bomb" && part == 8) {
+        if (extras && !all_linked && !detached.empty() && a.name == "bomb" && part == 8) {
             // One charge/case packet was exported under the preceding
             // treeline model's name. Its positions fit the bomb's bounds.
             const auto shared = model_chains.find("__Model:::treelinexquadsmall::{as  0000}::Model[0].00");
@@ -836,11 +846,13 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
         const bool crane_ramp = extras && article.name == "crane_ramp";
         const int chalet_rail = !extras || detached.empty() ? -1
             : article.name == "CHAL_LoftRail_Smash" ? 0 : article.name == "CHAL_Balc_Smash" ? 1 : -1;
-        constexpr int bomb_digits[] = {13, 12, 10};
+        // The bomb's display: part 8 is the case and parts 9, 11, 13 and 14 are the quads for 03, 02, 01
+        // and 00. (Read one packet late, as this track used to be, the same quads sat under 8, 10, 12, 13.)
+        const std::array<int, 3> bomb_digits = all_linked ? std::array{14, 13, 11} : std::array{13, 12, 10};
+        const int bomb_first_digit = all_linked ? 9 : 8;
         if (bomb) {
-            // The placed reference is just one digit. Part 8 contains the
-            // case and the initial clock quad, with its own atlas coordinates.
             wanted.emplace_back(8, identity());
+            if (all_linked) wanted.emplace_back(9, identity());
             for (int digit_part : bomb_digits) wanted.emplace_back(digit_part, identity());
         } else if (scripted_prop && !article.animated_parts.empty()) {
             // Every piece of the placed variant's bind table. Byte +12 bit 0 marks a piece that is hidden
@@ -1006,7 +1018,7 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
         const bool chalet_facade = article.name == "CHAL_WallDoorExt";
         // The exporter put the masonry packets in DrainPipe's render list.
         // The wall placement still owns their bounds and world transform.
-        const auto drain_pipe = extras && article.name == "NewDrainPipe_Wall" ? article_by_name.find("DrainPipe")
+        const auto drain_pipe = extras && !all_linked && article.name == "NewDrainPipe_Wall" ? article_by_name.find("DrainPipe")
                                                                              : article_by_name.end();
         for (const auto& [wanted_part, local] : wanted) {
             const auto digit = bomb ? std::ranges::find(bomb_digits, wanted_part) : std::end(bomb_digits);
@@ -1067,7 +1079,7 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                     (check_bounds && !wood_fence && !chain_fits_article(cd, article) &&
                      !(chalet_facade && chain_fits_article(cd, article, true)))) continue;
                 any = true;
-                const bool first_digit = bomb && wanted_part == 8 && cd.vertices.size() == 4;
+                const bool first_digit = bomb && wanted_part == bomb_first_digit && cd.vertices.size() == 4;
                 const int clock_frame = first_digit ? 3 : clock_digit;
                 const std::string shape = first_digit ? "bmbn" : cd.shape;
                 SceneMesh& draw = clock_frame >= 0 ? extras->bomb_digits[clock_frame] : part_destination;

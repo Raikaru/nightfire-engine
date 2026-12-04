@@ -138,6 +138,11 @@ public:
     float exit_door_lift() const { return exit_door_lift_; }
     // Frame of a scripted prop's animation (EPlaySystemAnim on `instance`), or -1 before it plays.
     float prop_frame(std::size_t instance) const;
+    // The sled's velocity when it smashed through a prop (EPlaySystemAnim type 4), or zero.
+    Vec3 prop_push(std::size_t instance) const {
+        const auto push = prop_push_.find(instance);
+        return push == prop_push_.end() ? Vec3{} : push->second;
+    }
     // Frame of garage shutter `kShutters[shutter]` on its roll-up animation; 0 is closed.
     float shutter_frame(std::size_t shutter) const;
     // True while the opening is run by the disc's mission script (a fresh start from the garage).
@@ -330,7 +335,9 @@ private:
     bool gate_destroyed_ = false, grenade_selected_ = false, switch_was_down_ = false;
     bool collected_grenades_ = false;
     float gate_closure_ = 0;
-    std::map<std::size_t, float> prop_played_at_;   // EPlaySystemAnim by instance
+    std::map<std::size_t, float> prop_played_at_;
+    std::map<std::size_t, Vec3> prop_push_;
+    Vec3 player_velocity_{};   // EPlaySystemAnim by instance
     float gate_closing_since_ = -1;   // EPathChangeThrottleStatic on the gate leaves
     float gate_rocket_at_ = -1;       // the helicopter's rocket reaches the gate (EAICommand 49)
     bool bomb_cut_ = false;
