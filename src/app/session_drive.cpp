@@ -238,8 +238,9 @@ struct DriveSessionApp::Impl {
     std::unique_ptr<driving_app::SnowTracks> snow_tracks;
     std::unique_ptr<driving_app::SnowTrackRenderer> snow_track_renderer;
     SDL_Gamepad* gamepad = nullptr;
-    std::array<driving_app::SceneRenderer::Handle, 6> garage_doors{};
-    driving_app::SceneRenderer::Handle garage_intact{}, garage_wreck{}, garage_bomb{}, hill_token{}, hill_shack{};
+    std::array<std::vector<driving_app::SceneRenderer::Handle>, 6> garage_doors;
+    driving_app::SceneRenderer::Handle garage_intact{}, garage_wreck{}, garage_bomb{}, hill_token{};
+    std::map<std::size_t, std::vector<driving_app::SceneRenderer::Handle>> scripted_props;
     std::vector<driving_app::SceneRenderer::Handle> barrel_handles, garage_fragments;
     std::array<driving_app::SceneRenderer::Handle, 4> bomb_digits{};
     std::array<driving_app::SceneRenderer::Handle, 2> castle_gate{};
@@ -320,7 +321,6 @@ struct DriveSessionApp::Impl {
             {Alpine::kWreckGarageInstance, {}},
             {Alpine::kBombInstance, {}},
             {Alpine::kHillTokenInstance, {}},
-            {Alpine::kHillShackInstance, {}},
             {Alpine::kBridgeInstance, {}},
             {Alpine::kRavineArmorInstance, {}},
             {Alpine::kChaletDoorInstance, {}},
@@ -438,7 +438,10 @@ struct DriveSessionApp::Impl {
             auto upload = [&](std::size_t instance) {
                 return renderer->upload(std::ranges::find(props, instance, &driving_app::DetachedTrackMesh::instance)->mesh);
             };
-            for (std::size_t i = 0; i < std::size(shutters); ++i) garage_doors[i] = upload(shutters[i]);
+            for (std::size_t i = 0; i < std::size(shutters); ++i)
+                if (const auto slats = level->render_extras().shutters.find(shutters[i]);
+                    slats != level->render_extras().shutters.end())
+                    for (const auto& slat : slats->second) garage_doors[i].push_back(renderer->upload(slat.mesh));
             drain_grate = upload(Alpine::kGrateInstance);
             castle_gate[0] = upload(Alpine::kGateLeaves[0]);
             castle_gate[1] = upload(Alpine::kGateLeaves[1]);
@@ -450,7 +453,6 @@ struct DriveSessionApp::Impl {
             for (std::size_t i = 0; i < bomb_digits.size(); ++i)
                 bomb_digits[i] = renderer->upload(level->render_extras().bomb_digits[i]);
             hill_token = upload(Alpine::kHillTokenInstance);
-            hill_shack = upload(Alpine::kHillShackInstance);
             bridge_intact = upload(Alpine::kBridgeInstance);
             ravine_armor = upload(Alpine::kRavineArmorInstance);
             chalet_door = upload(Alpine::kChaletDoorInstance);
@@ -1110,7 +1112,7 @@ struct DriveSessionApp::Impl {
         }
     }
 
-    void draw_gunner_hud(const driving_app::AlpineEscape& alpine, ui::TextStyle style) {
+    void draw_gunner_hud(const driving_app::AlpineEscape& alpine, ui::TextStyle style, const Mat4& vp) {
         if (alpine.exterior()) return;
         health_hud->draw(ui, text);
         style.font = 2;
@@ -1121,10 +1123,17 @@ struct DriveSessionApp::Impl {
         text.draw(right - 30.0f, 367, std::to_string(ammo) + (alpine.grenade_selected() ? "\nJL-7C" : "\nJL-7"), style);
         const ui::Color sight = alpine.locked() ? ui::Color{0x73, 0xB0, 0x34, 0x80}
                                               : ui::Color{0xB0, 0x24, 0x17, 0x80};
-        ui.fill({315, 223, 3, 1.5f}, sight);
-        ui.fill({322, 223, 3, 1.5f}, sight);
-        ui.fill({319.3f, 219, 1.5f, 3}, sight);
-        ui.fill({319.3f, 226, 1.5f, 3}, sight);
+        float x = 320, y = 223.75f;
+        const Vec3& p = alpine.sight();
+        if (const float w = vp[3] * p[0] + vp[7] * p[1] + vp[11] * p[2] + vp[15]; w > 0.1f) {
+            const Vec3 clip = transform_point(vp, p) * (1.0f / w);
+            x = 320.0f + clip[0] * ui.canvas_width() * 0.5f;
+            y = (1.0f - clip[1]) * ui::kScreenH * 0.5f;
+        }
+        ui.fill({x - 5, y - 0.75f, 3, 1.5f}, sight);
+        ui.fill({x + 2, y - 0.75f, 3, 1.5f}, sight);
+        ui.fill({x - 0.7f, y - 4.75f, 1.5f, 3}, sight);
+        ui.fill({x - 0.7f, y + 2.25f, 1.5f, 3}, sight);
         style.align = ui::Align::Center;
         if (mission->hud().time_s < 5.5f) text.draw(320, 99, mission->hud().objective, style);
         if (alpine.show_ravine_objective()) text.draw(320, 104, std::string("NEW OBJECTIVE\n") + alpine.objective(), style);
@@ -1656,7 +1665,6 @@ struct DriveSessionApp::Impl {
             }
             for (std::size_t i = 0; i < barrel_handles.size(); ++i)
                 if (!alpine->barrels()[i].destroyed) renderer->draw(barrel_handles[i], vp);
-            if (!alpine->hill_shack_destroyed()) renderer->draw(hill_shack, vp);
             if (alpine->token_visible()) {
                 const Vec3 anchor = driving_app::AlpineEscape::kHillToken;
                 const float t = alpine->clock();
@@ -1778,14 +1786,31 @@ struct DriveSessionApp::Impl {
                 for (int k = 0; k < 4; ++k)
                     renderer->draw(ai_handles[i].wheels[k], vp, mission->ai_wheel_matrix(i, k));
         }
+        // Props the script animates: intact until their animation plays, then the pieces on their tracks.
+        for (const auto& [instance, pieces] : level->render_extras().scripted_props) {
+            const float frame = alpine ? alpine->prop_frame(instance) : -1.0f;
+            auto& handles = scripted_props[instance];
+            if (handles.empty())
+                for (const auto& piece : pieces) handles.push_back(renderer->upload(piece.mesh));
+            for (std::size_t k = 0; k < pieces.size(); ++k) {
+                const auto& piece = pieces[k];
+                if (!(frame < 0 ? piece.shown_before : piece.shown_after)) continue;
+                const float f = std::clamp(frame, 0.0f, float(piece.frames.size() - 1));
+                const std::size_t first = std::size_t(f), next = std::min(first + 1, piece.frames.size() - 1);
+                const auto& a = piece.frames[first];
+                const auto& b = piece.frames[next];
+                const float t = f - float(first);
+                renderer->draw(handles[k], vp, mul(piece.placement, quat_trans_to_mat(
+                    slerp(a.rotation, b.rotation, t), a.position + (b.position - a.position) * t)));
+            }
+        }
         // The shutters are blended (their material is "texalpha=deepA") and write no depth, so they go after
         // everything that can stand behind them: the yard's cars and the soldiers.
         if (alpine && !alpine->garage_destroyed()) {
-            Mat4 door = identity();
-            for (std::size_t i = 0; i < garage_doors.size(); ++i) {
-                door[13] = alpine->shutter_lift(i);
-                renderer->draw(garage_doors[i], vp, door);
-            }
+            for (std::size_t i = 0; i < garage_doors.size(); ++i)
+                if (const auto slats = level->render_extras().shutters.find(driving_app::AlpineEscape::kShutters[i]);
+                    slats != level->render_extras().shutters.end())
+                    draw_animated_track(slats->second, garage_doors[i], alpine->shutter_frame(i), vp);
         }
         if (paris_intro && paris_intro->pursuit_tracer()) {
             const auto& tracer = *paris_intro->pursuit_tracer();
@@ -1918,7 +1943,7 @@ struct DriveSessionApp::Impl {
                 style.color = 0x745E3CFF;
                 text.draw(320, 411, hud.message, style);
             }
-        } else if (alpine) draw_gunner_hud(*alpine, style);
+        } else if (alpine) draw_gunner_hud(*alpine, style, vp);
         else if (desc->viv == "MIS4" || desc->viv == "MIS01") draw_road_hud(hud, style, vp);
         else if (torpedo_camera) draw_torpedo_camera(hud);
         else if (desc->viv == "MIS11") draw_sub_hud(hud);

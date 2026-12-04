@@ -98,6 +98,15 @@ public:
     // WTriggerManager's per-frame vehicle pass (0x22d240 with the test at 0x22eb28): fires every enabled
     // trigger of type `type` that the vehicle touches.
     void touch(const ScriptToucher& vehicle, unsigned type, Host& host);
+    // The segment pass (0x22def0 with the test at 0x22e3a0): fires every enabled trigger of type `type`
+    // that the segment from `from` to `to` crosses. The player's shots are offered as kShotPlayer.
+    static constexpr unsigned kShotPlayer = 0xC0, kShotOther = 0x40;
+    void shoot(const Vec3& from, const Vec3& to, unsigned type, Host& host);
+    // The second object pass (0x22dae8 with the cylinder test at 0x22eec0), offered an explosion: fires
+    // every enabled trigger of type 0x10 within reach. That the pass's objects are explosions is inferred:
+    // these triggers sit on the barrel clusters whose blast brings down the tower and the ammo shack.
+    static constexpr unsigned kBlast = 0x10;
+    void blast(const Vec3& pos, float radius, Host& host);
     // WTrigger::FireEvents for trigger `index`, if it is enabled.
     void fire_trigger(std::size_t index, Host& host);
     // One simulation tick of `seconds`: advances the timers, runs SMissionManager::ProcessRules and drains

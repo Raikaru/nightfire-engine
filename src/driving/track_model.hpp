@@ -73,6 +73,8 @@ struct TrackAnimatedPiece {
     Mat4 placement;
     std::vector<Frame> frames;
     int model_part = -1;
+    // Scripted props swap pieces when their animation plays: the intact body goes and the debris appears.
+    bool shown_before = true, shown_after = true;
 };
 struct TrackSmackable {
     struct Piece {
@@ -116,6 +118,11 @@ struct TrackRenderExtras {
     // NOBG_Garage_Explode: the garage's 32 pieces on their authored key tracks (51 frames at 15 per second).
     // Frame 0 is the standing building and the last frame the settled wreck.
     std::vector<TrackAnimatedPiece> garage_debris;
+    // NOBG_garage_rollup01: each placed shutter's slats on their authored roll-up tracks, by instance.
+    std::map<std::size_t, std::vector<TrackAnimatedPiece>> shutters;
+    // Props the mission script animates with EPlaySystemAnim (the lookout tower, ammo shack, propane tank,
+    // gondola, gate control and castle shed), by instance: every piece of the placed variant.
+    std::map<std::size_t, std::vector<TrackAnimatedPiece>> scripted_props;
     std::array<SceneMesh, 4> bomb_digits;
     SceneMesh sky;
     std::vector<Vec3> lamps;

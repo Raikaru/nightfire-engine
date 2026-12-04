@@ -570,3 +570,60 @@ Inferred or missing:
 - Do not amend pushed commits. A previous amend added about 470 `.cache/clangd` files and diverged the
   branch; `.cache/` is now ignored and a local `backup/amended-lighting` branch still holds that state.
 - Commit unrelated work separately so each side can be reviewed and reverted on its own.
+
+### Alpine Escape: shutter roll-up and gun sight (uncommitted)
+
+- The garage shutters (`NOBG_garage_rollup01`) play their authored key tracks: eight slats on 16 frames at
+  15 per second, rolling up under the ceiling. The port used to slide the whole door straight up through
+  the roof. `AlpineEscape::shutter_frame` replaces `shutter_lift`; `TrackRenderExtras::shutters` holds the
+  slats by instance. One slat per shutter is still missing: its only draw packet belongs to a neighbouring
+  object and is rejected by the bounds check, so the real geometry has not been found.
+- Aim assist no longer turns the view. The sight slides from the screen centre onto the locked soldier and
+  shots go to the target. Cone sizes (acquire about 12 degrees, release about 16) and the slide rate are the
+  port's; the original's assist has not been decoded. Checked with screenshots only.
+
+### Alpine Escape: shot triggers and the castle gate (uncommitted)
+
+- `ScriptRuntime::shoot` is the segment pass (`0x22def0`): a shot segment fires every enabled trigger of
+  the shot types (`0xC0` for the player) whose shape it crosses. The geometry is written out here, not
+  transcribed from `0x22e3a0`. The gun's hitscan line and each grenade step are offered.
+- The gate as the script has it: the gate cut starts the leaves closing (`EPathChangeThrottleStatic`,
+  target 0.12) and enables trigger 104, a small box by the left hinge. Shooting it (`el#105`) sets the
+  throttle to zero, passes objective 2900, awards 20000 and sets the sled to 0.8, and the sled runs through
+  the part-open gate with no stop. If the sled reaches trigger 256 (x = 1604) first, the control is
+  disabled and the hold with timed reinforcements begins (stage 14). The port now does both: leaves close
+  over `kGateCloseSeconds` (12 s, the port's number; the path speed is not read) and stop when shot.
+- Leaving the hold is still the port's grenade-on-the-gate. The script's own exit is stage 16 (`el#364`,
+  which plays animation type 20 on both leaves); nothing in the script calls stage 16, so game code must.
+  Not decoded.
+- Checked with a traced run in which a shot was forced onto trigger 104: the list ran, the hold was
+  skipped and the bridge cut followed. An idle run still stops at the gate. Not played.
+- Other shot triggers now fire as well: 245 (garage yard, `el#246`), 265 (`el#266`, enabled by 266) and
+  123 (the grate, `el#124`). Their `EKillAIElement` lines act; their animations and
+  `ESpawnExplosionStatic` are not drawn yet.
+- Note for smoke tests: in zsh an unquoted `$a` holding `alps --checkpoint gate` is one argument, which is
+  why two earlier checkpoint runs appeared to fail.
+
+### Alpine Escape: scripted props, explosions and blast triggers (uncommitted)
+
+- **Scripted props.** `EPlaySystemAnim(type, 8, instance, ps)` now plays the authored tracks of the
+  lookout tower (3343), ammo shack (3390), propane tank (3387), gondola (3688), gate control (3393) and
+  castle shed (3339). `TrackRenderExtras::scripted_props` holds every piece of the placed variant's bind
+  table; `AlpineEscape::prop_frame` gives the frame. Bind-table byte +12 bit 0 marks a piece hidden until
+  the animation plays. The swap rule is inferred from the six props' data, not read from code: hidden
+  pieces appear, and an intact keyed piece whose track never moves disappears (the body the debris
+  replaces). On the tower this hides three static pieces; whether that is right is not known.
+- The fourth argument is a particle system (`ps`) and is not read. The tank gets the port's fireball in
+  its place; nothing else does.
+- **Blast triggers.** Type `0x10` triggers sit on the barrel clusters by the tower (90) and the ammo
+  shack (226, 268), so the second object pass is taken to be explosions. `ScriptRuntime::blast` runs it;
+  barrel detonations and grenade bursts offer a blast of radius 1 (the port's number). Staged explosions
+  (helicopter, bridge, garage) do not, so the non-once `0x0411` triggers in the ravine are not set off
+  twice.
+- **`ESpawnExplosionStatic`** draws the port's fireball and medium explosion sound at the trigger's
+  position, with no damage and no trigger firing. Its other arguments are not decoded.
+- The hill shack's hand staging in the renderer is gone; without the script (checkpoint starts) it shows
+  the settled wreck once the port's own flag is set.
+- Checked by forcing shots in headless runs: the tank, the ammo shack (via its barrels) and the tower
+  (via its barrels) all break up on their tracks. The gondola, gate control and castle shed were not
+  looked at. Not played.

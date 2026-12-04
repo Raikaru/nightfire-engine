@@ -29,7 +29,7 @@ public:
     static constexpr std::size_t kHillShackInstance = 3390;
     static constexpr Vec3 kHillToken{375.027f, 1.781f, -297.116f};
     static constexpr std::size_t kOtherShutters[] = {3347, 3349, 3350, 3352};
-    // Every garage shutter the mission script opens, in the order `shutter_lift` indexes them.
+    // Every garage shutter the mission script opens, in the order `shutter_frame` indexes them.
     static constexpr std::size_t kShutters[] = {3351, 3348, 3347, 3349, 3350, 3352};
     static constexpr std::size_t kGrateInstance = 3342;
     static constexpr std::size_t kChaletDoorInstance = 3336;
@@ -109,12 +109,16 @@ public:
     float shot_seconds() const { return shot_seconds_; }
     float door_lift() const { return door_lift_; }
     float exit_door_lift() const { return exit_door_lift_; }
-    // Height of garage shutter `kShutters[shutter]` above its closed position.
-    float shutter_lift(std::size_t shutter) const;
+    // Frame of a scripted prop's animation (EPlaySystemAnim on `instance`), or -1 before it plays.
+    float prop_frame(std::size_t instance) const;
+    // Frame of garage shutter `kShutters[shutter]` on its roll-up animation; 0 is closed.
+    float shutter_frame(std::size_t shutter) const;
     // True while the opening is run by the disc's mission script (a fresh start from the garage).
     bool scripted() const { return script_ != nullptr; }
     int ammo() const { return ammo_; }
     bool locked() const { return lock_.has_value(); }
+    // A world point under the gun sight, which the aim assist slides away from the centre of the view.
+    const Vec3& sight() const { return sight_; }
     bool timer_cut() const { return departure_ >= kTimerCutStart && departure_ < kGarageDetonation; }
     bool garage_blast_cut() const { return departure_ >= kGarageDetonation && departure_ < kDepartureCutEnd; }
     bool garage_destroyed() const { return garage_detonated_at_ >= 0; }
@@ -283,12 +287,16 @@ private:
     bool gate_destroyed_ = false, grenade_selected_ = false, switch_was_down_ = false;
     bool collected_grenades_ = false;
     float gate_closure_ = 0;
+    std::map<std::size_t, float> prop_played_at_;   // EPlaySystemAnim by instance
+    float gate_closing_since_ = -1;   // EPathChangeThrottleStatic on the gate leaves
+    bool gate_stopped_ = false;       // the gate control was shot before the leaves met
     int grenade_ammo_ = 0;
     Projectile grenade_{};
     Vec3 sled_up_{0, 1, 0};
     std::size_t waypoint_ = 0;
     float yaw_ = 0, pitch_ = 0;
     std::optional<std::size_t> lock_;
+    Vec3 sight_{}, sight_offset_{};
     int ammo_ = 3000;
     float next_shot_ = 0, shot_seconds_ = 0;
     bool armor_ = false;

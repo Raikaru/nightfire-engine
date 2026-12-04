@@ -21,8 +21,13 @@ constexpr Vec3 kExitDoor{228.831f, 12.234f, -407.854f};
 constexpr Vec3 kDoorOut{-0.866f, 0, -0.5f};
 constexpr Vec3 kDoorRight{0.5f, 0, -0.866f};
 constexpr float kAimRange = 120.0f;
-constexpr float kAcquireDot = 0.993f;  // about seven degrees
-constexpr float kReleaseDot = 0.978f;
+constexpr float kGateCloseSeconds = 12.0f;
+constexpr float kBlastTriggerRadius = 1.0f;
+constexpr std::size_t kPropaneTankInstance = 3387;
+constexpr Vec3 kPropaneTank{204.6f, 11.4f, -430.6f};
+// The assist moves the sight, never the view. The cone sizes are the port's, not read from the original.
+constexpr float kAcquireDot = 0.978f;  // about twelve degrees
+constexpr float kReleaseDot = 0.961f;  // about sixteen
 // The sled as the script's triggers see it. The original reads the radius and box from the vehicle's
 // physics data, which is not decoded; these are the port's measurements of the model.
 constexpr float kSledTriggerRadius = 1.5f;
@@ -312,13 +317,19 @@ void AlpineEscape::reset_aim() {
     pitch_ = 0;
 }
 
-float AlpineEscape::shutter_lift(std::size_t shutter) const {
-    if (!script_) return shutter == 0 ? door_lift_ : shutter == 1 ? exit_door_lift_ : 0.0f;
+float AlpineEscape::prop_frame(std::size_t instance) const {
+    if (const auto played = prop_played_at_.find(instance); played != prop_played_at_.end())
+        return (clock_ - played->second) * 15.0f;
+    // Without the script only the hill shack is staged; show it settled.
+    return !script_ && instance == kHillShackInstance && token_revealed_ ? 1000.0f : -1.0f;
+}
+
+float AlpineEscape::shutter_frame(std::size_t shutter) const {
+    // The roll-up animation is 16 frames at 15 per second.
+    constexpr float kLast = 15.0f;
+    if (!script_) return kLast * (shutter == 0 ? door_lift_ / 2.42f : shutter == 1 ? exit_door_lift_ / 3.2f : 0.0f);
     if (shutter >= shutter_opened_at_.size() || shutter_opened_at_[shutter] < 0) return 0.0f;
-    // The exit shutter is the tall one; rise times are the port's, not read from the animation.
-    const bool exit = shutter == 1;
-    return (exit ? 3.2f : 2.42f) *
-           std::clamp((clock_ - shutter_opened_at_[shutter]) / (exit ? 1.4f : 2.2f), 0.0f, 1.0f);
+    return std::min((clock_ - shutter_opened_at_[shutter]) * 15.0f, kLast);
 }
 
 AlpineEscape::Guard* AlpineEscape::soldier(int element) {
@@ -354,6 +365,14 @@ void AlpineEscape::event(const ScriptEvent& event, bool) {
         const ScriptArg* target = arg(2, Kind::Instance);
         if (!target) return;
         const std::size_t instance = std::strtoul(target->text.substr(target->text.rfind(':') + 1).c_str(), nullptr, 10) / 64;
+        // The fourth argument names a particle system, which is not read. The propane tank is given the
+        // port's fireball in its place; the tower and shacks go up with the barrels or grenade that set them off.
+        if (instance == kPropaneTankInstance && prop_played_at_.try_emplace(instance, clock_).second) {
+            blasts_.push_back({kPropaneTank, 1.6f});
+            if (script_sounds_) script_sounds_->push_back({"SFX_sno_LrgExp", kPropaneTank, 1.0f});
+        }
+        prop_played_at_.try_emplace(instance, clock_);
+        if (instance == kHillShackInstance) token_revealed_ = true;
         const auto it = std::ranges::find(kShutters, instance);
         if (it == std::end(kShutters)) return;
         float& opened = shutter_opened_at_[std::size_t(it - std::begin(kShutters))];
@@ -368,6 +387,23 @@ void AlpineEscape::event(const ScriptEvent& event, bool) {
         if (sound->text == "SFX_hugeexp" && !garage_destroyed()) script_garage_blast_ = true;
         script_sounds_->push_back({sound->text, script_->triggers()[std::size_t(where->index)].pos, 0.85f, false,
                                    bank->text});
+    } else if (name == "ESpawnExplosionStatic") {
+        // A fireball and its sound at a trigger's position. It harms nothing here and fires no trigger; the
+        // other arguments (0, 2, 2, 20, 9 or 0, 0) are not decoded.
+        const ScriptArg* where = arg(0, Kind::Trigger);
+        if (!where || std::size_t(where->index) >= script_->triggers().size()) return;
+        const Vec3 pos = script_->triggers()[std::size_t(where->index)].pos;
+        blasts_.push_back({pos, 0.72f});
+        if (script_sounds_) script_sounds_->push_back({"SFX_sno_MedExp", pos, 1.0f});
+    } else if (name == "EPathChangeThrottleStatic") {
+        // The castle gate's leaves swing shut along a path. The cut starts them (target throttle 0.12) and
+        // shooting the gate control (trigger 104) sets the throttle to zero, which stops them part open.
+        const ScriptArg* target = arg(0, Kind::Instance);
+        if (!target || event.args.size() < 5) return;
+        const std::size_t instance = std::strtoul(target->text.substr(target->text.rfind(':') + 1).c_str(), nullptr, 10) / 64;
+        if (std::ranges::find(kGateLeaves, instance) == std::end(kGateLeaves)) return;
+        if (event.args[4].as_float() > 0) gate_closing_since_ = clock_;
+        else if (gate_closing_since_ >= 0 && gate_closure_ < 1) gate_stopped_ = true;
     } else if (name == "EAutoDriveSpeedChange") {
         if (event.args.empty()) return;
         drive_factor_ = event.args[0].as_float();
@@ -473,8 +509,8 @@ void AlpineEscape::advance_driver(DriveSession& session) {
     if (stage_ == Stage::Garage) {
         if (script_) {
             // The script opens the shutters and releases the sled (EAutoDriveSpeedChange) on its own clock.
-            door_lift_ = shutter_lift(0);
-            exit_door_lift_ = shutter_lift(1);
+            door_lift_ = 2.42f * shutter_frame(0) / 15.0f;
+            exit_door_lift_ = 3.2f * shutter_frame(1) / 15.0f;
             if (!leave_garage_) return;
             if (shutter_opened_at_[1] < 0) shutter_opened_at_[1] = clock_;
         } else {
@@ -489,7 +525,7 @@ void AlpineEscape::advance_driver(DriveSession& session) {
         lock_.reset();
     }
     if (stage_ == Stage::Escape && exit_door_lift_ < 3.2f) {
-        exit_door_lift_ = script_ ? shutter_lift(1) : 3.2f * std::clamp(stage_time_ / 1.4f, 0.0f, 1.0f);
+        exit_door_lift_ = script_ ? 3.2f * shutter_frame(1) / 15.0f : 3.2f * std::clamp(stage_time_ / 1.4f, 0.0f, 1.0f);
         if (exit_door_lift_ < 3.2f) return;
     }
     if (stage_ == Stage::RoadCut) {
@@ -517,13 +553,17 @@ void AlpineEscape::advance_driver(DriveSession& session) {
         advance_chalet(session);
         return;
     }
+    // With the script the leaves close slowly through the approach, until the control is shot. The time
+    // to close is the port's: the leaves' path speed has not been read.
+    if (script_ && gate_closing_since_ >= 0 && !gate_stopped_)
+        gate_closure_ = std::clamp((clock_ - gate_closing_since_) / kGateCloseSeconds, 0.0f, 1.0f);
     if (stage_ == Stage::GateHold) {
-        if (!gate_destroyed_) return;
+        if (!gate_destroyed_ && !gate_stopped_) return;
         stage_ = Stage::GateClear;
         stage_time_ = 0;
     }
     if (stage_ == Stage::GateCut) {
-        gate_closure_ = std::clamp(stage_time_ / 1.8f, 0.0f, 1.0f);
+        if (!script_) gate_closure_ = std::clamp(stage_time_ / 1.8f, 0.0f, 1.0f);
         // The staged length stands when the script is absent; with it, a generous limit is only a backstop.
         if (script_ ? cut_over_ || stage_time_ >= 2.0f * kGateCutSeconds : stage_time_ >= kGateCutSeconds) {
             stage_ = Stage::GateApproach;
@@ -586,7 +626,7 @@ void AlpineEscape::advance_driver(DriveSession& session) {
             if (approach && waypoint_ == gate_stop_ + 1) {
                 stage_ = Stage::GateHold;
                 stage_time_ = 0;
-                speed_ = 0;
+                if (!gate_stopped_) speed_ = 0;
                 break;
             }
         }
@@ -1095,6 +1135,8 @@ void AlpineEscape::detonate(Barrel& barrel, const DriveSession& session, std::ve
     barrel.destroyed = true;
     if (length(kHillToken - barrel.center) < 6.8f) token_revealed_ = true;
     explode(barrel.center, 0.72f, 6.6f, "SFX_sno_MedExp", session, sounds);
+    // The player's explosions fire the script's blast triggers. The reach is the port's.
+    if (script_) script_->blast(barrel.center, kBlastTriggerRadius, *this);
 }
 
 float AlpineEscape::tick_guards(const DriveSession& session, std::vector<SoundEvent>& sounds) {
@@ -1218,12 +1260,10 @@ void AlpineEscape::tick_gun(const PadState& pad, const DriveSession& session, st
     update_camera(session);
     if (manual) camera_.fovy *= 0.76f;
     Vec3 firing = raw_aim;
-    if (lock_) {
-        firing = unit(aim_point(guards_[*lock_]) - camera_.eye);
-        // Apply the magnetism to the view only. Keeping the raw angles independent
-        // lets continued stick or mouse movement break the lock cleanly.
-        camera_.target = camera_.eye + unit(raw_aim * 0.22f + firing * 0.78f);
-    }
+    if (lock_) firing = unit(aim_point(guards_[*lock_]) - camera_.eye);
+    // The sight slides off the screen centre onto the target and back; the view stays where the player aims.
+    sight_offset_ = sight_offset_ + (firing - raw_aim - sight_offset_) * 0.3f;
+    sight_ = camera_.eye + unit(raw_aim + sight_offset_) * 20.0f;
     if (!pad.held(kPadR1) || clock_ < next_shot_) return;
     if (grenade_selected_) {
         if (grenade_.life > 0) return;
@@ -1251,6 +1291,9 @@ void AlpineEscape::tick_gun(const PadState& pad, const DriveSession& session, st
     SegmentHit hit;
     if (session.collision().segment_hit(camera_.eye, shot_end_, hit)) shot_end_ = hit.point;
     if (stage_ == Stage::Garage && door_lift_ < 2.0f) return;
+    // Shots fire the script's shot triggers (the gate control, the grate). The segment runs a little past
+    // the impact so a trigger box that sits on a solid surface is still crossed.
+    if (script_) script_->shoot(camera_.eye, shot_end_ + firing * 0.5f, ScriptRuntime::kShotPlayer, *this);
     // Resolve direct hits in manual aim too. Select the closest visible hit
     // along the ray before the background impact.
     float nearest = length(shot_end_ - camera_.eye) + 0.10f;
@@ -1301,6 +1344,7 @@ void AlpineEscape::update_grenade(const DriveSession& session, std::vector<Sound
     SegmentHit hit;
     const bool impact = session.collision().segment_hit(previous, destination, hit);
     const Vec3 travel = destination - previous;
+    if (script_) script_->shoot(previous, destination, ScriptRuntime::kShotPlayer, *this);
     float distance = length(impact ? hit.point - previous : travel);
     if (Barrel* barrel = barrel_hit(previous, unit(travel), distance)) {
         grenade_.pos = previous + unit(travel) * distance;
@@ -1318,6 +1362,7 @@ void AlpineEscape::update_grenade(const DriveSession& session, std::vector<Sound
     } else if (impact || grenade_.life <= 0) {
         grenade_.life = 0;
         explode(grenade_.pos + kUp * 0.1f, 0.6f, 4.5f, "SFX_sno_SmallExp", session, sounds);
+        if (script_) script_->blast(grenade_.pos, kBlastTriggerRadius, *this);
     }
 }
 

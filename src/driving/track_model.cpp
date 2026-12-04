@@ -24,6 +24,12 @@ std::uint32_t u32(const ElfImage& e, std::size_t off) { return load<std::uint32_
 std::uint16_t u16(const ElfImage& e, std::size_t off) { return load<std::uint16_t>(e.data, off); }
 float f32(Bytes b, std::size_t off) { return load<float>(b, off); }
 
+// Props whose pieces the mission script animates with EPlaySystemAnim.
+bool is_scripted_prop(std::string_view name) {
+    return name == "LookOutTowerExplosion" || name == "ammo_shack" || name == "PTank" ||
+           name == "falling_gondola" || name == "castlegate_button" || name == "CastleShed";
+}
+
 struct Article {
     std::string name;
     std::string_view pickup_kind;
@@ -402,8 +408,9 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
                 if (e.index == 1 && (!detached.empty() || extras)) a.animated_parts = carp.payload(e);
             } else if (extras && e.tag == "ef" && e.index == 1) a.lamp_effects = carp.payload(e);
         }
-        if (extras && (a.name == "crane_ramp" || a.name == "JA_SAL" || (!detached.empty() &&
-            (a.name == "BigBridgeExplosion" || a.name == "NOBG_Garage_Explode" || a.name == "CHAL_LoftRail_Smash" || a.name == "CHAL_Balc_Smash"))))
+        const bool scripted_prop = extras && is_scripted_prop(a.name);
+        if (scripted_prop || (extras && (a.name == "crane_ramp" || a.name == "JA_SAL" || (!detached.empty() &&
+            (a.name == "BigBridgeExplosion" || a.name == "NOBG_Garage_Explode" || a.name == "NOBG_garage_rollup01" || a.name == "CHAL_LoftRail_Smash" || a.name == "CHAL_Balc_Smash")))))
             for (std::size_t m = entries[h].first_member; m < entries[h].first_member + entries[h].count; ++m)
                 if (entries[m].tag == "aq") a.piece_keys[entries[m].index] = carp.payload(entries[m]);
         for (auto& [k, e] : as) {
@@ -817,8 +824,8 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
             }
         }
         const bool garage_door = article.name == "NOBG_garage_rollup01";
-        const bool propane_tank = extras && article.name == "PTank";
-        const bool lookout = extras && article.name == "LookOutTowerExplosion";
+        const bool scripted_prop = extras && is_scripted_prop(article.name);
+        std::map<int, bool> prop_hidden;
         const bool bomb = extras && !detached.empty() && article.name == "bomb";
         const bool garage_wreck = extras && !detached.empty() && article.name == "NOBG_Garage_Explode";
         const bool bridge = extras && !detached.empty() && article.name == "BigBridgeExplosion";
@@ -831,6 +838,20 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
             // case and the initial clock quad, with its own atlas coordinates.
             wanted.emplace_back(8, identity());
             for (int digit_part : bomb_digits) wanted.emplace_back(digit_part, identity());
+        } else if (scripted_prop && !article.animated_parts.empty()) {
+            // Every piece of the placed variant's bind table. Byte +12 bit 0 marks a piece that is hidden
+            // until the animation plays.
+            const Bytes bind = article.animated_parts;
+            for (std::size_t off = 0; off + 64 <= bind.size(); off += 64) {
+                if (load<std::uint16_t>(bind, off + 30) != 0x6173) continue;
+                Mat4 local;
+                for (std::size_t k = 0; k < local.size(); ++k) local[k] = f32(bind, off + 4 * k);
+                local[3] = local[7] = local[11] = 0;
+                local[15] = 1;
+                const int part = load<std::uint16_t>(bind, off + 28);
+                wanted.emplace_back(part, local);
+                prop_hidden[part] = load<std::uint8_t>(bind, off + 12) & 1;
+            }
         } else if (garage_wreck) {
             // The article has two sets of 32 parts on the same 32 key tracks: the first bind table is the
             // standing garage, the second (this one) the pieces that fly apart and settle as the wreck.
@@ -874,13 +895,12 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
             // record whose first frame contains its intact bind transform.
             for (const auto& [key, frames] : article.piece_keys)
                 wanted.emplace_back(key - 1, identity());
-        } else if ((garage_door || lamp_fixture || propane_tank || lookout) && !article.animated_parts.empty()) {
+        } else if ((garage_door || lamp_fixture) && !article.animated_parts.empty()) {
             // These objects need all the visible pieces in
             // their placed variant's bind table, not just the referenced leaf.
             const Bytes leaves = article.animated_parts;
             for (std::size_t off = 0; off + 64 <= leaves.size(); off += 64) {
                 if (load<std::uint16_t>(leaves, off + 30) != 0x6173) continue;
-                if ((propane_tank || lookout) && (load<std::uint8_t>(leaves, off + 12) & 1)) continue;
                 Mat4 local;
                 for (std::size_t k = 0; k < local.size(); ++k) local[k] = f32(leaves, off + 4 * k);
                 local[3] = local[7] = local[11] = 0;
@@ -988,24 +1008,28 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
             const auto digit = bomb ? std::ranges::find(bomb_digits, wanted_part) : std::end(bomb_digits);
             const int clock_digit = digit == std::end(bomb_digits) ? -1 : int(digit - std::begin(bomb_digits));
             const bool fragment = garage_wreck && article.part_keys.contains(wanted_part);
+            // A shutter's slats roll up on their own key tracks (16 frames).
+            const bool slat = garage_door && extras && separate && article.part_keys.contains(wanted_part) &&
+                              article.piece_keys.contains(article.part_keys.at(wanted_part));
             const bool drain_wall = drain_pipe != article_by_name.end();
             const PartMesh& pm = drain_wall ? part_mesh(drain_pipe->second, 1) : part_mesh(art, wanted_part);
             if (!pm.ok) continue;
             const bool broken_ends = bridge && wanted_part == 36;
             const bool bridge_piece = bridge && wanted_part != 34 && !broken_ends;
             const bool sentinel_piece = sentinel && wanted_part != 7;
-            const bool animated_piece = bridge_piece || chalet_rail >= 0 || crane_ramp || sentinel_piece || fragment;
+            const bool animated_piece = bridge_piece || chalet_rail >= 0 || crane_ramp || sentinel_piece || fragment || slat || scripted_prop;
             const Mat4 m = animated_piece ? identity() : mul(placement, local);
             TrackAnimatedPiece* debris = nullptr;
             std::vector<TrackAnimatedPiece>* animation = nullptr;
             if (animated_piece) {
                 constexpr std::array<int, 7> sentinel_rise{1, 2, 4, 6, 0, 10, 13};
-                const int key_index = fragment ? article.part_keys.at(wanted_part)
+                const int key_index = scripted_prop ? (article.part_keys.contains(wanted_part) ? article.part_keys.at(wanted_part) : -1)
+                    : fragment || slat ? article.part_keys.at(wanted_part)
                     : sentinel_piece ? sentinel_rise[std::size_t(wanted_part)]
                     : bridge_piece ? wanted_part - 33 : crane_ramp ? wanted_part - 15 : wanted_part + 1;
                 const auto keys = article.piece_keys.find(key_index);
-                if (keys == article.piece_keys.end() && !crane_ramp) continue;
-                animation = fragment ? &extras->garage_debris
+                if (keys == article.piece_keys.end() && !crane_ramp && !scripted_prop) continue;
+                animation = scripted_prop ? &extras->scripted_props[i] : slat ? &extras->shutters[i] : fragment ? &extras->garage_debris
                     : sentinel_piece ? &extras->island_sentinels[i - kIslandFirstSentinel]
                     : bridge_piece ? &extras->bridge_debris : crane_ramp ? &extras->paris_crane_ramp
                     : &extras->chalet_rails[chalet_rail];
@@ -1068,6 +1092,23 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
             }
             if (debris && (debris->mesh.batches.empty() || debris->frames.empty()))
                 animation->pop_back();
+        }
+        if (scripted_prop) {
+            // When a prop has hidden pieces, playing its animation swaps them in: an intact piece whose
+            // track never moves is the body the debris replaces. Inferred from the data of the six props,
+            // not read from the code that plays the animation.
+            auto& pieces = extras->scripted_props[i];
+            const bool swaps = std::ranges::any_of(pieces, [&](const auto& p) { return prop_hidden[p.model_part]; });
+            for (auto& piece : pieces) {
+                const bool hidden = prop_hidden[piece.model_part];
+                const bool keyed = article.part_keys.contains(piece.model_part);
+                const bool moves = std::ranges::any_of(piece.frames, [&](const auto& f) {
+                    return length(f.position - piece.frames.front().position) > 0.02f ||
+                           std::abs(f.rotation.w - piece.frames.front().rotation.w) > 0.01f;
+                });
+                piece.shown_before = !hidden;
+                piece.shown_after = hidden || !swaps || !keyed || moves;
+            }
         }
         if (!any) ++scene.unresolved;
     }

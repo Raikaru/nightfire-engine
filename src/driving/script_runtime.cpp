@@ -302,7 +302,72 @@ bool touches(const ScriptTrigger& t, const ScriptToucher& v) {
     }
 }
 
+// A segment against the trigger's shape. The original's test is 0x22e3a0; this is the same geometry
+// written out, not a transcription of it.
+bool crosses(const ScriptTrigger& t, const Vec3& from, const Vec3& to) {
+    const float height = t.half[1];
+    const Vec3 travel = to - from;
+    switch (t.shape()) {
+    case 2: {
+        const float span = dot(travel, travel);
+        const float along = span > 0 ? std::clamp(dot(t.pos - from, travel) / span, 0.0f, 1.0f) : 0.0f;
+        const Vec3 nearest = from + travel * along - t.pos;
+        return dot(nearest, nearest) < t.radius * t.radius;
+    }
+    case 1:
+    case 3: {
+        // Slab test in the shape's own frame. The cylinder is tested as its bounding box first.
+        const bool box = t.shape() == 1;
+        const Vec3 up = box && (t.bits() & 0x1000) ? cross(t.forward, t.right) : Vec3{0, 1, 0};
+        const Vec3 axes[3] = {box ? t.right : Vec3{1, 0, 0}, up, box ? t.forward : Vec3{0, 0, 1}};
+        const Vec3 half = box ? Vec3{t.half[0] * 0.5f, height * 0.5f, t.half[2] * 0.5f}
+                              : Vec3{t.radius, height * 0.5f, t.radius};
+        const Vec3 start = from - (t.pos + up * (height * 0.5f));
+        float enter = 0, leave = 1;
+        for (int a = 0; a < 3; ++a) {
+            const float s = dot(start, axes[a]), d = dot(travel, axes[a]);
+            if (std::abs(d) < 1e-6f) {
+                if (std::abs(s) > half[a]) return false;
+                continue;
+            }
+            float t0 = (-half[a] - s) / d, t1 = (half[a] - s) / d;
+            if (t0 > t1) std::swap(t0, t1);
+            enter = std::max(enter, t0);
+            leave = std::min(leave, t1);
+            if (enter > leave) return false;
+        }
+        if (box) return true;
+        // Closest approach of the clipped span to the cylinder's axis, in the ground plane.
+        const Vec3 a = start + travel * enter, b = travel * (leave - enter);
+        const float span = b[0] * b[0] + b[2] * b[2];
+        const float along = span > 0 ? std::clamp(-(a[0] * b[0] + a[2] * b[2]) / span, 0.0f, 1.0f) : 0.0f;
+        const float x = a[0] + b[0] * along, z = a[2] + b[2] * along;
+        return x * x + z * z < t.radius * t.radius;
+    }
+    default:
+        return false;
+    }
+}
+
 }  // namespace
+
+void ScriptRuntime::shoot(const Vec3& from, const Vec3& to, unsigned type, Host& host) {
+    for (std::size_t i = 0; i < triggers_.size(); ++i) {
+        const ScriptTrigger& t = triggers_[i];
+        if (!t.enabled() || (t.bits() & 0x2000) || !(t.bits() & type)) continue;
+        if (crosses(t, from, to)) fire_trigger(i, host);
+    }
+}
+
+void ScriptRuntime::blast(const Vec3& pos, float radius, Host& host) {
+    for (std::size_t i = 0; i < triggers_.size(); ++i) {
+        const ScriptTrigger& t = triggers_[i];
+        if (!t.enabled() || (t.bits() & 0x2000) || !(t.bits() & kBlast)) continue;
+        const float dx = t.pos[0] - pos[0], dz = t.pos[2] - pos[2], reach = radius + t.radius;
+        if (dx * dx + dz * dz < reach * reach && t.pos[1] <= pos[1] + radius && pos[1] - radius < t.pos[1] + t.half[1])
+            fire_trigger(i, host);
+    }
+}
 
 void ScriptRuntime::touch(const ScriptToucher& vehicle, unsigned type, Host& host) {
     for (std::size_t i = 0; i < triggers_.size(); ++i) {
