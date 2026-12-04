@@ -109,10 +109,12 @@ public:
         float range = 0;
         // A soldier on foot: weapon (AIEl +0x60: 1 machine gun, 2 bazooka), character table index (+0x5C),
         // entry animation code (+0x70), in-place deaths only (+0x74 in {1, 4, 5}) and the way the record
-        // faces. `entering` while the entry animation plays; `hit_zone` is the body zone of the last hit
+        // faces. `hit_zone` is the body zone of the last hit
         // (1 head, 2 / 3 upper body right / left, 5 abdomen, 6 / 7 leg right / left; 0 none).
-        int weapon = 1, look = 21, entry = 0;
-        bool claustrophobic = false, entering = false;
+        // `kind` is the record's word at +0x58: a soldier of kind 10 never runs from a vehicle. `avoids` once
+        // the script's ESetAvoidZone names him: he may duck or side-step when aimed at.
+        int weapon = 1, look = 21, entry = 0, kind = 10;
+        bool claustrophobic = false, puppet = false, avoids = false;
         float facing = 0;
         int hit_zone = 0;
         float hurt_at = -10, fired_at = -10;
@@ -139,9 +141,12 @@ public:
         float reacted_at = -1;
     };
     const auto& chalet_guests() const { return chalet_guests_; }
-    // A soldier's entry animation is played by the renderer, which owns the clips: while it plays the
-    // soldier holds its fire and stands where the clip's root has carried it.
-    void guard_entry(std::size_t guard, bool playing, const Vec3& position);
+    // A script soldier whose state machine the renderer runs on the game's clips (it owns them): from the
+    // first call the soldier stands and faces where the clips put him and fires only through guard_shot,
+    // once for every Fire event of a clip.
+    void guard_puppet(std::size_t guard, const Vec3& position, float yaw);
+    void guard_shot(std::size_t guard, const DriveSession& session);
+    void startle_guests(const Vec3& source, float range_squared);
     float chalet_rail_age(std::size_t rail) const { return clock_ - chalet_rail_at_[rail]; }
     bool chalet_rail_broken(std::size_t rail) const { return chalet_rail_at_[rail] >= 0; }
 
@@ -335,6 +340,8 @@ private:
     Trigger chalet_speech_{}, chalet_mix_{};
     bool chalet_spoke_ = false, chalet_mix_started_ = false;
     std::vector<ChaletGuest> chalet_guests_;
+    float puppet_damage_ = 0;
+    std::vector<Vec3> puppet_shots_;   // where soldiers fired from since the last tick, for the sound
     std::optional<Mat4> helicopter_;
     float bridge_destroyed_at_ = -1;
     float helicopter_attack_at_ = 0;

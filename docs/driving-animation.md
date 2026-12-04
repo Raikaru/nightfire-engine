@@ -308,8 +308,10 @@ activates AIEl::512), el#107, el#129, el#173, el#118. Audio: el#178 speech `SNO_
 
 Port today: the six guests are read from the track's `rs` segments (flag 0x100, id byte +89) and drawn with
 their own models and `slp` clips: the Sitting clip looped, then the React clip cut to when `CheckVehicleThreat`
-(above) fires for the player's sled, held on its last frame. Not done: AI vehicles and gunfire noise as
-triggers, the every-4th-tick cadence, the reaction voice, what follows the React clip. The model, idle and
+(above) fires for the player's sled, or a noise is heard, held on its last frame. Noise (range test 0x140218,
+table filled at 0x140110): heard when distance squared - 1 <= 625 (kind 2) or 1225 (kind 3); the port raises
+kind 2 at the gun for each of the player's shots and kind 3 at each blast (which kind is which is inferred).
+Not done: AI vehicles as triggers, the every-4th-tick cadence, the reaction voice, what follows the React clip. The model, idle and
 react of each id are a table in session_drive.cpp copied from 0x36a2c8.
 
 ---------------------------------------------------------------------------------------------------------
@@ -341,14 +343,42 @@ Every `E_FS_Death*` drops the weapon at frame 1. The corpse stays on the last fr
 soldier deaths carry real root motion (e.g. DeathAbdo0: hip from 1.05 m high to 0.19 m, 1.4 m backwards).
 
 Port today (session_drive.cpp, alpine_escape.cpp): soldiers are drawn with `h_snow` / `h_snowt` (character table
-0x327ba8 entries 21..23, picked by the record's word at +0x5C; that link is inferred from the values) and play
-the `mefs` entrance for their code with its root travel (the hit capsule follows the root; the soldier holds
-fire until it ends), `DefaultPose`, `Relax2RTF` when the sled comes into range, the Fire table on each burst,
-the Inj table by zone and the death tables above, the corpse held on the last frame. The head zone is x1000.
-The record's matrix (+0x00, forward at +0x20) gives the facing for the entrance. Port's own: where the zones
-divide on the figure, and the hard switch to facing Bond when an entrance ends. Not done: StandTurn, Reload,
-FireUp, the vehicle-threat Duck / SideStep set, RTF2Relax, shots timed to the clips' Fire events (the 60-tick
-burst is still what does damage).
+0x327ba8 entries 21..23, picked by the record's word at +0x5C; that link is inferred from the values). A script
+soldier's state machine runs in the session on the clips (section 4a); the mission code keeps his health, takes
+his position and facing from it (`guard_puppet`) and resolves each Fire event as one shot (`guard_shot`).
+Soldiers the port stages itself (checkpoint starts) keep the simple stand / arm / fire / hurt / die set.
+
+### 4a. State rules (read at the addresses given; full notes were returned by the research pass, not kept on disk)
+
+- **Frame.** Each clip plays in a frame (position, yaw). When a clip replaces another, the port moves the frame so
+  the new clip's first root pose lands on the old clip's current one; that is how an entrance, a turn, a
+  side-step and a run carry the soldier. That the original's poser does the same is inferred from its
+  behaviour (`CurrentPositionRotateY` 0x10af10 rotates the poser's "initial" transform), not read.
+- **Armed** (`DoArmed` 0x11bbf0), in order: out of range (75 units; `TargetIsInRange` 0x1191e8) -> `RTF2Relax`;
+  clip of 25 empty (machine gun only; one round per fire *animation*) -> `Reload0`; weapon bone more than 12.5
+  degrees off the target bearing (`TargetIsAcquired` 0x11cd68) -> turn; `AvoidThreat` -> duck / side-step; fire
+  flag on and 60 ticks since the last fire animation started -> a fire clip (first always `Fire1`, then the
+  table of six; `FireUp0/1` when the target is more than 30 degrees above).
+- **Turn** (`DoAiming` 0x11bf80): one 45-degree clip a side whatever the angle, and every tick the frame is
+  rotated about the soldier by (weapon error) x dt x 10. `DoFiring` 0x11c070 does the same at x 0.5. Nothing
+  else turns him. The port picks the clip whose own root rotation reduces the error.
+- **Shots.** Every `Character_WeaponEvents_Fire` event of any clip is one shot (accuracy roll, 10 points):
+  `Fire1` 12, `Fire2` 8, `Fire3` 2, `Fire4` 8, `Fire0` none. This replaces the port's one shot per burst and
+  is several times the damage. The event handler itself was not re-read in this pass.
+- **Run from a vehicle** (`HandleInterrupts` 0x11c640, `ThreatenedByVehicle` 0x11cf80, `DoRunning` 0x11c2c0):
+  only soldiers whose record word +0x58 is not 10. Any vehicle (player or AI) whose corridor he stands in
+  (half width + 6 to each side, 4 lengths ahead and behind, moving or not) sends him running: `Run0`
+  cross-faded in, turning (gain 10) toward a point 3 units out of the corridor on his side, the clip's root
+  travel moving him, looped until the corridor is clear, then Armed. The sled's half width 0.6 and length 3
+  are the port's; the wall probe of the escape point is not done; AI sleds count.
+- **Duck / side-step** (`AvoidThreat` 0x11d608): only machine-gunners the script named in `ESetAvoidZone`, in
+  auto-drive. When the player's aim passes through his body (or 1 tick in 100 anyway): half the time when the
+  aim is high, `Duck` or `DuckFire`; otherwise a `SideStep` left or right at random, plain or firing. The
+  original steps back when he has left the zone (the firing trigger's centre and radius); the port does not
+  keep the zone and answers every step out with one back. The body volume tested is the port's.
+- Not done: the fall when the ground drops 2 units (`S_FS_DeathFall0`), the wall push-back, workers
+  (`DoWandering`), and a line-of-sight rule the original does not have (the port still refuses a shot through
+  a wall).
 
 Weapons: `data\actors\weapons\ssmg.crp` / `bazooka.crp` (+ `.ssh`) are small vehicle-style CARP models that
 `build_vehicle_parts` reads as they are (ssmg one part, bazooka two: launcher and rocket). Drawn on the

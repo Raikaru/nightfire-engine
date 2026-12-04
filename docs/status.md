@@ -900,3 +900,18 @@ Used so far, in Alpine Escape:
   render of a fire clip. The dropped gun on the ground was not looked at.
 - `nfactor` takes `--weapon=<name>` to show a weapon (untextured) on a posed character.
 - Riders' guns and the bazooka's rocket are not drawn.
+
+### Foot soldiers on the original's state machine
+
+- Script soldiers now run the original's states on the clips: arm when in range, turn with the turn clip, fire
+  a clip at a time with one shot per Fire event, reload after 25 fire animations, run out of a sled's path
+  (only the soldiers the data marks), duck or side-step when aimed at (only those the script names), unarm
+  when out of range. Chalet guests also react to gunfire and blasts.
+- Checked by trace only: entrance -> armed -> bursts, reloads, turn clips and injuries all occur and the aim
+  error stays small. Not seen in a still: a turn, a reload, a run, a duck or a side-step.
+- **Damage is several times higher** than the old one-shot-per-burst. The hold-fire test run from the garage
+  now ends "vehicle destroyed" at x 2207 (it used to complete): about 77 of the sled's 100 points go in the
+  garage yard, where the test bot leaves some soldiers alive for the whole wait.
+- One soldier's entrance (`Hide2RTFR90`, by the garage door) carries him out of the place he was visible in
+  before; whether that is right was not settled.
+- Runs: six checkpoints, alps2, paris, underwater exit 0.

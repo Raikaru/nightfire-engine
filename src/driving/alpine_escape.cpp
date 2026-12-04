@@ -362,6 +362,7 @@ AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const Mi
                 Guard& soldier = guards_.back();
                 soldier.facing = soldier.yaw = std::atan2(load<float>(bytes, k + 0x20), load<float>(bytes, k + 0x28));
                 soldier.look = int(load<std::uint32_t>(bytes, k + 0x5C));
+                soldier.kind = int(load<std::uint32_t>(bytes, k + 0x58));
                 soldier.weapon = load<std::uint32_t>(bytes, k + 0x60) == 2 ? 2 : 1;
                 soldier.entry = int(load<std::uint32_t>(bytes, k + 0x70));
                 soldier.claustrophobic = range_class == 1 || range_class == 4 || range_class == 5;
@@ -581,6 +582,11 @@ void AlpineEscape::event(const ScriptEvent& event, bool) {
         } else if (script_sounds_) {
             damage_guard(*guard, guard->health, {}, *script_sounds_);
         }
+    } else if (name == "ESetAvoidZone") {
+        // The zone itself (the firing trigger's centre and radius) is not kept: see the soldier's
+        // side-step in the renderer.
+        const ScriptArg* target = arg(0, Kind::AiElement);
+        if (Guard* guard = target ? soldier(target->index) : nullptr) guard->avoids = true;
     } else if (name == "EAIElementFireOff" || name == "EAIElementFireOn") {
         const ScriptArg* target = arg(0, Kind::AiElement);
         if (Guard* guard = target ? soldier(target->index) : nullptr) guard->hold_fire = name == "EAIElementFireOff";
@@ -1079,10 +1085,34 @@ void AlpineEscape::update_chalet(const DriveSession& session, std::vector<SoundE
     }
 }
 
-void AlpineEscape::guard_entry(std::size_t guard, bool playing, const Vec3& position) {
+// A noise the guests can hear (noise records at 0x32b768, range test 0x140218): heard when the distance
+// squared less 1 is within the kind's range squared, 625 for kind 2 and 1225 for kind 3. That kind 2 is
+// gunfire and kind 3 an explosion, and that a shot's noise is at the gun, are inferred.
+void AlpineEscape::startle_guests(const Vec3& source, float range_squared) {
+    for (auto& guest : chalet_guests_) {
+        const Vec3 offset = guest.position - source;
+        if (guest.reacted_at < 0 && dot(offset, offset) - 1.0f <= range_squared) guest.reacted_at = clock_;
+    }
+}
+
+void AlpineEscape::guard_puppet(std::size_t guard, const Vec3& position, float yaw) {
     if (guard >= guards_.size() || guards_[guard].sled || guards_[guard].health <= 0) return;
-    guards_[guard].entering = playing;
-    guards_[guard].position = position;
+    Guard& g = guards_[guard];
+    g.puppet = true;
+    g.position = {position[0], g.position[1], position[2]};
+    g.yaw = yaw;
+}
+
+// One Fire event of a soldier's clip (EFireWeapon, AI branch 0x14d214): an accuracy roll and 10 points.
+// The original has no line-of-sight test before the animation; that a shot through a wall does no harm
+// here is the port's.
+void AlpineEscape::guard_shot(std::size_t guard, const DriveSession& session) {
+    if (guard >= guards_.size() || guards_[guard].health <= 0) return;
+    const Guard& g = guards_[guard];
+    puppet_shots_.push_back(g.position);
+    if (exterior()) return;
+    if (!visible(session, aim_point(g))) return;
+    puppet_damage_ += soldier_shot(g, length(session.player_position() - g.position));
 }
 
 void AlpineEscape::begin_chalet_chase(std::size_t route_point) {
@@ -1436,6 +1466,7 @@ AlpineEscape::Barrel* AlpineEscape::barrel_hit(const Vec3& origin, const Vec3& d
 void AlpineEscape::explode(const Vec3& center, float scale, float radius, std::string_view sound,
                            const DriveSession& session, std::vector<SoundEvent>& sounds) {
     blasts_.push_back({center, scale});
+    startle_guests(center, 1225.0f);
     if (!sound.empty()) sounds.push_back({std::string(sound), center, 1.0f});
     for (Guard& guard : guards_) {
         const Vec3 offset = aim_point(guard) - center;
@@ -1464,7 +1495,11 @@ void AlpineEscape::detonate(Barrel& barrel, const DriveSession& session, std::ve
 }
 
 float AlpineEscape::tick_guards(const DriveSession& session, std::vector<SoundEvent>& sounds) {
-    float damage = 0;
+    float damage = puppet_damage_;
+    puppet_damage_ = 0;
+    // A burst's shots come two frames apart; one sound a tick is enough.
+    if (!puppet_shots_.empty()) sounds.push_back({"SFX_par_hmachgun1", puppet_shots_.front(), 0.37f});
+    puppet_shots_.clear();
     for (std::size_t i = 0; i < guards_.size(); ++i) {
         Guard& g = guards_[i];
         if (g.dormant) {
@@ -1552,7 +1587,12 @@ float AlpineEscape::tick_guards(const DriveSession& session, std::vector<SoundEv
         const float distance = length(to_bond);
         g.active = distance < 95.0f;
         if (!g.active) continue;
-        if (g.entering) continue;   // still in its entry animation: it faces as placed and holds its fire
+        if (g.puppet) {
+            GroundHit under;
+            if (session.collision().ground_below(g.position + kUp * 0.8f, under) &&
+                std::abs(under.point[1] - g.position[1]) < 1.8f) g.position[1] = under.point[1];
+            continue;
+        }
         if (distance > 0.0001f) g.yaw = yaw_to(to_bond);
         Vec3 travel = g.destination - g.position;
         travel[1] = 0;
@@ -1621,6 +1661,7 @@ void AlpineEscape::tick_gun(const PadState& pad, const DriveSession& session, st
     sight_offset_ = sight_offset_ + (firing - raw_aim - sight_offset_) * 0.3f;
     sight_ = camera_.eye + unit(raw_aim + sight_offset_) * 20.0f;
     if (!pad.held(kPadR1) || clock_ < next_shot_) return;
+    startle_guests(camera_.eye, 625.0f);
     if (grenade_selected_) {
         if (grenade_.life > 0) return;
         next_shot_ = clock_ + 0.55f;

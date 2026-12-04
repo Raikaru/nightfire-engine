@@ -157,6 +157,10 @@ constexpr std::pair<int, std::string_view> kSoldierEntries[] = {
     {43, "S_MEFS_MG_L902RTF_1"}, {44, "S_MEFS_MG_L902RTF_2"}, {45, "S_MEFS_MG_SomersaultL"},
     {46, "S_MEFS_MG_SomersaultR"}, {47, "S_MEFS_MG_R902RTF_1"}, {48, "S_MEFS_MG_R902RTF_2"},
 };
+Vec3 unit(const Vec3& v) {
+    const float size = length(v);
+    return size > 1e-6f ? v * (1.0f / size) : Vec3{};
+}
 // World position of a point of a character's own floor plane (x, z in its model space).
 Vec3 actor_floor_point(const Mat4& world, const Vec3& model) {
     return {world[0] * model[0] + world[8] * model[2] + world[12], world[13],
@@ -340,15 +344,23 @@ struct DriveSessionApp::Impl {
         const ActorKit* kit = nullptr;
         std::unique_ptr<EaglPlayer> player;
         float hurt_seen = -10, fired_seen = -10;
-        bool entering = false, armed = false, fired = false, dead = false, in_place = false;
-        // Where the figure is drawn while its clip carries it (an entrance) and once it is dead.
+        bool armed = false, fired = false, dead = false, in_place = false;
+        // The frame the clips play in: always for a script soldier, and for the others once dead.
         bool fixed = false;
         Vec3 base{};
         float base_yaw = 0;
         // The weapon once it has left the hand: where it is and how fast it is falling.
         std::optional<Mat4> dropped;
         float dropped_at = 0;
+        // A script soldier's state machine (AICharacterEnemyGround's states), run on the clips.
+        enum class State { Initial, Neutral, Arming, Armed, Aiming, Firing, Reloading, Unarming, Hurting, Dodging, Avoiding, Dying };
+        State state = State::Neutral;
+        bool puppet = false, first_burst = true, stepped = false, stepped_out = false, must_step = false;
+        int rounds = 25, last_step = -1;
+        float next_fire = 0;
+        EaglPose probe;
     };
+    unsigned soldier_seed = 0x5eed1234u;
     std::vector<SoldierAnim> soldier_anims;
     std::array<SshFile, 2> gun_shapes;
     std::array<driving_app::SceneRenderer::Handle, 2> soldier_guns{};
@@ -1272,9 +1284,8 @@ struct DriveSessionApp::Impl {
             }
         }
         if (auto* live = mission->alpine(); live && actor_renderer && soldier_mg && soldier_deaths) {
-            // Soldiers on foot (AICharacterEnemyGround): a scripted entrance or the default pose, the
-            // ready-to-fire stance once the sled is in range, a fire clip with each burst, an injury clip
-            // by the zone hit, and a death clip by zone or blast that is held on its last frame.
+            // Soldiers on foot (AICharacterEnemyGround), on the game's own clips. A script soldier's whole
+            // state machine runs here, because the clips decide when each state ends and where he stands.
             soldier_anims.resize(live->guards().size());
             const Vec3 bond = mission->session().player_position();
             for (std::size_t i = 0; i < live->guards().size(); ++i) {
@@ -1286,49 +1297,16 @@ struct DriveSessionApp::Impl {
                 const auto clip = [&](std::string_view name) {
                     return bank.find(std::string(bazooka ? "S_FSB_" : "S_FSMG_").append(name));
                 };
-                const auto ready = [&] { return clip(bazooka ? "DefaultPose" : "Fire0"); };
-                const auto root_point = [&] {
-                    return actor_floor_point(driving_app::actor_world_matrix(anim.base, anim.base_yaw),
-                                             anim.player->pose().translation[0]);
-                };
-                if (!anim.player) {
-                    if (!g.active || g.health <= 0) continue;
-                    const auto kit = actor_kits.find(kSoldierActors[std::size_t(std::clamp(g.look, 21, 23) - 21)]);
-                    const EaglClip* stand = clip("DefaultPose");
-                    if (kit == actor_kits.end() || !stand) continue;
-                    anim.kit = &kit->second;
-                    anim.player = std::make_unique<EaglPlayer>(*anim.kit->skeleton);
-                    const auto entry = std::ranges::find(kSoldierEntries, g.entry, &std::pair<int, std::string_view>::first);
-                    const EaglClip* entrance = entry != std::end(kSoldierEntries) && soldier_entries
-                        ? soldier_entries->find(entry->second) : nullptr;
-                    if (entrance && g.element >= 0) {
-                        // The entrance carries the soldier away from where he was placed, facing as placed.
-                        anim.entering = anim.fixed = anim.armed = true;
-                        anim.base = g.position;
-                        anim.base_yaw = g.facing;
-                        anim.player->play(*entrance);
-                    } else {
-                        anim.player->play(*stand, true);
-                    }
-                }
-                const unsigned pick = rider_pick++;
-                if (g.health <= 0 && !anim.dead) {
-                    anim.dead = true;
-                    if (anim.entering) anim.base = root_point();
-                    else anim.base = g.position, anim.base_yaw = g.yaw;
-                    const bool cut = anim.entering;
-                    anim.entering = false;
-                    anim.fixed = true;
-                    // PlayZoneInjuryAnim 0x11d9f0: a blast takes one of seven explosion deaths; a soldier
-                    // who must die in place one of four; otherwise the table by zone, where the upper-body
-                    // zones are rolled again and a head hit takes a body death three times in four.
+                // PlayZoneInjuryAnim 0x11d9f0: a blast takes one of seven explosion deaths; a soldier who must
+                // die in place one of four; otherwise the table by zone, where the upper-body zones are
+                // rolled again and a head hit takes a body death three times in four.
+                const auto death_clip = [&](unsigned pick) {
                     constexpr std::string_view by_zone[8][3] = {
                         {"DeathAbdo2"}, {"DeathHead0", "DeathHead1"}, {"DeathUpBodyR0", "DeathAbdo4"},
                         {"DeathUpBodyL0", "DeathUpBodyL2"}, {"DeathAbdo0"}, {"DeathAbdo1", "DeathAbdo2", "DeathAbdo3"},
                         {"DeathLegR0"}, {"DeathLegL0"}};
                     constexpr std::string_view in_place[] = {"DeathLegL0", "DeathUpBodyL0", "DeathUpBodyL2", "DeathUpBodyR0"};
                     std::string name = "S_FS_";
-                    anim.in_place = g.claustrophobic;
                     if (g.blown_off) {
                         name += "DeathExplosion" + std::to_string(pick % (g.claustrophobic ? 6u : 7u));
                     } else if (g.claustrophobic) {
@@ -1338,25 +1316,11 @@ struct DriveSessionApp::Impl {
                         if (zone == 1 && (pick >> 3) % 4 != 0) zone = 2 + (pick >> 5) % 4;
                         else if (zone >= 2 && zone <= 4) zone = 2 + (pick >> 5) % 4;
                         const auto& row = by_zone[zone];
-                        const unsigned count = row[2].empty() ? row[1].empty() ? 1u : 2u : 3u;
-                        name += row[pick % count];
+                        name += row[pick % (row[2].empty() ? row[1].empty() ? 1u : 2u : 3u)];
                     }
-                    if (const EaglClip* death = soldier_deaths->find(name)) {
-                        if (cut) anim.player->play(*death);
-                        else anim.player->cross_fade(*death);
-                    }
-                } else if (anim.dead) {
-                } else if (anim.entering) {
-                    if (anim.player->finished()) {
-                        live->guard_entry(i, false, root_point());
-                        anim.entering = anim.fixed = false;
-                        if (const EaglClip* stance = ready()) anim.player->play(*stance);
-                    } else {
-                        live->guard_entry(i, true, root_point());
-                    }
-                } else if (g.hurt_at > anim.hurt_seen) {
-                    anim.hurt_seen = g.hurt_at;
-                    anim.armed = true;
+                    return soldier_deaths->find(name);
+                };
+                const auto hurt_clip = [&](unsigned pick) {
                     constexpr std::string_view mg[8][3] = {
                         {"InjAbdo0"}, {"InjHead0"}, {"InjUpBodyR0"}, {"InjUpBodyL0", "InjUpBodyL1", "InjUpBodyL2"},
                         {"InjHead0"}, {"InjAbdo0"}, {"InjLegR0"}, {"InjLegL0"}};
@@ -1364,8 +1328,279 @@ struct DriveSessionApp::Impl {
                         {"InjAbdo0"}, {"InjHead0", "InjHead1"}, {"InjUpBodyR0"}, {"InjUpBodyL0", "InjUpBodyL1", "InjUpBodyL2"},
                         {"InjHead0"}, {"InjAbdo0"}, {"InjLegR0"}, {"InjLegL0", "InjLegL1"}};
                     const auto& row = (bazooka ? rocket : mg)[g.claustrophobic ? 3 : std::clamp(g.hit_zone, 0, 7)];
-                    const unsigned count = row[2].empty() ? row[1].empty() ? 1u : 2u : 3u;
-                    if (const EaglClip* hurt = clip(row[pick % count])) anim.player->cross_fade(*hurt);
+                    return clip(row[pick % (row[2].empty() ? row[1].empty() ? 1u : 2u : 3u)]);
+                };
+                if (g.element >= 0) {
+                    // A script soldier. Every clip plays in a frame (`base`, `base_yaw`); when a clip is
+                    // replaced the frame is moved so the new clip's first root pose lands on the old clip's
+                    // current one, which is how an entrance, a turn, a side-step or a run carries him.
+                    using State = SoldierAnim::State;
+                    const auto random = [&] {
+                        soldier_seed = soldier_seed * 1664525u + 1013904223u;
+                        return soldier_seed >> 8;
+                    };
+                    const auto chance = [&] { return float(random() & 0xffff) / 65536.0f; };
+                    const auto turn_of = [](const EaglPose& pose) { return 2.0f * std::atan2(pose.rotation[0].y, pose.rotation[0].w); };
+                    const auto wrap = [](float a) { return std::remainder(a, 6.2831853f); };
+                    const auto frame = [&] { return driving_app::actor_world_matrix(anim.base, anim.base_yaw); };
+                    const auto hold_root = [&](const Vec3& held, const Vec3& root) {
+                        const Vec3 at = actor_floor_point(driving_app::actor_world_matrix({0, 0, 0}, anim.base_yaw), root);
+                        anim.base = {held[0] - at[0], anim.base[1], held[2] - at[2]};
+                    };
+                    const auto start = [&](const EaglClip* next, bool fade) {
+                        if (!next) return;
+                        if (anim.player->clip()) {
+                            const EaglPose& now = anim.player->pose();
+                            sample(*next, 0, anim.probe);
+                            const Vec3 from = now.translation[0], to = anim.probe.translation[0];
+                            const float turn = wrap(turn_of(now) - turn_of(anim.probe));
+                            if (std::abs(turn) > 0.05f || std::hypot(from[0] - to[0], from[2] - to[2]) > 0.05f) {
+                                const Vec3 held = actor_floor_point(frame(), from);
+                                anim.base_yaw += turn;
+                                hold_root(held, to);
+                                fade = false;
+                            }
+                        }
+                        if (fade) anim.player->cross_fade(*next);
+                        else anim.player->play(*next);
+                    };
+                    // CurrentPositionRotateY: turn the frame about where he stands.
+                    const auto rotate = [&](float delta) {
+                        const Vec3 root = anim.player->pose().translation[0];
+                        const Vec3 held = actor_floor_point(frame(), root);
+                        anim.base_yaw += delta;
+                        hold_root(held, root);
+                    };
+                    if (!anim.player) {
+                        if (!g.active || g.health <= 0) continue;
+                        const auto kit = actor_kits.find(kSoldierActors[std::size_t(std::clamp(g.look, 21, 23) - 21)]);
+                        const EaglClip* stand = clip("DefaultPose");
+                        if (kit == actor_kits.end() || !stand) continue;
+                        anim.kit = &kit->second;
+                        anim.player = std::make_unique<EaglPlayer>(*anim.kit->skeleton);
+                        anim.probe.bind(*anim.kit->skeleton);
+                        anim.puppet = anim.fixed = true;
+                        anim.base = g.position;
+                        anim.base_yaw = g.facing;
+                        anim.rounds = bazooka ? 0 : 25;
+                        const auto entry = std::ranges::find(kSoldierEntries, g.entry, &std::pair<int, std::string_view>::first);
+                        const EaglClip* entrance = entry != std::end(kSoldierEntries) && soldier_entries
+                            ? soldier_entries->find(entry->second) : nullptr;
+                        anim.state = entrance ? State::Initial : State::Neutral;
+                        anim.player->play(entrance ? *entrance : *stand);
+                    }
+                    if (anim.state == State::Dying) {
+                        anim.player->advance(driving_app::kTickDt);
+                        continue;
+                    }
+                    if (g.health <= 0) {
+                        anim.dead = true;
+                        anim.in_place = g.claustrophobic;
+                        anim.state = State::Dying;
+                        start(death_clip(random()), true);
+                        continue;
+                    }
+                    if (!g.active) continue;
+                    anim.base[1] = g.position[1];
+                    const Vec3 stands = actor_floor_point(frame(), anim.player->pose().translation[0]);
+                    // Bearing error of the weapon (or of the body) to a point, in radians.
+                    const auto angle_to = [&](const Vec3& target, bool weapon) {
+                        float heading = anim.base_yaw + turn_of(anim.player->pose());
+                        if (const int hand = anim.kit->skeleton->find_bone("RWeapon"); weapon && hand >= 0) {
+                            std::array<Mat4, driving_app::ActorRenderer::kMaxBones> bones{};
+                            const std::size_t count = anim.kit->skeleton->bones.size();
+                            eagl_model_matrices(*anim.kit->skeleton, anim.player->pose(), std::span(bones).first(count));
+                            heading = anim.base_yaw + std::atan2(bones[std::size_t(hand)][8], bones[std::size_t(hand)][10]);
+                        }
+                        return wrap(std::atan2(target[0] - stands[0], target[2] - stands[2]) - heading);
+                    };
+                    // ThreatenedByVehicle 0x11cf80: any vehicle whose corridor (half width + 6 to each side,
+                    // four lengths ahead and behind) he stands in, moving or not. The sled's half width and
+                    // length are the port's.
+                    Vec3 car_forward{};
+                    bool car_left = false;
+                    const auto threatened = [&] {
+                        if (g.kind == 10) return false;
+                        const auto inside = [&](const Vec3& at, const Vec3& forward) {
+                            const Vec3 offset = stands - at;
+                            const float lateral = dot(unit(cross(Vec3{0, 1, 0}, forward)), offset);
+                            if (std::abs(lateral) > 0.6f + 6.0f || std::abs(dot(forward, offset)) >= 4.0f * 3.0f) return false;
+                            car_forward = forward;
+                            car_left = lateral < 0;
+                            return true;
+                        };
+                        if (inside(bond, mission->session().player_forward())) return true;
+                        for (const auto& other : live->guards())
+                            if (other.sled && other.active && other.health > 0 &&
+                                inside(other.position, {std::sin(other.yaw), 0, std::cos(other.yaw)})) return true;
+                        return false;
+                    };
+                    const EaglClip* run = clip("Run0");
+                    const EaglClip* stance = clip(bazooka ? "DefaultPose" : "Fire0");
+                    if (g.hurt_at > anim.hurt_seen) {
+                        anim.hurt_seen = g.hurt_at;
+                        anim.state = State::Hurting;
+                        start(hurt_clip(random()), true);
+                    } else if (anim.state != State::Dodging && anim.state != State::Hurting && run && threatened()) {
+                        // HandleInterrupts 0x11c640: out of any other state he runs.
+                        anim.state = State::Dodging;
+                        start(run, true);
+                    }
+                    const bool done = anim.player->finished();
+                    const bool in_range = length(bond - stands) < g.range;
+                    switch (anim.state) {
+                    case State::Initial:
+                    case State::Arming:
+                    case State::Hurting:
+                    case State::Reloading:
+                        if (done) anim.state = State::Armed;
+                        break;
+                    case State::Neutral:
+                        if (in_range) {
+                            anim.state = State::Arming;
+                            start(clip(bazooka ? "Relax2SRTF" : "Relax2RTF"), true);
+                        }
+                        break;
+                    case State::Unarming:
+                        if (done) anim.state = State::Neutral;
+                        break;
+                    case State::Aiming:
+                        // DoAiming 0x11bf80: each tick the frame turns by the weapon's error x dt x 10 while
+                        // the 45-degree turn clip plays; DoFiring does the same at x 0.5.
+                        rotate(angle_to(bond, true) * driving_app::kTickDt * 10.0f);
+                        if (done) anim.state = State::Armed;
+                        break;
+                    case State::Firing:
+                        rotate(angle_to(bond, true) * driving_app::kTickDt * 0.5f);
+                        if (done) anim.state = State::Armed;
+                        break;
+                    case State::Avoiding:
+                        if (done) {
+                            // The original steps back when he has left his avoid zone; the zone is not
+                            // kept here, so every side-step out is answered by one back.
+                            if (anim.stepped) anim.stepped_out = !anim.stepped_out;
+                            anim.must_step = anim.stepped_out;
+                            anim.state = State::Armed;
+                        }
+                        break;
+                    case State::Dodging:
+                        // DoRunning 0x11c2c0: he turns to a point 3 units out of the vehicle's corridor on
+                        // his side of it and runs on the clip's own travel until the corridor is clear.
+                        if (!anim.player->fading() && threatened()) {
+                            Vec3 side{car_forward[2], 0, -car_forward[0]};
+                            if (car_left) side = side * -1.0f;
+                            rotate(angle_to(stands + side * 3.0f, false) * driving_app::kTickDt * 10.0f);
+                        }
+                        if (done) {
+                            if (threatened()) start(run, false);
+                            else anim.state = State::Armed, start(stance, false);
+                        }
+                        break;
+                    case State::Dying:
+                        break;
+                    case State::Armed: {
+                        // DoArmed 0x11bbf0, in its order: out of range, reload, turn, avoid, fire.
+                        const float off = angle_to(bond, true);
+                        if (!in_range) {
+                            anim.state = State::Unarming;
+                            start(clip("RTF2Relax"), false);
+                        } else if (!bazooka && anim.rounds < 1) {
+                            anim.rounds = 25;
+                            anim.state = State::Reloading;
+                            start(clip("Reload0"), false);
+                        } else if (std::abs(off) > 0.218166f) {
+                            // TargetIsAcquired 0x11cd68: within 12.5 degrees. One 45-degree clip a side,
+                            // whatever the angle; the clip that turns him the right way is found by its
+                            // own root rotation.
+                            const EaglClip* left = clip("StandTurnL45");
+                            const EaglClip* right = clip("StandTurnR45");
+                            const auto turns = [&](const EaglClip* turn) {
+                                if (!turn) return 0.0f;
+                                sample(*turn, 0, anim.probe);
+                                const float first = turn_of(anim.probe);
+                                sample(*turn, float(turn->frames - 1), anim.probe);
+                                return wrap(turn_of(anim.probe) - first);
+                            };
+                            anim.state = State::Aiming;
+                            start(turns(left) * off > 0 ? left : right, false);
+                        } else {
+                            // AvoidThreat 0x11d608: a machine-gunner the script gave an avoid zone ducks or
+                            // side-steps when the player's aim passes through him (or one tick in a
+                            // hundred anyway). The body volume tested is the port's.
+                            bool avoid = false, duck = false;
+                            if (g.avoids && !bazooka) {
+                                const Vec3 eye = live->camera().eye, aim = unit(live->sight() - eye);
+                                const Vec3 centre = stands + Vec3{0, 0.95f, 0};
+                                if (anim.must_step || chance() < 0.01f) {
+                                    avoid = true;
+                                    duck = chance() < 0.5f;
+                                } else if (dot(aim, unit(centre - eye)) >= 0.70687f) {
+                                    const Vec3 point = eye + aim * dot(centre - eye, aim);
+                                    avoid = std::hypot(point[0] - centre[0], point[2] - centre[2]) < 0.525f &&
+                                            std::abs(point[1] - centre[1]) < 0.9f;
+                                    duck = point[1] - centre[1] > 0.5f;
+                                }
+                            }
+                            if (avoid) {
+                                anim.state = State::Avoiding;
+                                anim.stepped = !(duck && chance() < 0.5f);
+                                if (!anim.stepped) {
+                                    start(clip(random() & 1 ? "Duck" : "DuckFire"), false);
+                                } else {
+                                    int choice = int(random() & 1);
+                                    if (anim.must_step && anim.last_step == choice) choice ^= 1;
+                                    anim.last_step = choice;
+                                    anim.must_step = false;
+                                    constexpr std::string_view steps[] = {"SideStepL", "SideStepR", "SideStepFireL", "SideStepFireR"};
+                                    start(clip(steps[choice + 2 * int(random() & 1)]), false);
+                                }
+                            } else if (!g.hold_fire && live->clock() >= anim.next_fire) {
+                                // One round of the 25 goes with each fire animation, not each shot.
+                                anim.state = State::Firing;
+                                anim.rounds -= 1;
+                                anim.next_fire = live->clock() + 1.0f;
+                                constexpr std::string_view fire[] = {"Fire1", "Fire0", "Fire2", "Fire3", "Fire0", "Fire4"};
+                                const bool up = bond[1] - g.position[1] > 0.5f * length(bond - stands);
+                                const EaglClip* burst = up ? clip(bazooka ? (random() & 1 ? "FireUp0" : "FireUp1")
+                                                                           : (random() & 1 ? "FireUp0" : "FireUp1"))
+                                    : clip(bazooka ? "Fire0" : fire[anim.first_burst ? 0 : (random() * 6u >> 24) % 6]);
+                                anim.first_burst = false;
+                                start(burst, false);
+                            }
+                        }
+                        break;
+                    }
+                    }
+                    // Every Fire event of whatever clip is playing is one shot at the sled.
+                    anim.player->advance(driving_app::kTickDt, [&](const EaglEvent& event) {
+                        if (event.name.find("WeaponEvents_Fire") != std::string::npos) live->guard_shot(i, mission->session());
+                    });
+                    live->guard_puppet(i, actor_floor_point(frame(), anim.player->pose().translation[0]), anim.base_yaw);
+                    continue;
+                }
+                if (!anim.player) {
+                    if (!g.active || g.health <= 0) continue;
+                    const auto kit = actor_kits.find(kSoldierActors[std::size_t(std::clamp(g.look, 21, 23) - 21)]);
+                    const EaglClip* stand = clip("DefaultPose");
+                    if (kit == actor_kits.end() || !stand) continue;
+                    anim.kit = &kit->second;
+                    anim.player = std::make_unique<EaglPlayer>(*anim.kit->skeleton);
+                    anim.player->play(*stand, true);
+                }
+                // A soldier the port stages itself (a checkpoint start, where no script runs): it stands
+                // and walks where the mission code puts it.
+                const unsigned pick = rider_pick++;
+                if (g.health <= 0 && !anim.dead) {
+                    anim.dead = true;
+                    anim.base = g.position, anim.base_yaw = g.yaw;
+                    anim.fixed = true;
+                    anim.in_place = g.claustrophobic;
+                    if (const EaglClip* death = death_clip(pick)) anim.player->cross_fade(*death);
+                } else if (anim.dead) {
+                } else if (g.hurt_at > anim.hurt_seen) {
+                    anim.hurt_seen = g.hurt_at;
+                    anim.armed = true;
+                    if (const EaglClip* hurt = hurt_clip(pick)) anim.player->cross_fade(*hurt);
                 } else if (g.step_distance > 0.001f) {
                     const EaglClip* run = clip("Run0");
                     if (run && anim.player->clip() != run) anim.player->cross_fade(*run, true);
