@@ -390,6 +390,10 @@ Mission::Mission(DrivingLevel& level, const std::string& car, bool alpine_gunner
     else if (v == "MIS4") {
         objective_ = "Rendezvous with Q at the extraction point";
         start_vanquish_checkpoint(checkpoint);
+        // A fresh start in the mission's own car runs the mission's script; checkpoint starts keep the
+        // hand-made cues, as the script's state at those points is not reconstructed.
+        const bool fresh = checkpoint == DrivingCheckpoint::Garage || checkpoint == DrivingCheckpoint::VanquishStart;
+        if (fresh && session_.car() == level_.desc().player_car) start_mission_script(difficulty);
     }
     else if (v == "MIS11") {
         objective_ = "Make it to the beach undetected";
@@ -1022,6 +1026,7 @@ void Mission::tick(const PadState& pad) {
     if (level_.desc().viv == "MIS4") {
         if (begin_vanquish_bridge(before_motion)) return;
         tick_vanquish_script(before_motion);
+        tick_mission_script();
     }
     if (paris_chase_) tick_paris_chase(before_motion);
     if (level_.desc().viv == "MIS4" || paris_chase_) tick_q_smoke();
@@ -2162,15 +2167,14 @@ void Mission::tick_vanquish_script(const Vec3& previous) {
             sfx_.push_back({"SFX_par_smkscrnInit", trigger.pos, 0.8f});
             message("Use your Q-Smoke to shake pursuers", 5.0f);
         }
+        // With the script running, its own events bring the actors on and play the radio lines.
+        if (script_) return true;
         for (const auto& cue : kVanquishActorCues) {
             if (cue.element == trigger.element) set_vanquish_actor(cue.slot, cue.role, cue.visible);
         }
         const auto radio = std::ranges::find(kVanquishRadioCues, trigger.element, &VanquishRadioCue::element);
-        if (radio != std::end(kVanquishRadioCues) &&
-            std::ranges::find(played_vanquish_radio_, radio->stream) == played_vanquish_radio_.end()) {
-            played_vanquish_radio_.push_back(radio->stream);
+        if (radio != std::end(kVanquishRadioCues) && vanquish_radio_once(radio->stream))
             sfx_.push_back({std::string(radio->stream), trigger.pos, 1.0f, true});
-        }
         return true;
     });
 }

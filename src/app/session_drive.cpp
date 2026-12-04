@@ -1000,6 +1000,9 @@ struct DriveSessionApp::Impl {
         try {
             if (const auto dir = find_driving_dir(ctx.gamedir)) {
                 DrivingMission data(*dir, std::string(desc->viv));
+                // Kept open so a stream a mission script names can be read when it is first asked for.
+                alpine_streams = std::make_unique<DrivingMission>(*dir, std::string(desc->viv));
+                alpine_speech_archive = alpine_streams->open_speech("EN");
                 drive_audio = std::make_unique<audio::DrivingAudio>();
                 drive_audio->load_level(data, desc->track);
                 if (!drive_audio->open_device()) {
@@ -1040,8 +1043,6 @@ struct DriveSessionApp::Impl {
                 sled_idle = drive_audio->play_sample("Engine", "SFX_Idle", {.volume = 0.53f * volume});
                 sled_cruise = drive_audio->play_sample("Engine", "SFX_sno_cruz", {.volume = 0.005f});
                 sled_snow = drive_audio->play_sample("Generic", "SFX_sno_snowRN", {.volume = 0.005f});
-                alpine_streams = std::make_unique<DrivingMission>(*dir, std::string(desc->viv));
-                alpine_speech_archive = alpine_streams->open_speech("EN");
                 if (auto archive = data.open_speech("EN")) {
                     for (std::size_t i = 0; i < alpine_speech.size(); ++i)
                         if (const auto* entry = archive->find(driving_app::AlpineEscape::kSpeech[i]))
@@ -1158,6 +1159,8 @@ struct DriveSessionApp::Impl {
             if (sound.speech) {
                 if (island && std::ranges::find(kIslandRouteRadio, sound.name,
                         &std::pair<int, std::string_view>::second) != std::end(kIslandRouteRadio)) continue;
+                // A line the mission's script names that was not loaded up front.
+                if (!driving_radio.contains(sound.name) && alpine_speech_archive) load_driving_radio(*alpine_speech_archive, sound.name);
                 if (const auto clip = driving_radio.find(sound.name); clip != driving_radio.end()) {
                     const audio::DrivingStreamParams params{.volume = gain * sound.volume};
                     const std::string_view cue = sound.name;

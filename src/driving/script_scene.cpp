@@ -108,8 +108,11 @@ bool ScriptScene::event(const ScriptEvent& event, float clock, std::vector<Sound
         const ScriptArg* kind = arg(0, Kind::Text);
         const ScriptArg* stream = arg(1, Kind::Text);
         if (!kind || !stream) return true;
-        const bool music = kind->text == "music";
-        if (!music && kind->text != "speech" && kind->text != "NIS") return true;
+        // The kind is written "NIS" in one mission and "nis" in another.
+        std::string type = kind->text;
+        std::ranges::transform(type, type.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        const bool music = type == "music";
+        if (!music && type != "speech" && type != "nis") return true;
         std::string file = stream->text + ".asf";
         std::ranges::transform(file, file.begin(), [](unsigned char c) { return char(std::tolower(c)); });
         const bool loop = event.args.size() > 3 && event.args[3].as_int() != 0;

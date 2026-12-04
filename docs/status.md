@@ -1059,3 +1059,32 @@ Goal: another driving mission should run on the script without a hand-built host
   cameras on the chalet, the cave jump from above with the helicopter. Runs holding fire: easy and medium
   complete, hard fails in the gate hold as before; the six checkpoint starts, alps2, paris and underwater run.
 
+### Enemies Vanquished (alps2): the mission script now runs, for the AI cast, traffic and speech
+
+- **What runs.** On a fresh start in the Vanquish, `Mission` owns a `ScriptRuntime` and a `ScriptScene`
+  (`src/driving/mission_script.cpp`). The player's car and every live AI car are offered to the triggers each
+  tick and the rules, stages and timers run. Handled events: `EActivateAIElement` (the car appears and takes
+  the role of its default command), `EAICommand` (role of the new command), `EDeactivateAIElement` /
+  `EKillAIElement` (the car leaves), `EChangeMaxTraffic`, and the speech / cutscene `EStreamEvent`s with
+  prebuffer and release. Speech lines not loaded up front are read from the archive on first use.
+- **Role from a command** (the port's `AiDriver` still does the driving): attack modes 13 to 15, or "go to
+  the target" with the player as target, chase; a spline is scripted flight; a route driven without an attack
+  runs away; anything else holds its place.
+- **Against the old hand tables.** The 35 hand-made actor cues agree with the script's lists under that rule
+  in all but two rows (the hand table also hid sled 12 at list 236, and treated list 306 as removing police
+  car 0 where the script gives it a hold command). The script has over 50 further cast changes the tables
+  never had: police and henchman cars placed and ordered at later triggers, the ice-lake sleds' commands, the
+  airstrip wave, the cargo plane. Those now happen.
+- **Checked only by a tour, not by play.** A temporary harness moved the car through the 293 player triggers
+  in nearest-neighbour order: 29 activations, 21 commands, 4 kills, 4 traffic changes and 10 streams fired in
+  an order that reads as the mission (start, village, market, bridge jump, ice lake, airstrip), with no fault.
+  Nobody has driven it. The start screen looks as before.
+- **Still the port's own staging, alongside the script:** the bridge jump, the extraction and airstrip
+  finale, objectives and messages, the smoke gadget hand-out, the music, the helicopters' routes and the
+  cargo plane's flight. The stream lines that staging plays itself are dropped from the script's so nothing
+  plays twice. Not handled yet: `EPlayerLose` / `EPlayerWin`, `EResetPlayerCarPos`, `EForceCarStop`,
+  cameras, power-ups, `ESetSpecialWeapon`, `EGadgetOn`, `EAIElementSetVehicleParams`, `ESetJumpGravity`,
+  soldiers on foot (elements 3, 4, 21, 25, 26).
+- Checkpoint starts do not run the script and keep the hand tables.
+- `ScriptScene` reads the stream kind without regard to case (`NIS` in Alpine Escape, `nis` here).
+

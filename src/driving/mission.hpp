@@ -16,6 +16,8 @@
 #include "driving/paris_intro.hpp"
 #include "driving/road_network.hpp"
 #include "driving/scene_path.hpp"
+#include "driving/script_runtime.hpp"
+#include "driving/script_scene.hpp"
 #include "game/input.hpp"
 
 namespace nf::driving {
@@ -103,7 +105,7 @@ struct DescentMine {
     bool active = true;
 };
 
-class Mission {
+class Mission : private ScriptRuntime::Host {
 public:
     // `car` empty = the mission default (player_car_for()).
     Mission(DrivingLevel& level, const std::string& car, bool alpine_gunner = false,
@@ -285,6 +287,15 @@ private:
     std::optional<Mat4> paris_van_scene_pose(const AiCar& actor) const;
     void set_paris_actor(int slot, AiRole role, bool active = true);
     void tick_vanquish_script(const Vec3& previous);
+    // The mission's own script (driving/script_runtime), where a mission runs on it. So far: the second Alps
+    // mission from a fresh start, for which AI elements appear, change orders and leave as the script says,
+    // traffic density follows it and its speech streams play. See mission_script.cpp.
+    void start_mission_script(int difficulty);
+    void tick_mission_script();
+    void event(const ScriptEvent& event, bool immediate) override;
+    float target_health(int kind, int ai_element) override;
+    std::optional<AiRole> role_of_command(int command) const;
+    bool vanquish_radio_once(std::string_view stream);
     void start_vanquish_checkpoint(DrivingCheckpoint checkpoint);
     void load_vanquish_finale();
     void begin_vanquish_extraction();
@@ -443,6 +454,8 @@ private:
     std::unique_ptr<DescentOpening> descent_;
     std::optional<CameraPose> descent_camera_;
     std::vector<Trigger> vanquish_triggers_;
+    std::unique_ptr<ScriptRuntime> script_;
+    std::unique_ptr<ScriptScene> script_scene_;
     ScenePath vanquish_bridge_camera_, vanquish_bridge_car_;
     std::optional<Trigger> vanquish_bridge_trigger_;
     std::optional<CameraPose> vanquish_scene_camera_;
