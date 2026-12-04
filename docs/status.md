@@ -627,3 +627,41 @@ Inferred or missing:
 - Checked by forcing shots in headless runs: the tank, the ammo shack (via its barrels) and the tower
   (via its barrels) all break up on their tracks. The gondola, gate control and castle shed were not
   looked at. Not played.
+
+### Alpine Escape: damage, win, the grate, and dead script (uncommitted)
+
+- `EDamagePlayer(800)` is applied as 10 on the port's 100 scale (800 of 8000). Confirmed arriving in a
+  headless run at the drain grate.
+- The drain grate follows its trigger pair: shot (trigger 123) it breaks with no harm; driven into
+  (trigger 124) it costs the 800. `grate_broken_` is set when trigger 123 is disabled.
+- `EPlayerWin` ends the mission (`trail_end()`), alongside the port's own end stage.
+- **Correction.** An earlier version of this section said `SRuleDifficulty` never fires and that stage 16
+  is never entered. Both were wrong, and a playthrough on the PS2 showed it. The rule classes are not in
+  type order in the code: the factory's jump table (`0x3979a0`) sends type 11 (`SRuleCollision`) to the
+  class whose test is `return 0` (`0x20aec0`), and type 13 to `0x20aa20`.
+- **`SRuleDifficulty`** (test `0x20aac0`): the parameter is a mask over the manager's difficulty word
+  (+952): bit 0 easy, bit 1 medium, bit 2 hard. So 3 = easy or medium, 4 = hard, 1 = easy, 6 = medium
+  or hard. Implemented; `ScriptRuntime::set_difficulty` takes the mission's difficulty.
+- **Props own event lists.** Every article group can hold `el` lists of its own (`Castle_Door_Left` 14
+  events, `ammo_shack` 25, `LookOutTowerExplosion` 18, `CastleShed` 33, `BigBridgeExplosion` 35 ...). The
+  runtime only loads the mission group's. `Castle_Door_Left` `el#4` is `event 130` then `ECallStage(16)`:
+  the door calls the gate-opening stage when it is destroyed. How a prop's lists are bound to its
+  damage states is not decoded.
+- **The castle gate, three ways** (confirmed on the PS2 by the user):
+  1. Shoot the control (trigger 104) before x = 1604: the leaves stop and the sled runs through.
+  2. Blow the closed gate up: the door's list calls stage 16 (`el#364`: objective, timer 4 stopped,
+     speed 0.8). The port's grenade hit now calls `ScriptRuntime::call_stage(16)`.
+  3. Thirty seconds into the hold, stage 20's difficulty rules order the helicopter (element 48) to fire:
+     command 49, at the gate, on easy and medium; command 50, at the ground just short of it, on hard.
+     The port lands a strike on the gate `kGateRocketSeconds` (2 s, the port's number) after command 49
+     and calls stage 16. The helicopter and rocket are not drawn. Command 50 is not handled.
+  A headless run with no input now finishes the mission by way of 3.
+- **Speech and cutscene audio** come from the script's `EStreamEvent` lines when it runs: `speech` and
+  `NIS` streams play `<name>.asf` from the mission's speech bank. `garagedeux` (56 s) is the whole
+  garage scene, Zoe hot-wiring the sled included; `roadcrash` (12.4 s) is the road collision. The port's
+  hand-picked lines are skipped with the script, except the token jingle and `snowcave`. `music` streams
+  (`nointro`) are not handled here.
+- Seen in the data, not built: the road "explosion" is a staged collision (trigger 207 plays `roadcrash`;
+  the splines `path_CollisionSnowMobile`, `path_CollisionCamera1/2` belong to it); enemy sleds are
+  kind-1 AI elements of two models, `small_snowmobile` and `supersnow`, whose records differ in the
+  words at +0x7C onward (1 against 2, the likely rider count).

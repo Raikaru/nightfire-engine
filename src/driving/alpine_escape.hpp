@@ -99,7 +99,7 @@ public:
     bool chalet_rail_broken(std::size_t rail) const { return chalet_rail_at_[rail] >= 0; }
 
     AlpineEscape(DriveSession& session, const CarpFile& carp, const MissionData& data, const TrackRenderExtras& extras,
-                 DrivingCheckpoint checkpoint = DrivingCheckpoint::Garage);
+                 DrivingCheckpoint checkpoint = DrivingCheckpoint::Garage, int difficulty = 0);
 
     // Returns incoming damage this tick. Sound events use the common driving mixer.
     float tick(const PadState& pad, DriveSession& session, std::vector<SoundEvent>& sounds);
@@ -143,7 +143,7 @@ public:
     bool chalet_window_broken() const { return chalet_window_at_ >= 0; }
     float chalet_door_age() const { return clock_ - chalet_door_at_; }
     float chalet_window_age() const { return clock_ - chalet_window_at_; }
-    bool trail_end() const { return stage_ == Stage::TrailEnd; }
+    bool trail_end() const { return stage_ == Stage::TrailEnd || script_won_; }
     bool grate_broken() const { return grate_broken_; }
     bool gate_waiting() const { return stage_ == Stage::GateHold; }
     bool gate_destroyed() const { return gate_destroyed_; }
@@ -289,6 +289,9 @@ private:
     float gate_closure_ = 0;
     std::map<std::size_t, float> prop_played_at_;   // EPlaySystemAnim by instance
     float gate_closing_since_ = -1;   // EPathChangeThrottleStatic on the gate leaves
+    float gate_rocket_at_ = -1;       // the helicopter's rocket reaches the gate (EAICommand 49)
+    float script_damage_ = 0;         // EDamagePlayer, waiting for this tick's damage total
+    bool script_won_ = false;         // EPlayerWin
     bool gate_stopped_ = false;       // the gate control was shot before the leaves met
     int grenade_ammo_ = 0;
     Projectile grenade_{};

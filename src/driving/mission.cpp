@@ -194,7 +194,7 @@ Mission::Mission(DrivingLevel& level, const std::string& car, bool alpine_gunner
         enemy_rocket_damage_scale_ = scales[std::clamp(difficulty, 0, 2)];
     }
     if (alpine_gunner && level.desc().viv == "MIS3" && session_.car() == "supersnow") {
-        alpine_ = std::make_unique<AlpineEscape>(session_, level.carp(), data_, level.render_extras(), checkpoint);
+        alpine_ = std::make_unique<AlpineEscape>(session_, level.carp(), data_, level.render_extras(), checkpoint, difficulty);
         spawn_ai(true);
         hud_.objective = alpine_->objective();
         return;

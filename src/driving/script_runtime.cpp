@@ -415,6 +415,11 @@ bool ScriptRuntime::test(ScriptRule& rule, Host& host) {
         return crossed(timers_[std::size_t(timer)].seconds, p[2].as_float(), p[1].as_int() != 0);
     }
     case 10: return host.target_property(target_kind, target, p[2].word, p[3].as_int());   // SRuleProperty
+    case 13: {                                                                  // SRuleDifficulty (0x20aac0)
+        // A mask: bit 0 easy, bit 1 medium, bit 2 hard.
+        const std::uint32_t mask = p[0].word;
+        return (mask & 1 && difficulty_ == 0) || (mask & 2 && difficulty_ == 1) || (mask & 4 && difficulty_ == 2);
+    }
     case 14: {                                                                  // SRuleProgCounter (0x20af78)
         const int value = counter(p[0].as_int()), against = p[2].as_int();
         switch (p[1].as_int()) {
@@ -426,7 +431,9 @@ bool ScriptRuntime::test(ScriptRule& rule, Host& host) {
         default: return false;
         }
     }
-    default: return false;   // not implemented yet: ammo, damage, PIP, range, speed, collision, player dir, difficulty
+    // Not implemented yet: ammo, damage, PIP, range, speed, player dir. SRuleCollision (type 11, 0x20aec0)
+    // is `return 0` in the original.
+    default: return false;
     }
 }
 
@@ -439,6 +446,11 @@ void ScriptRuntime::process_rule_list(int stage, Host& host) {
         run_list(rule.list, host);
         if (rule.once) rule.enabled = false;
     }
+}
+
+void ScriptRuntime::call_stage(int stage, Host& host) {
+    process_rule_list(stage, host);
+    drain(host);
 }
 
 void ScriptRuntime::tick(float seconds, Host& host) {

@@ -113,6 +113,12 @@ public:
     // the event queue (EventManager::RunEvents).
     void tick(float seconds, Host& host);
 
+    // SMissionManager::CallStage (0x206310): run that stage's rules once, now. Props call it from their own
+    // event lists (the castle gate's door calls stage 16 when it is destroyed).
+    void call_stage(int stage, Host& host);
+    // 0 easy, 1 medium, 2 hard (manager +952), read by SRuleDifficulty.
+    void set_difficulty(int difficulty) { difficulty_ = difficulty; }
+
     int stage() const { return stage_; }
     float timer_seconds(int timer) const;
     int counter(int index) const { return index >= 0 && index < kCounters ? counters_[std::size_t(index)] : 0; }
@@ -146,7 +152,7 @@ private:
     std::array<int, kCounters> thresholds_{};
     std::vector<bool> programmer_events_;
     bool running_ = false;
-    int stage_ = 0, pending_stage_ = 0;
+    int stage_ = 0, pending_stage_ = 0, difficulty_ = 0;
 };
 
 }  // namespace nf::driving

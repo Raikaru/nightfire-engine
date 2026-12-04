@@ -23,6 +23,8 @@ constexpr Vec3 kDoorRight{0.5f, 0, -0.866f};
 constexpr float kAimRange = 120.0f;
 constexpr float kGateCloseSeconds = 12.0f;
 constexpr float kBlastTriggerRadius = 1.0f;
+constexpr float kGateRocketSeconds = 2.0f;
+constexpr std::size_t kGrateShotTrigger = 123;
 constexpr std::size_t kPropaneTankInstance = 3387;
 constexpr Vec3 kPropaneTank{204.6f, 11.4f, -430.6f};
 // The assist moves the sight, never the view. The cone sizes are the port's, not read from the original.
@@ -106,7 +108,7 @@ std::vector<Vec3> path_positions(const CarpFile& carp, std::string_view name) {
 }  // namespace
 
 AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const MissionData& data,
-                           const TrackRenderExtras& extras, DrivingCheckpoint checkpoint)
+                           const TrackRenderExtras& extras, DrivingCheckpoint checkpoint, int difficulty)
     : course_y_(kGarageStart[1] - Snowmobile::kRideHeight) {
     if (data.route.size() < 256) throw FormatError("MIS3 snowmobile route is incomplete");
     session.sled().set_scripted_pose(kGarageStart, heading_, 0);
@@ -236,6 +238,7 @@ AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const Mi
     shutter_opened_at_.fill(-1.0f);
     if (scripted) {
         script_ = std::make_unique<ScriptRuntime>(carp);
+        script_->set_difficulty(std::clamp(difficulty, 0, 2));
         script_yaw_ = yaw_;
         for (const CarpEntry* entry : carp.find("AISp")) {
             const Bytes bytes = carp.payload(*entry, entry->size);
@@ -387,6 +390,28 @@ void AlpineEscape::event(const ScriptEvent& event, bool) {
         if (sound->text == "SFX_hugeexp" && !garage_destroyed()) script_garage_blast_ = true;
         script_sounds_->push_back({sound->text, script_->triggers()[std::size_t(where->index)].pos, 0.85f, false,
                                    bank->text});
+    } else if (name == "EStreamEvent") {
+        // Speech lines and the cutscene tracks ("NIS": garagedeux is the whole garage scene, with Zoe
+        // hot-wiring the sled). Music streams are left to the mission's music player.
+        const ScriptArg* kind = arg(0, Kind::Text);
+        const ScriptArg* stream = arg(1, Kind::Text);
+        if (!kind || !stream || !script_sounds_ || (kind->text != "speech" && kind->text != "NIS")) return;
+        std::string file = stream->text + ".asf";
+        std::ranges::transform(file, file.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        script_sounds_->push_back({file, {}, 1.0f, true});
+    } else if (name == "EAICommand") {
+        // Thirty seconds into the gate hold the helicopter (element 48) is ordered to fire at the gate
+        // (command 49, easy and medium). The helicopter and its rocket are not drawn or flown yet; the
+        // strike lands after a flight time that is the port's.
+        const ScriptArg* command = arg(0, Kind::AiController);
+        const ScriptArg* who = arg(2, Kind::AiElement);
+        if (command && who && command->index == 49 && who->index == 48 && gate_rocket_at_ < 0)
+            gate_rocket_at_ = clock_ + kGateRocketSeconds;
+    } else if (name == "EDamagePlayer") {
+        // Points of the player's 8000, on the port's scale of 100 (driving into the drain grate: 800).
+        if (!event.args.empty()) script_damage_ += event.args[0].as_float() * (100.0f / 8000.0f);
+    } else if (name == "EPlayerWin") {
+        script_won_ = true;
     } else if (name == "ESpawnExplosionStatic") {
         // A fireball and its sound at a trigger's position. It harms nothing here and fires no trigger; the
         // other arguments (0, 2, 2, 20, 9 or 0, 0) are not decoded.
@@ -773,11 +798,11 @@ void AlpineEscape::update_chalet(const DriveSession& session, std::vector<SoundE
         }
         if (!chalet_spoke_ && length(sled - chalet_speech_.pos) < chalet_speech_.radius) {
             chalet_spoke_ = true;
-            sounds.push_back({std::string(kSpeech[9]), {}, 1.0f, true});
+            if (!script_) sounds.push_back({std::string(kSpeech[9]), {}, 1.0f, true});
         }
         if (!chalet_mix_started_ && length(sled - chalet_mix_.pos) < chalet_mix_.radius) {
             chalet_mix_started_ = true;
-            sounds.push_back({std::string(kSpeech[7]), {}, 0.93f, true});
+            if (!script_) sounds.push_back({std::string(kSpeech[7]), {}, 0.93f, true});
         }
     }
     if (stage_ == Stage::ChaletExit && !chalet_window_broken() && sled[0] > kChaletWindow[0]) {
@@ -1359,6 +1384,8 @@ void AlpineEscape::update_grenade(const DriveSession& session, std::vector<Sound
         gate_destroyed_ = true;
         grenade_.life = 0;
         explode(kGateCenter, 1.0f, 6.6f, "SFX_sno_LrgExp", session, sounds);
+        // The door's own event list calls stage 16 when it is destroyed (Castle_Door_Left el#4).
+        if (script_) script_->call_stage(16, *this);
     } else if (impact || grenade_.life <= 0) {
         grenade_.life = 0;
         explode(grenade_.pos + kUp * 0.1f, 0.6f, 4.5f, "SFX_sno_SmallExp", session, sounds);
@@ -1391,6 +1418,14 @@ float AlpineEscape::tick(const PadState& pad, DriveSession& session, std::vector
         sled.half = kSledTriggerHalf;
         script_->touch(sled, ScriptRuntime::kToucherPlayer, *this);
         script_->tick(kStep, *this);
+        // The drain grate is a pair of fire-once triggers: shot (123: 20000 points, and the sled passes
+        // unharmed) or driven into (124: EDamagePlayer 800). Either way trigger 123 ends up disabled.
+        if (!script_->triggers()[kGrateShotTrigger].enabled()) grate_broken_ = true;
+        if (gate_rocket_at_ >= 0 && clock_ >= gate_rocket_at_ && !gate_destroyed_ && !gate_stopped_) {
+            gate_destroyed_ = true;
+            explode(kGateCenter, 1.0f, 6.6f, "SFX_sno_LrgExp", session, sounds);
+            script_->call_stage(16, *this);
+        }
         script_sounds_ = nullptr;
     }
     advance_driver(session);
@@ -1436,7 +1471,7 @@ float AlpineEscape::tick(const PadState& pad, DriveSession& session, std::vector
         sounds.push_back({"SFX_PowerupWeap", session.player_position(), 0.85f});
     }
     if (starting)
-        sounds.push_back({std::string(kSpeech[0]), {}, 1.0f, true});
+        if (!script_) sounds.push_back({std::string(kSpeech[0]), {}, 1.0f, true});
     if (door_was_closed && door_lift_ > 0)
         sounds.push_back({"SFX_sno_garagedoor", kGarageDoor, 0.85f});
     if (grate_was_intact && grate_broken_)
@@ -1444,19 +1479,23 @@ float AlpineEscape::tick(const PadState& pad, DriveSession& session, std::vector
     if (script_ && exit_was_closed && exit_door_lift_ > 0)
         sounds.push_back({"SFX_sno_garagedoor", kExitDoor, 0.85f});
     if (previous_stage != stage_) {
-        if (stage_ == Stage::Escape) {
-            if (!script_) sounds.push_back({"SFX_sno_garagedoor", kExitDoor, 0.85f});
-            sounds.push_back({std::string(kSpeech[1]), {}, 1.0f, true});
-        } else if (stage_ == Stage::Chase)
-            sounds.push_back({std::string(kSpeech[2]), {}, 1.0f, true});
-        else if (stage_ == Stage::HeadOn)
-            sounds.push_back({std::string(kSpeech[3]), {}, 0.88f, true});
-        else if (stage_ == Stage::GateCut)
-            sounds.push_back({std::string(kSpeech[4]), {}, 0.93f, true});
-        else if (stage_ == Stage::BridgeCut)
-            sounds.push_back({std::string(kSpeech[6]), {}, 0.93f, true});
-        else if (stage_ == Stage::CaveJump)
+        // With the script, speech and cutscene audio come from its EStreamEvent lines instead.
+        if (stage_ == Stage::CaveJump) {
             sounds.push_back({std::string(kSpeech[8]), {}, 0.93f, true});
+        } else if (!script_) {
+            if (stage_ == Stage::Escape) {
+                sounds.push_back({"SFX_sno_garagedoor", kExitDoor, 0.85f});
+                sounds.push_back({std::string(kSpeech[1]), {}, 1.0f, true});
+            } else if (stage_ == Stage::Chase) {
+                sounds.push_back({std::string(kSpeech[2]), {}, 1.0f, true});
+            } else if (stage_ == Stage::HeadOn) {
+                sounds.push_back({std::string(kSpeech[3]), {}, 0.88f, true});
+            } else if (stage_ == Stage::GateCut) {
+                sounds.push_back({std::string(kSpeech[4]), {}, 0.93f, true});
+            } else if (stage_ == Stage::BridgeCut) {
+                sounds.push_back({std::string(kSpeech[6]), {}, 0.93f, true});
+            }
+        }
     }
     update_camera(session);
     if (pursuing_helicopter() && !ravine_armor_collected_ &&
@@ -1468,6 +1507,8 @@ float AlpineEscape::tick(const PadState& pad, DriveSession& session, std::vector
     const float guard_damage = tick_guards(session, sounds);
     float damage = guard_damage + tick_helicopter_attack(session, sounds);
     if (immune_) damage = 0;
+    damage += script_damage_;
+    script_damage_ = 0;
     if (exterior()) update_camera(session);
     took_damage_ = damage > 0;
     const float absorbed = std::min(armor_points_, damage);
