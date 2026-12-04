@@ -94,6 +94,9 @@ public:
         float turret_interval = -1;
         int turret_modifier = 0;
         float turret_sound_at = 0;
+        // The AICo command in force: which tagged route the sled drives and how its speed is chosen.
+        int command = -1, order = -1, route = -1, attack = 0;   // default command, command in force
+        float route_s = 0, drive_speed = 0, limit = 0, min_distance = 0, scaler = 1;
         // A script soldier's record values (AIEl +0x68, +0x64, +0x74): chance in percent of an exactly aimed
         // shot, damage modifier in percent, and firing range.
         int accuracy = 0, damage_modifier = 0;
@@ -251,7 +254,13 @@ private:
     std::uint32_t soldier_random_ = 0x1234567u;
     float soldier_shot(const Guard& guard, float distance);
     float soldier_shot(int accuracy, int damage_modifier, float distance);
-    void set_turret(Guard& guard, int command);
+    void set_command(Guard& guard, int command);
+    float drive_script_sled(Guard& guard, const DriveSession& session, std::vector<SoundEvent>& sounds);
+    struct Route {
+        std::vector<Vec3> points;
+        std::vector<float> distances;
+    };
+    std::map<int, Route> routes_;
     int difficulty_ = 0;
     bool head_on_cut_ = false, gate_cut_ = false, cut_over_ = false;
     float road_speed(const Vec3& position) const;

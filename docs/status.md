@@ -725,3 +725,30 @@ Built from them:
   port's patterns.
 - Checked with headless runs: firing and idle runs both complete on easy, a firing run completes on
   hard, and a tally showed single-seat riders dying in 5 hits and drivers in 34 to 40. Not played.
+
+### Alpine Escape: enemy sleds on their own routes (uncommitted)
+
+- **Tagged routes.** A road segment (`rs`, 100 bytes) with flag `0x8` at +80 belongs to the route in byte
+  +90, in the order of the halfword at +84 (the next halfword counts down). Alpine Escape has routes 2,
+  6, 7, 11, 12, 13, 14, 17, 23 and 28 besides the player's road (0); each is one clean chain. The first
+  wave's three (2, 7, 17) all end at the drain grate, 14 runs toward the player for the head-on, 13 and
+  28 end at the two forest kill triggers, 6, 11 and 12 at the late ones.
+- **Commands.** Waking a sled applies its default AICo command (AIEl +0xF8) and `EAICommand` replaces it;
+  a repeat of the command in force is ignored, as in the original. `AlpineEscape::set_command` holds the
+  fourteen sled commands' route, attack mode, speed limit, start speed, min distance, scaler and turret
+  settings as a table copied from the level's records (the host does not read `AICo` itself yet).
+- **Speed** follows `AIGroundVehicle::DoAttackMode` (0x12e808). Mode 13, read again by hand: on a route,
+  a sled whose forward is more than 45 degrees off the direction to its target drops to 0.6 of the
+  target's speed (so one that gets ahead lets the player catch up); inside the min distance it holds 0.8
+  of the target's speed when the target is ahead, else pushes on; beyond it, it runs at up to its limit.
+  Modes 12, 14 and 15 are as the decode describes them. Left out: rams, the `1.25 x (two lengths)` floor
+  on the min distance, mode 15's difficulty factor and smoke timer.
+- **Movement** is along the route's centre line, snapped to the ground. The original steers a physical
+  sled at a point kept ahead on the route, with lane choice and collision avoidance; none of that is
+  modelled, and the rate at which a sled gains speed (10 a second per second) is the port's.
+- The head-on rider now waits at its spawn until command 3 (3.8 s into stage 2) sends it down route 14.
+  The chalet pursuer (element 2, a spline command) keeps its old staging. The hand-made lane patterns and
+  the forest pair's early retirement are gone for script sleds.
+- Checked with a traced run (sleds settle 12 to 15 units from the player and reach their kill triggers),
+  one screenshot of the first wave, idle and firing runs on easy and an idle run on hard, all completing.
+  Not played.
