@@ -46,10 +46,6 @@ namespace driving_app = nf::driving;
 
 namespace {
 
-// Civilian stand, run and cower clips available in the Exchange character bank.
-constexpr std::uint32_t kChaletGuestIdle = 0x060001bb;
-constexpr std::uint32_t kChaletGuestRun = 0x06000812;
-constexpr std::uint32_t kChaletGuestCower = 0x060001b2;
 
 constexpr std::uint32_t kSubHudAtlas = 0x03ffff82;
 constexpr std::uint32_t kSubHudTargetAtlas = 0x03ffff83;
@@ -134,6 +130,38 @@ driving_app::SceneMesh drive_marker(float r, std::uint32_t color) {
 // Frontend/drive-menu pad: the shared menu bindings from the keyboard plus a gamepad.
 // Height of a rider's actor origin above the enemy sled's origin (the port's; the seat marker is not read).
 constexpr float kRiderSeatHeight = 0.80f;
+
+// The chalet's guests by special-ped id (records of 76 bytes at 0x36a2c8 in DRIVING.ELF: idle clip, reaction
+// clip, character string). A table here until the host reads the executable's own.
+struct ChaletGuestActor {
+    int id;
+    std::string_view actor, idle, react;
+};
+constexpr ChaletGuestActor kChaletGuestActors[] = {
+    {1, "1.p_fjack.b_fjacka.100", "S_SLP_Fem_Sitting0", "S_SLP_Fem_React0"},
+    {2, "1.p_fjack.b_fjackb.100", "S_SLP_Fem_Sitting1", "S_SLP_Fem_React1"},
+    {3, "1.p_fswet.b_fsweta.100", "S_SLP_Fem_Sitting2", "S_SLP_Fem_React2"},
+    {4, "0.p_mbord.b_mborda.100", "S_SLP_Male_Sitting0", "S_SLP_Male_React0"},
+    {5, "0.p_mbord.b_mbordb.100", "S_SLP_Male_Sitting1", "S_SLP_Male_React1"},
+    {6, "0.p_mswet.b_msweta.100", "S_SLP_Male_Sitting2", "S_SLP_Male_React2"},
+};
+// The three snow soldiers of the character table at 0x327ba8, entries 21..23. That a soldier's record picks
+// its entry with the word at +0x5C is inferred from the values (21, 22, 23), not read in the code.
+constexpr std::string_view kSoldierActors[] = {
+    "2.h_snow.h_snow.t_snow.100", "2.h_snowt.h_snowt.t_snow.100", "2.h_snowt.h_snowt1.t_snow.100"};
+// Scripted entrances by the soldier record's code at +0x70 (table 0x327ac8), clips of bank `mefs`.
+constexpr std::pair<int, std::string_view> kSoldierEntries[] = {
+    {31, "S_MEFS_MG_2RTF_1"}, {32, "S_MEFS_MG_2RTF_2"}, {33, "S_MEFS_B_Walk2RTFL90"}, {34, "S_MEFS_B_Walk2RTFR90"},
+    {35, "S_MEFS_MG_Duck2Fire2Duck2RTF"}, {36, "S_MEFS_MG_Duck2RTF"}, {38, "S_MEFS_MG_Hide2RTFR90"},
+    {39, "S_MEFS_MG_JOG2Wave2RTF"}, {41, "S_MEFS_MG_RunFire2RTF0"}, {42, "S_MEFS_MG_RunToAlarm"},
+    {43, "S_MEFS_MG_L902RTF_1"}, {44, "S_MEFS_MG_L902RTF_2"}, {45, "S_MEFS_MG_SomersaultL"},
+    {46, "S_MEFS_MG_SomersaultR"}, {47, "S_MEFS_MG_R902RTF_1"}, {48, "S_MEFS_MG_R902RTF_2"},
+};
+// World position of a point of a character's own floor plane (x, z in its model space).
+Vec3 actor_floor_point(const Mat4& world, const Vec3& model) {
+    return {world[0] * model[0] + world[8] * model[2] + world[12], world[13],
+            world[2] * model[0] + world[10] * model[2] + world[14]};
+}
 
 PadState drive_menu_pad(SDL_Gamepad* gamepad) { return input_bindings().sample(InputContext::Menu, gamepad); }
 
@@ -257,12 +285,6 @@ struct DriveSessionApp::Impl {
     driving_app::SceneRenderer::Handle chalet_door{}, chalet_door_exterior{};
     std::array<driving_app::SceneRenderer::Handle, 3> chalet_windows{};
     std::array<std::vector<driving_app::SceneRenderer::Handle>, 2> chalet_rails;
-    struct ChaletGuestModel {
-        std::unique_ptr<CharacterInstance> character;
-        float foot_offset = 0;
-        std::uint32_t clip = kChaletGuestIdle;
-    };
-    std::array<ChaletGuestModel, 4> chalet_guests;
     SshFile helicopter_shapes;
     driving_app::SceneRenderer::Handle helicopter_body{}, helicopter_rotor{};
     driving_app::SceneRenderer::Handle gun_handle{}, gun_mount{}, muzzle_flash{};
@@ -296,6 +318,35 @@ struct DriveSessionApp::Impl {
     };
     std::vector<RiderAnim> rider_anims;   // two per guard: crew slot 0 and 1
     unsigned rider_pick = 0;
+    // The other characters of the driving game, by character string ("<skeleton>.<model>.<textures>.<scale>").
+    struct ActorKit {
+        driving_app::ActorRenderer::Handle handle{};
+        std::unique_ptr<EaglSkeleton> skeleton;
+    };
+    std::map<std::string, ActorKit, std::less<>> actor_kits;
+    // The chalet's seated guests: bank `slp`, one looped sitting clip and one reaction each.
+    std::optional<EaglBank> guest_clips;
+    struct GuestAnim {
+        const ActorKit* kit = nullptr;
+        std::unique_ptr<EaglPlayer> player;
+        const EaglClip* idle = nullptr;
+        const EaglClip* react = nullptr;
+        bool reacted = false;
+    };
+    std::vector<GuestAnim> guest_anims;
+    // Soldiers on foot: bank `fsmg` or `fsb` by weapon, deaths from `fs`, scripted entrances from `mefs`.
+    std::optional<EaglBank> soldier_mg, soldier_bazooka, soldier_deaths, soldier_entries;
+    struct SoldierAnim {
+        const ActorKit* kit = nullptr;
+        std::unique_ptr<EaglPlayer> player;
+        float hurt_seen = -10, fired_seen = -10;
+        bool entering = false, armed = false, fired = false, dead = false, in_place = false;
+        // Where the figure is drawn while its clip carries it (an entrance) and once it is dead.
+        bool fixed = false;
+        Vec3 base{};
+        float base_yaw = 0;
+    };
+    std::vector<SoldierAnim> soldier_anims;
     SshFile pursuit_shapes;
     std::unique_ptr<audio::DrivingAudio> drive_audio;
     std::optional<MenuFile> pause_menu;
@@ -533,6 +584,37 @@ struct DriveSessionApp::Impl {
                     actor_renderer = std::make_unique<driving_app::ActorRenderer>();
                     rider_actor = actor_renderer->upload(model, textures);
                 }
+                const auto bank = [&](const std::string& name) -> std::optional<EaglBank> {
+                    const auto dat = file("data\\actors\\anims\\" + name + ".dat");
+                    if (dat.empty()) return std::nullopt;
+                    return EaglBank::load(dat, file("data\\actors\\anims\\" + name + ".rel"));
+                };
+                // The first level of detail of each character; the original's two coarser ones are not used.
+                const auto kit = [&](const std::string& actor) {
+                    const auto parsed = parse_actor_string(actor);
+                    if (!parsed || !actor_renderer || actor_kits.contains(actor)) return;
+                    const std::string base = "data\\actors\\models\\" + parsed->model + "1";
+                    const EaglModel body = EaglModel::load(file(base + ".dat"), file(base + ".rel"));
+                    auto skeleton = load_skeleton_for(actors, body, parsed->skeleton);
+                    if (!skeleton || skeleton->bones.size() > driving_app::ActorRenderer::kMaxBones) return;
+                    actor_kits[actor] = {actor_renderer->upload(body, load_actor_textures(actors, body, *parsed)),
+                                         std::make_unique<EaglSkeleton>(std::move(*skeleton))};
+                };
+                try {
+                    for (const auto& guest : kChaletGuestActors) kit(std::string(guest.actor));
+                    guest_clips = bank("slp");
+                } catch (const std::exception&) {
+                    guest_clips.reset();
+                }
+                try {
+                    for (const auto actor : kSoldierActors) kit(std::string(actor));
+                    soldier_mg = bank("fsmg");
+                    soldier_bazooka = bank("fsb");
+                    soldier_deaths = bank("fs");
+                    soldier_entries = bank("mefs");
+                } catch (const std::exception&) {
+                    soldier_mg.reset();
+                }
             } catch (const std::exception&) {
                 actor_renderer.reset();   // fall back to the borrowed on-foot figure
             }
@@ -540,18 +622,6 @@ struct DriveSessionApp::Impl {
             pursuit_sled = renderer->upload(pursuit_sled_mesh(*level), {&pursuit_shapes});
             riders_bank = open_character_bank(ctx.files, "07000007.bin");
             riders_renderer = std::make_unique<CharacterRenderer>(*riders_bank);
-            constexpr std::uint32_t guest_skins[] = {0x05000020, 0x05000021, 0x05000022, 0x05000023};
-            for (std::size_t i = 0; i < chalet_guests.size(); ++i) {
-                if (const SkinDef* skin = riders_bank->skin(guest_skins[i])) {
-                    auto& guest = chalet_guests[i];
-                    guest.character = std::make_unique<CharacterInstance>(*riders_bank, *skin);
-                    guest.character->play(guest.clip);
-                    guest.character->set_frame(1.0f + float(i) * 9.0f);
-                    Vec3 lo{}, hi{};
-                    riders_renderer->bounds(*skin, 0, lo, hi);
-                    guest.foot_offset = std::max(0.0f, -lo[1]);
-                }
-            }
             riders[0].skin = riders_bank->skin(0x0500003b);  // Zoe
             riders[0].seat = {0, 1.20f, 0.24f};
             riders[1].skin = riders_bank->skin(0x0500000d);  // Bond's tuxedo skin
@@ -1150,17 +1220,153 @@ struct DriveSessionApp::Impl {
                 }
             }
         }
-        if (alpine->in_chalet()) {
-            for (std::size_t i = 0; i < chalet_guests.size(); ++i) {
-                auto& guest = chalet_guests[i];
-                if (!guest.character) continue;
-                const auto& state = alpine->chalet_guests()[i];
-                const auto clip = state.step_distance > 0.001f ? kChaletGuestRun
-                    : state.startled ? kChaletGuestCower : kChaletGuestIdle;
-                if (guest.clip != clip && guest.character->blend_to(clip, 4.0f, clip != kChaletGuestCower))
-                    guest.clip = clip;
-                guest.character->advance(driving_app::kTickDt);
-                guest.character->take_events();
+        if (auto* live = mission->alpine(); live && actor_renderer && guest_clips) {
+            // The seated guests: the sitting clip restarted whenever it ends, then the one reaction clip, cut
+            // to without a blend (the two share their first pose). The reaction's last frame is held; what
+            // five of the six go on to do afterwards in the original is not known.
+            const auto& seated = live->chalet_guests();
+            if (guest_anims.size() != seated.size()) {
+                guest_anims.clear();
+                guest_anims.resize(seated.size());
+                for (std::size_t i = 0; i < seated.size(); ++i) {
+                    const auto actor = std::ranges::find(kChaletGuestActors, seated[i].id, &ChaletGuestActor::id);
+                    if (actor == std::end(kChaletGuestActors)) continue;
+                    const auto kit = actor_kits.find(actor->actor);
+                    GuestAnim& anim = guest_anims[i];
+                    anim.idle = guest_clips->find(actor->idle);
+                    anim.react = guest_clips->find(actor->react);
+                    if (kit == actor_kits.end() || !anim.idle) continue;
+                    anim.kit = &kit->second;
+                    anim.player = std::make_unique<EaglPlayer>(*anim.kit->skeleton);
+                    anim.player->play(*anim.idle, true);
+                }
+            }
+            for (std::size_t i = 0; i < seated.size(); ++i) {
+                GuestAnim& anim = guest_anims[i];
+                if (!anim.player) continue;
+                if (seated[i].reacted_at >= 0 && !anim.reacted) {
+                    anim.reacted = true;
+                    if (anim.react) anim.player->play(*anim.react);
+                }
+                anim.player->advance(driving_app::kTickDt);
+            }
+        }
+        if (auto* live = mission->alpine(); live && actor_renderer && soldier_mg && soldier_deaths) {
+            // Soldiers on foot (AICharacterEnemyGround): a scripted entrance or the default pose, the
+            // ready-to-fire stance once the sled is in range, a fire clip with each burst, an injury clip
+            // by the zone hit, and a death clip by zone or blast that is held on its last frame.
+            soldier_anims.resize(live->guards().size());
+            const Vec3 bond = mission->session().player_position();
+            for (std::size_t i = 0; i < live->guards().size(); ++i) {
+                const auto& g = live->guards()[i];
+                SoldierAnim& anim = soldier_anims[i];
+                if (g.sled) continue;
+                const bool bazooka = g.weapon == 2 && soldier_bazooka;
+                const EaglBank& bank = bazooka ? *soldier_bazooka : *soldier_mg;
+                const auto clip = [&](std::string_view name) {
+                    return bank.find(std::string(bazooka ? "S_FSB_" : "S_FSMG_").append(name));
+                };
+                const auto ready = [&] { return clip(bazooka ? "DefaultPose" : "Fire0"); };
+                const auto root_point = [&] {
+                    return actor_floor_point(driving_app::actor_world_matrix(anim.base, anim.base_yaw),
+                                             anim.player->pose().translation[0]);
+                };
+                if (!anim.player) {
+                    if (!g.active || g.health <= 0) continue;
+                    const auto kit = actor_kits.find(kSoldierActors[std::size_t(std::clamp(g.look, 21, 23) - 21)]);
+                    const EaglClip* stand = clip("DefaultPose");
+                    if (kit == actor_kits.end() || !stand) continue;
+                    anim.kit = &kit->second;
+                    anim.player = std::make_unique<EaglPlayer>(*anim.kit->skeleton);
+                    const auto entry = std::ranges::find(kSoldierEntries, g.entry, &std::pair<int, std::string_view>::first);
+                    const EaglClip* entrance = entry != std::end(kSoldierEntries) && soldier_entries
+                        ? soldier_entries->find(entry->second) : nullptr;
+                    if (entrance && g.element >= 0) {
+                        // The entrance carries the soldier away from where he was placed, facing as placed.
+                        anim.entering = anim.fixed = anim.armed = true;
+                        anim.base = g.position;
+                        anim.base_yaw = g.facing;
+                        anim.player->play(*entrance);
+                    } else {
+                        anim.player->play(*stand, true);
+                    }
+                }
+                const unsigned pick = rider_pick++;
+                if (g.health <= 0 && !anim.dead) {
+                    anim.dead = true;
+                    if (anim.entering) anim.base = root_point();
+                    else anim.base = g.position, anim.base_yaw = g.yaw;
+                    const bool cut = anim.entering;
+                    anim.entering = false;
+                    anim.fixed = true;
+                    // PlayZoneInjuryAnim 0x11d9f0: a blast takes one of seven explosion deaths; a soldier
+                    // who must die in place one of four; otherwise the table by zone, where the upper-body
+                    // zones are rolled again and a head hit takes a body death three times in four.
+                    constexpr std::string_view by_zone[8][3] = {
+                        {"DeathAbdo2"}, {"DeathHead0", "DeathHead1"}, {"DeathUpBodyR0", "DeathAbdo4"},
+                        {"DeathUpBodyL0", "DeathUpBodyL2"}, {"DeathAbdo0"}, {"DeathAbdo1", "DeathAbdo2", "DeathAbdo3"},
+                        {"DeathLegR0"}, {"DeathLegL0"}};
+                    constexpr std::string_view in_place[] = {"DeathLegL0", "DeathUpBodyL0", "DeathUpBodyL2", "DeathUpBodyR0"};
+                    std::string name = "S_FS_";
+                    anim.in_place = g.claustrophobic;
+                    if (g.blown_off) {
+                        name += "DeathExplosion" + std::to_string(pick % (g.claustrophobic ? 6u : 7u));
+                    } else if (g.claustrophobic) {
+                        name += in_place[pick % 4];
+                    } else {
+                        unsigned zone = unsigned(std::clamp(g.hit_zone, 0, 7));
+                        if (zone == 1 && (pick >> 3) % 4 != 0) zone = 2 + (pick >> 5) % 4;
+                        else if (zone >= 2 && zone <= 4) zone = 2 + (pick >> 5) % 4;
+                        const auto& row = by_zone[zone];
+                        const unsigned count = row[2].empty() ? row[1].empty() ? 1u : 2u : 3u;
+                        name += row[pick % count];
+                    }
+                    if (const EaglClip* death = soldier_deaths->find(name)) {
+                        if (cut) anim.player->play(*death);
+                        else anim.player->cross_fade(*death);
+                    }
+                } else if (anim.dead) {
+                } else if (anim.entering) {
+                    if (anim.player->finished()) {
+                        live->guard_entry(i, false, root_point());
+                        anim.entering = anim.fixed = false;
+                        if (const EaglClip* stance = ready()) anim.player->play(*stance);
+                    } else {
+                        live->guard_entry(i, true, root_point());
+                    }
+                } else if (g.hurt_at > anim.hurt_seen) {
+                    anim.hurt_seen = g.hurt_at;
+                    anim.armed = true;
+                    constexpr std::string_view mg[8][3] = {
+                        {"InjAbdo0"}, {"InjHead0"}, {"InjUpBodyR0"}, {"InjUpBodyL0", "InjUpBodyL1", "InjUpBodyL2"},
+                        {"InjHead0"}, {"InjAbdo0"}, {"InjLegR0"}, {"InjLegL0"}};
+                    constexpr std::string_view rocket[8][3] = {
+                        {"InjAbdo0"}, {"InjHead0", "InjHead1"}, {"InjUpBodyR0"}, {"InjUpBodyL0", "InjUpBodyL1", "InjUpBodyL2"},
+                        {"InjHead0"}, {"InjAbdo0"}, {"InjLegR0"}, {"InjLegL0", "InjLegL1"}};
+                    const auto& row = (bazooka ? rocket : mg)[g.claustrophobic ? 3 : std::clamp(g.hit_zone, 0, 7)];
+                    const unsigned count = row[2].empty() ? row[1].empty() ? 1u : 2u : 3u;
+                    if (const EaglClip* hurt = clip(row[pick % count])) anim.player->cross_fade(*hurt);
+                } else if (g.step_distance > 0.001f) {
+                    const EaglClip* run = clip("Run0");
+                    if (run && anim.player->clip() != run) anim.player->cross_fade(*run, true);
+                    anim.armed = false;
+                } else if (!anim.armed) {
+                    // Neutral to Arming when the target comes into range.
+                    if (g.active && length(bond - g.position) < g.range) {
+                        anim.armed = true;
+                        if (const EaglClip* arm = clip(bazooka ? "Relax2SRTF" : "Relax2RTF")) anim.player->cross_fade(*arm);
+                    } else if (const EaglClip* stand = clip("DefaultPose"); stand && anim.player->clip() != stand) {
+                        anim.player->cross_fade(*stand, true);
+                    }
+                } else if (g.fired_at > anim.fired_seen && anim.player->finished()) {
+                    // The first burst is always Fire1; later ones are drawn from the table of six.
+                    constexpr std::string_view fire[] = {"Fire1", "Fire0", "Fire2", "Fire3", "Fire0", "Fire4"};
+                    const EaglClip* burst = clip(bazooka ? "Fire0" : fire[anim.fired ? pick % 6 : 0]);
+                    anim.fired = true;
+                    if (burst) anim.player->play(*burst);
+                }
+                if (g.fired_at > anim.fired_seen) anim.fired_seen = g.fired_at;
+                anim.player->advance(driving_app::kTickDt);
             }
         }
         if (drive_audio) {
@@ -1798,16 +2004,20 @@ struct DriveSessionApp::Impl {
             const Vec3 right{view[0], view[4], view[8]};
             const Vec3 up{view[1], view[5], view[9]};
             const CharacterLighting snow_lighting{.tint={0.55f, 0.59f, 0.67f}};
-            if (alpine->in_chalet()) {
-                const CharacterLighting lodge_lighting{.tint={0.88f, 0.73f, 0.54f}};
-                for (std::size_t i = 0; i < chalet_guests.size(); ++i) {
-                    const auto& guest = chalet_guests[i];
-                    if (!guest.character) continue;
-                    const auto& state = alpine->chalet_guests()[i];
-                    Vec3 root = state.position;
-                    root[1] += guest.foot_offset;
-                    riders_renderer->draw_projected(vp, right, up, guest.character->skin(), guest.character->palette(),
-                        drone::drone_model_matrix(root, state.yaw), 0, {}, lodge_lighting);
+            if (actor_renderer) {
+                // The chalet's guests, lit warm by the lodge. Drawn out to the distance the original keeps
+                // them alive at (250 units).
+                const driving_app::ActorLight lodge{{0.62f, 0.52f, 0.40f}, {0.2f, 0.9f, 0.3f}, {0.40f, 0.34f, 0.26f}};
+                for (std::size_t i = 0; i < guest_anims.size() && i < alpine->chalet_guests().size(); ++i) {
+                    const GuestAnim& anim = guest_anims[i];
+                    const auto& guest = alpine->chalet_guests()[i];
+                    if (!anim.player || length(guest.position - alpine->camera().eye) > 250.0f) continue;
+                    std::array<Mat4, driving_app::ActorRenderer::kMaxBones> bones{}, skin{};
+                    const std::size_t count = anim.kit->skeleton->bones.size();
+                    eagl_model_matrices(*anim.kit->skeleton, anim.player->pose(), std::span(bones).first(count));
+                    eagl_skin_matrices(*anim.kit->skeleton, std::span<const Mat4>(bones).first(count), std::span(skin).first(count));
+                    actor_renderer->draw(anim.kit->handle, std::span<const Mat4>(skin).first(count),
+                                         driving_app::actor_world_matrix(guest.position, guest.yaw), vp, lodge);
                 }
             }
             if (alpine->exterior()) {
@@ -1855,6 +2065,25 @@ struct DriveSessionApp::Impl {
                                                     : driving_app::actor_world_matrix(seat, guard.yaw),
                                              vp, light);
                     }
+                    continue;
+                }
+                if (!guard.sled && i < soldier_anims.size() && soldier_anims[i].player && actor_renderer) {
+                    // A soldier on foot in the game's own model and pose. A soldier who must die in place
+                    // keeps his root where it was: the clip's travel is taken back out.
+                    const SoldierAnim& anim = soldier_anims[i];
+                    const driving_app::ActorLight light{{0.40f, 0.44f, 0.52f}, {0.3f, 0.8f, 0.5f}, {0.34f, 0.36f, 0.42f}};
+                    Mat4 world = anim.fixed ? driving_app::actor_world_matrix(anim.base, anim.base_yaw)
+                                            : driving_app::actor_world_matrix(guard.position, guard.yaw);
+                    if (anim.dead && anim.in_place) {
+                        const Vec3 moved = actor_floor_point(world, anim.player->pose().translation[0]);
+                        world[12] -= moved[0] - world[12];
+                        world[14] -= moved[2] - world[14];
+                    }
+                    std::array<Mat4, driving_app::ActorRenderer::kMaxBones> bones{}, skin{};
+                    const std::size_t count = anim.kit->skeleton->bones.size();
+                    eagl_model_matrices(*anim.kit->skeleton, anim.player->pose(), std::span(bones).first(count));
+                    eagl_skin_matrices(*anim.kit->skeleton, std::span<const Mat4>(bones).first(count), std::span(skin).first(count));
+                    actor_renderer->draw(anim.kit->handle, std::span<const Mat4>(skin).first(count), world, vp, light);
                     continue;
                 }
                 const auto& pose = *guards[i];

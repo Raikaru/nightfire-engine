@@ -118,6 +118,7 @@ public:
     const DriveSession& session() const { return session_; }
     const DrivingHud& hud() const { return hud_; }
     const AlpineEscape* alpine() const { return alpine_.get(); }
+    AlpineEscape* alpine() { return alpine_.get(); }
     const ParisIntro* paris_intro() const { return paris_intro_.get(); }
     const MissionData& data() const { return data_; }
     const RoadNetwork& road() const { return road_; }

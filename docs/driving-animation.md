@@ -306,10 +306,11 @@ per object: door el#67/68, rails el#62/63, window el#58 and panes el#64/65, fenc
 activates AIEl::512), el#107, el#129, el#173, el#118. Audio: el#178 speech `SNO_R_BOND_10`; el#179
 `EStreamEvent("NIS", "chalet")`.
 
-Port today: four hand-placed standing guests on the borrowed on-foot rig (`guest_skins` 0x05000020..23), startle
-at 8 units, slide at 3.65 u/s to a hand-placed point with a run clip, then cower (alpine_escape.cpp:1042,
-session_drive.cpp:1070). Original: six seated guests at data-driven points, speed-scaled corridor trigger, one
-canned clip each.
+Port today: the six guests are read from the track's `rs` segments (flag 0x100, id byte +89) and drawn with
+their own models and `slp` clips: the Sitting clip looped, then the React clip cut to when `CheckVehicleThreat`
+(above) fires for the player's sled, held on its last frame. Not done: AI vehicles and gunfire noise as
+triggers, the every-4th-tick cadence, the reaction voice, what follows the React clip. The model, idle and
+react of each id are a table in session_drive.cpp copied from 0x36a2c8.
 
 ---------------------------------------------------------------------------------------------------------
 
@@ -338,6 +339,16 @@ Death (bank `fs`): head-zone damage x1000, always lethal. Explosion or vehicle d
 "claustrophobic" (AIEl +0x74 in {1, 4, 5}) use only LegL0 / UpBodyL0 / L2 / R0 with root translation suppressed.
 Every `E_FS_Death*` drops the weapon at frame 1. The corpse stays on the last frame. Unlike the rider clips, the
 soldier deaths carry real root motion (e.g. DeathAbdo0: hip from 1.05 m high to 0.19 m, 1.4 m backwards).
+
+Port today (session_drive.cpp, alpine_escape.cpp): soldiers are drawn with `h_snow` / `h_snowt` (character table
+0x327ba8 entries 21..23, picked by the record's word at +0x5C; that link is inferred from the values) and play
+the `mefs` entrance for their code with its root travel (the hit capsule follows the root; the soldier holds
+fire until it ends), `DefaultPose`, `Relax2RTF` when the sled comes into range, the Fire table on each burst,
+the Inj table by zone and the death tables above, the corpse held on the last frame. The head zone is x1000.
+The record's matrix (+0x00, forward at +0x20) gives the facing for the entrance. Port's own: where the zones
+divide on the figure, and the hard switch to facing Bond when an entrance ends. Not done: StandTurn, Reload,
+FireUp, the vehicle-threat Duck / SideStep set, RTF2Relax, the weapon model and its drop, shots timed to the
+clips' Fire events (the 60-tick burst is still what does damage).
 
 Mounted-gun soldiers use `swmg` (Idle0 30, Fire0/1/2, Death0 85, Death1 50); `sr*` are the Paris/other-mission
 sets and are not used by MIS3's foot soldiers (inferred from the bank choice above).

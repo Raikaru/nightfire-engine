@@ -877,3 +877,18 @@ Used so far, in Alpine Escape:
   foot soldiers and chalet guests (still the borrowed on-foot figures), Bond and Zoe.
 - Checked in screenshots: riders sit on their sleds in the idle pose, hands forward. The death clip on a
   thrown body was not caught in a still. Not played.
+
+### Chalet guests and foot soldiers: the game's own characters
+
+- **Guests.** The four hand-placed standing figures are gone. Six seated guests come from the road network's
+  special segments, each with its own model, texture, looped sitting clip and reaction clip (bank `slp`). A
+  guest reacts when the original's vehicle-threat test fires for the player's sled, so the three couples go off
+  one after another as the sled crosses the room. Seen in screenshots: the mid-room couple seated at the bar,
+  then on their feet as the sled arrives. Not seen: the two guests who dive (ids 1 and 4, by the window).
+- **Soldiers.** Every soldier on foot is the snow-trooper model with the `fsmg` / `fsb` / `fs` / `mefs` clips:
+  scripted entrance, ready stance, fire, injury by zone, death by zone or blast, corpse left lying. Head shots
+  kill outright, as in the original. Seen in screenshots: two soldiers in stance in the garage yard, bodies on
+  the snow later. Entrances, injuries and blast deaths were not caught in a still.
+- Port's own or missing: see docs/driving-animation.md sections 3 and 4. No weapon models. Checkpoint starts do
+  not run the script, so their soldiers have no entrance.
+- Runs: firing run from the garage completes; hard, six checkpoints, alps2, paris, underwater all exit 0.

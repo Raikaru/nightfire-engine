@@ -107,6 +107,15 @@ public:
         // shot, damage modifier in percent, and firing range.
         int accuracy = 0, damage_modifier = 0;
         float range = 0;
+        // A soldier on foot: weapon (AIEl +0x60: 1 machine gun, 2 bazooka), character table index (+0x5C),
+        // entry animation code (+0x70), in-place deaths only (+0x74 in {1, 4, 5}) and the way the record
+        // faces. `entering` while the entry animation plays; `hit_zone` is the body zone of the last hit
+        // (1 head, 2 / 3 upper body right / left, 5 abdomen, 6 / 7 leg right / left; 0 none).
+        int weapon = 1, look = 21, entry = 0;
+        bool claustrophobic = false, entering = false;
+        float facing = 0;
+        int hit_zone = 0;
+        float hurt_at = -10, fired_at = -10;
     };
 
     struct Barrel {
@@ -121,13 +130,18 @@ public:
         std::string_view effect{};
     };
 
+    // A seated guest of the chalet: one of the road network's "special ped" points (an `rs` segment with
+    // flag 0x100 and an id in byte +89). `reacted_at` is the mission clock when the sled threatened it.
     struct ChaletGuest {
-        Vec3 position, retreat;
-        float yaw;
-        float step_distance = 0;
-        bool startled = false;
+        Vec3 position{};
+        float yaw = 0;
+        int id = 0;
+        float reacted_at = -1;
     };
     const auto& chalet_guests() const { return chalet_guests_; }
+    // A soldier's entry animation is played by the renderer, which owns the clips: while it plays the
+    // soldier holds its fire and stands where the clip's root has carried it.
+    void guard_entry(std::size_t guard, bool playing, const Vec3& position);
     float chalet_rail_age(std::size_t rail) const { return clock_ - chalet_rail_at_[rail]; }
     bool chalet_rail_broken(std::size_t rail) const { return chalet_rail_at_[rail] >= 0; }
 
@@ -320,13 +334,7 @@ private:
     float chalet_rail_at_[2]{-1, -1};
     Trigger chalet_speech_{}, chalet_mix_{};
     bool chalet_spoke_ = false, chalet_mix_started_ = false;
-    // Stand near the lodge furniture and retreat toward the sides of the room.
-    std::array<ChaletGuest, 4> chalet_guests_{{
-        {{1853.0f, -237.28f, 32.6f}, {1855.2f, -237.28f, 33.4f}, -1.2f},
-        {{1859.3f, -237.28f, 23.9f}, {1858.1f, -237.28f, 21.8f}, 0.7f},
-        {{1868.3f, -241.78f, 12.8f}, {1869.5f, -241.78f, 9.6f}, -0.8f},
-        {{1873.0f, -241.78f, 14.6f}, {1875.7f, -241.78f, 16.2f}, -1.8f},
-    }};
+    std::vector<ChaletGuest> chalet_guests_;
     std::optional<Mat4> helicopter_;
     float bridge_destroyed_at_ = -1;
     float helicopter_attack_at_ = 0;

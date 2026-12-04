@@ -242,6 +242,17 @@ AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const Mi
     // the sled points the other way, toward the escape route.
     yaw_ = std::numbers::pi_v<float>;
     shutter_opened_at_.fill(-1.0f);
+    // The chalet's guests (WRoadNetwork::GetSpecialRoads 0x221528): road segments with flag 0x100 and an id
+    // in byte +89. Each is a vertical marker; the guest sits at its second node and faces along +64.
+    for (const CarpEntry* entry : carp.find("rs")) {
+        const Bytes bytes = carp.payload(*entry, entry->size ? entry->size : 100);
+        if (bytes.size() < 92 || !(load<std::uint16_t>(bytes, 80) & 0x100) || !load<std::uint8_t>(bytes, 89)) continue;
+        const std::size_t node = load<std::uint16_t>(bytes, 14);
+        if (node >= data.route.size()) continue;
+        chalet_guests_.push_back({.position = data.route[node],
+                                  .yaw = std::atan2(load<float>(bytes, 64), load<float>(bytes, 72)),
+                                  .id = load<std::uint8_t>(bytes, 89)});
+    }
     if (scripted) {
         script_ = std::make_unique<ScriptRuntime>(carp);
         script_->set_difficulty(std::clamp(difficulty, 0, 2));
@@ -347,6 +358,13 @@ AlpineEscape::AlpineEscape(DriveSession& session, const CarpFile& carp, const Mi
                                    .accuracy = int(load<std::int32_t>(bytes, k + 0x68)),
                                    .damage_modifier = int(load<std::int32_t>(bytes, k + 0x64)),
                                    .range = kSoldierRange * (range_class == 2 || range_class == 4 ? 2.0f : 1.0f)});
+                // The record starts with the soldier's matrix: its forward axis is at +0x20.
+                Guard& soldier = guards_.back();
+                soldier.facing = soldier.yaw = std::atan2(load<float>(bytes, k + 0x20), load<float>(bytes, k + 0x28));
+                soldier.look = int(load<std::uint32_t>(bytes, k + 0x5C));
+                soldier.weapon = load<std::uint32_t>(bytes, k + 0x60) == 2 ? 2 : 1;
+                soldier.entry = int(load<std::uint32_t>(bytes, k + 0x70));
+                soldier.claustrophobic = range_class == 1 || range_class == 4 || range_class == 5;
             }
         }
     }
@@ -1039,19 +1057,32 @@ void AlpineEscape::update_chalet(const DriveSession& session, std::vector<SoundE
             sounds.push_back({"SFX_WoodStruct1", kChaletRails[i], 0.85f});
         }
     }
-    if (!in_chalet() && stage_ != Stage::ChaletExit) return;
+    // AICharacterPedestrian::CheckVehicleThreat (0x129d80) for the player's sled: a guest reacts when the
+    // sled is within 35 units and 5 of its height, the guest is inside the sled's corridor (its half width,
+    // widening by up to 2.5 inside 15 units ahead), no farther than speed x 1.1 + 2.5, and either within
+    // 45 degrees ahead of it or inside half that reach. The original also tests AI vehicles and gunfire
+    // noise; neither is done here.
+    const Vec3 forward = session.player_forward(), right = unit(cross(kUp, forward));
+    const float speed = std::abs(speed_);
     for (auto& guest : chalet_guests_) {
-        const Vec3 offset = sled - guest.position;
-        if (!guest.startled && std::abs(offset[1]) < 2.4f && length(offset) < 8.0f)
-            guest.startled = true;
-        if (!guest.startled) continue;
-        Vec3 travel = guest.retreat - guest.position;
-        travel[1] = 0;
-        guest.step_distance = std::min(length(travel), 3.65f * kStep);
-        if (guest.step_distance <= 0.001f) continue;
-        guest.position += unit(travel) * guest.step_distance;
-        guest.yaw = yaw_to(travel);
+        if (guest.reacted_at >= 0) continue;
+        const Vec3 offset = guest.position - sled;
+        const float distance = length(offset);
+        if (std::abs(offset[1]) > 5.0f || distance > 35.0f) continue;
+        const float ahead = dot(forward, offset);
+        const float corridor = kSledTriggerHalf[0] +
+            (std::abs(ahead) < 15.0f ? std::min((15.0f - std::abs(ahead)) * 0.175f, 2.5f) : 0.0f);
+        if (std::abs(dot(right, offset)) > corridor && speed > 1.0f) continue;
+        const float reach = speed * 1.1f + 2.5f;
+        if (distance > reach) continue;
+        if ((ahead > 0 && ahead > 0.707f * distance) || distance < reach * 0.5f) guest.reacted_at = clock_;
     }
+}
+
+void AlpineEscape::guard_entry(std::size_t guard, bool playing, const Vec3& position) {
+    if (guard >= guards_.size() || guards_[guard].sled || guards_[guard].health <= 0) return;
+    guards_[guard].entering = playing;
+    guards_[guard].position = position;
 }
 
 void AlpineEscape::begin_chalet_chase(std::size_t route_point) {
@@ -1311,6 +1342,15 @@ void AlpineEscape::damage_guard(Guard& guard, float damage, const Vec3& impulse,
         guard.body_velocity = shot ? velocity * 0.25f + right * roll() + kUp * 6.0f
                                    : velocity + right * (2.5f * roll()) + kUp * 10.0f;
     }
+    if (!guard.sled) {
+        // A soldier on foot dies in a canned animation where he stands (PlayZoneInjuryAnim 0x11d9f0); the
+        // renderer picks it from the zone last hit, or the blast.
+        guard.died_at = clock_;
+        guard.landed = true;
+        if (lock_ && &guards_[*lock_] == &guard) lock_.reset();
+        sounds.push_back({"SFX_HDeath1", guard.position, 0.85f});
+        return;
+    }
     if (guard.sled) {
         guard.sled_wreck = guard.position;
         guard.sled_drift = 10.0f;
@@ -1404,6 +1444,7 @@ void AlpineEscape::explode(const Vec3& center, float scale, float radius, std::s
         SegmentHit obstruction;
         if (session.collision().segment_hit(center, aim_point(guard), obstruction) && obstruction.t < 0.98f) continue;
         const float force = 1.0f - distance / radius;
+        if (!guard.sled) guard.blown_off = true, guard.hurt_at = clock_, guard.hit_zone = 0;
         damage_guard(guard, 84.0f * force, unit(offset) * (2.5f + 7.0f * force) + kUp * 2.0f, sounds);
     }
     for (auto& barrel : barrels_) {
@@ -1511,6 +1552,7 @@ float AlpineEscape::tick_guards(const DriveSession& session, std::vector<SoundEv
         const float distance = length(to_bond);
         g.active = distance < 95.0f;
         if (!g.active) continue;
+        if (g.entering) continue;   // still in its entry animation: it faces as placed and holds its fire
         if (distance > 0.0001f) g.yaw = yaw_to(to_bond);
         Vec3 travel = g.destination - g.position;
         travel[1] = 0;
@@ -1529,11 +1571,13 @@ float AlpineEscape::tick_guards(const DriveSession& session, std::vector<SoundEv
             if (clock_ >= g.fire_at && !g.hold_fire && distance < g.range && !exterior() &&
                 visible(session, aim_point(g))) {
                 g.fire_at = clock_ + kSoldierFireInterval;
+                g.fired_at = clock_;
                 sounds.push_back({"SFX_par_hmachgun1", g.position, 0.37f});
                 damage += soldier_shot(g, distance);
             }
         } else if (clock_ >= g.fire_at && distance < 48.0f && !exterior() && visible(session, aim_point(g))) {
             g.fire_at = clock_ + 1.2f;
+            g.fired_at = clock_;
             sounds.push_back({"SFX_par_hmachgun1", g.position, 0.37f});
             damage += gate_waiting() ? 0.95f : distance < 24.0f ? 2.2f : 0.75f;
         }
@@ -1612,6 +1656,7 @@ void AlpineEscape::tick_gun(const PadState& pad, const DriveSession& session, st
     Guard* victim = nullptr;
     int victim_rider = -1;   // a rider of `victim`, or -1 for the soldier or the sled itself
     bool head = false;
+    int foot_zone = 0;
     // The closest approach of the shot to an upright capsule: distance along the shot, and height up it.
     const auto capsule = [&](const Vec3& base, float height, float radius, float& along, float& up) {
         const Vec3 feet = base - camera_.eye;
@@ -1658,6 +1703,13 @@ void AlpineEscape::tick_gun(const PadState& pad, const DriveSession& session, st
             victim = &g;
             victim_rider = rider;
             head = rider_head;
+            if (!g.sled) {
+                // The body zone hit, from how far up the figure the shot passed and on which side of it.
+                // Where the zones divide is the port's.
+                const Vec3 point = camera_.eye + firing * along - g.position;
+                const bool left = dot(point, cross(kUp, direction(g.yaw, 0))) < 0;
+                foot_zone = up > 1.15f ? 1 : up > 0.80f ? (left ? 3 : 2) : up > 0.50f ? 5 : left ? 7 : 6;
+            }
         }
     }
     const float guard_distance = nearest;
@@ -1669,7 +1721,14 @@ void AlpineEscape::tick_gun(const PadState& pad, const DriveSession& session, st
         ++weapon_hits_;
         shot_end_ = camera_.eye + firing * guard_distance;
         const Vec3 impulse = firing * 2.5f + kUp * 0.85f;
-        if (victim_rider < 0) {
+        if (victim_rider < 0 && !victim->sled) {
+            // A soldier on foot: the head zone's damage is multiplied by 1000 (GetZoneHitPointScale
+            // 0x11d9b0), and every hit that leaves him standing starts an injury animation.
+            victim->hit_zone = foot_zone;
+            victim->hurt_at = clock_;
+            victim->blown_off = false;
+            damage_guard(*victim, foot_zone == 1 ? 12000.0f : 12.0f, impulse, sounds);
+        } else if (victim_rider < 0) {
             damage_guard(*victim, 12.0f, impulse, sounds);
         } else {
             // Human::ApplyDamage (0x17f6c0): the head zone takes six times the damage. A hit restarts the
