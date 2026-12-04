@@ -23,7 +23,9 @@
 #include "assets/big_archive.hpp"
 #include "assets/eagl_anim.hpp"
 #include "assets/eagl_model.hpp"
+#include "assets/carp_file.hpp"
 #include "driving/actor_render.hpp"
+#include "driving/track_model.hpp"
 #include "render/window.hpp"
 
 using namespace nf;
@@ -38,6 +40,7 @@ std::vector<std::uint8_t> read_member(BigArchive& archive, const std::string& pa
 
 struct Options {
     std::string actor;
+    std::string weapon;   // `data\\actors\\weapons\\<name>.crp`, shown on the RWeapon bone (untextured)
     bool cull = false;
 };
 
@@ -63,6 +66,30 @@ Actor load_actor(BigArchive& archive, const std::string& model_name, const Optio
     auto skeleton = load_skeleton_for(archive, a.model, a.desc.skeleton, &a.skeleton_number);
     if (!skeleton) throw FormatError("no skeleton with the checksum of " + model_name);
     a.skeleton = std::move(*skeleton);
+    if (const int hand = a.skeleton.find_bone("RWeapon"); !options.weapon.empty() && hand >= 0) {
+        // The weapon as one more mesh, rigid on the hand's weapon bone: its vertices are taken to be in
+        // that bone's own space, so they are moved to model space through the bone's bind matrix.
+        const auto bytes = read_member(archive, "data\\actors\\weapons\\" + options.weapon + ".crp");
+        const CarpFile carp(bytes);
+        const auto parts = driving::build_vehicle_parts(carp, carp.load_elf(), true);
+        std::vector<Mat4> bind(a.skeleton.bones.size());
+        eagl_model_matrices(a.skeleton, EaglPose(a.skeleton), bind);
+        EaglMesh gun;
+        if (!parts.empty())
+            for (const auto& batch : parts.front().mesh.batches) {
+                const auto first = std::uint16_t(gun.vertices.size());
+                for (const auto& v : batch.vertices) {
+                    EaglVertex out;
+                    out.position = transform_point(bind[std::size_t(hand)], {v.pos[0], v.pos[1], v.pos[2]});
+                    out.normal = {0, 1, 0};
+                    out.bone = {std::uint8_t(hand), 0, 0};
+                    out.weight = {1, 0, 0};
+                    gun.vertices.push_back(out);
+                }
+                for (const auto index : batch.indices) gun.indices.push_back(std::uint16_t(first + index));
+            }
+        a.model.meshes.push_back(std::move(gun));
+    }
     return a;
 }
 
@@ -220,13 +247,14 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         if (arg == "--cull") options.cull = true;
         else if (arg.starts_with("--actor=")) options.actor = arg.substr(8);
+        else if (arg.starts_with("--weapon=")) options.weapon = arg.substr(9);
         else args.push_back(arg);
     }
     const bool info = args.size() == 3 && args[1] == "info";
     const bool obj = args.size() == 7 && args[1] == "obj";
     if (!info && !obj && args.size() != 6) {
         std::fprintf(stderr,
-                     "usage: nfactor <gamedir> <model> <bank> <clip> <frame> <out.bmp> [--actor=<string>] [--cull]\n"
+                     "usage: nfactor <gamedir> <model> <bank> <clip> <frame> <out.bmp> [--actor=<string>] [--weapon=<name>] [--cull]\n"
                      "       nfactor <gamedir> obj <model> <bank> <clip> <frame> <out.obj> [--actor=<string>]\n"
                      "       nfactor <gamedir> info <model>\n");
         return 2;

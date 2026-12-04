@@ -345,8 +345,14 @@ struct DriveSessionApp::Impl {
         bool fixed = false;
         Vec3 base{};
         float base_yaw = 0;
+        // The weapon once it has left the hand: where it is and how fast it is falling.
+        std::optional<Mat4> dropped;
+        float dropped_at = 0;
     };
     std::vector<SoldierAnim> soldier_anims;
+    std::array<SshFile, 2> gun_shapes;
+    std::array<driving_app::SceneRenderer::Handle, 2> soldier_guns{};
+    std::array<bool, 2> have_gun{};
     SshFile pursuit_shapes;
     std::unique_ptr<audio::DrivingAudio> drive_audio;
     std::optional<MenuFile> pause_menu;
@@ -619,6 +625,20 @@ struct DriveSessionApp::Impl {
                 actor_renderer.reset();   // fall back to the borrowed on-foot figure
             }
             pursuit_shapes = parse_ssh(level->read_file("data\\car\\model\\small_snowmobile.ssh"));
+            // The soldiers' weapons: small vehicle-style models, `ssmg` for the machine gun and `bazooka`
+            // (its second part, the rocket, is not drawn).
+            constexpr std::string_view weapons[] = {"ssmg", "bazooka"};
+            for (std::size_t w = 0; w < 2; ++w) try {
+                const std::string base = "data\\actors\\weapons\\" + std::string(weapons[w]);
+                const auto bytes = level->read_file(base + ".crp");
+                const CarpFile carp(bytes);
+                const auto parts = driving_app::build_vehicle_parts(carp, carp.load_elf(), true);
+                if (parts.empty()) continue;
+                gun_shapes[w] = parse_ssh(level->read_file(base + ".ssh"));
+                soldier_guns[w] = renderer->upload(parts.front().mesh, {&gun_shapes[w]});
+                have_gun[w] = true;
+            } catch (const std::exception&) {
+            }
             pursuit_sled = renderer->upload(pursuit_sled_mesh(*level), {&pursuit_shapes});
             riders_bank = open_character_bank(ctx.files, "07000007.bin");
             riders_renderer = std::make_unique<CharacterRenderer>(*riders_bank);
@@ -2070,7 +2090,7 @@ struct DriveSessionApp::Impl {
                 if (!guard.sled && i < soldier_anims.size() && soldier_anims[i].player && actor_renderer) {
                     // A soldier on foot in the game's own model and pose. A soldier who must die in place
                     // keeps his root where it was: the clip's travel is taken back out.
-                    const SoldierAnim& anim = soldier_anims[i];
+                    SoldierAnim& anim = soldier_anims[i];
                     const driving_app::ActorLight light{{0.40f, 0.44f, 0.52f}, {0.3f, 0.8f, 0.5f}, {0.34f, 0.36f, 0.42f}};
                     Mat4 world = anim.fixed ? driving_app::actor_world_matrix(anim.base, anim.base_yaw)
                                             : driving_app::actor_world_matrix(guard.position, guard.yaw);
@@ -2084,6 +2104,25 @@ struct DriveSessionApp::Impl {
                     eagl_model_matrices(*anim.kit->skeleton, anim.player->pose(), std::span(bones).first(count));
                     eagl_skin_matrices(*anim.kit->skeleton, std::span<const Mat4>(bones).first(count), std::span(skin).first(count));
                     actor_renderer->draw(anim.kit->handle, std::span<const Mat4>(skin).first(count), world, vp, light);
+                    // The weapon rides the right hand's weapon bone until a death clip's DropWeapon event,
+                    // then falls straight to the ground. How it sits on the bone and how it falls are the port's.
+                    const std::size_t gun = guard.weapon == 2 ? 1 : 0;
+                    const int hand = anim.kit->skeleton->find_bone("RWeapon");
+                    if (have_gun[gun] && hand >= 0) {
+                        Mat4 held = mul(world, bones[std::size_t(hand)]);
+                        if (anim.dead) {
+                            if (!anim.dropped && anim.player->frame() >= 1.0f) {
+                                anim.dropped = held;
+                                anim.dropped_at = alpine->clock();
+                            }
+                            if (anim.dropped) {
+                                const float t = alpine->clock() - anim.dropped_at;
+                                held = *anim.dropped;
+                                held[13] = std::max(world[13] + 0.06f, held[13] - 4.9f * t * t);
+                            }
+                        }
+                        renderer->draw(soldier_guns[gun], vp, held);
+                    }
                     continue;
                 }
                 const auto& pose = *guards[i];

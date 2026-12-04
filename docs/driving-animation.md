@@ -347,8 +347,15 @@ fire until it ends), `DefaultPose`, `Relax2RTF` when the sled comes into range, 
 the Inj table by zone and the death tables above, the corpse held on the last frame. The head zone is x1000.
 The record's matrix (+0x00, forward at +0x20) gives the facing for the entrance. Port's own: where the zones
 divide on the figure, and the hard switch to facing Bond when an entrance ends. Not done: StandTurn, Reload,
-FireUp, the vehicle-threat Duck / SideStep set, RTF2Relax, the weapon model and its drop, shots timed to the
-clips' Fire events (the 60-tick burst is still what does damage).
+FireUp, the vehicle-threat Duck / SideStep set, RTF2Relax, shots timed to the clips' Fire events (the 60-tick
+burst is still what does damage).
+
+Weapons: `data\actors\weapons\ssmg.crp` / `bazooka.crp` (+ `.ssh`) are small vehicle-style CARP models that
+`build_vehicle_parts` reads as they are (ssmg one part, bazooka two: launcher and rocket). Drawn on the
+`RWeapon` bone with no extra transform, which puts the gun between the hands along the aim in the fire clips
+(checked with `nfactor ... --weapon=ssmg`); that the game applies no offset of its own is not read. On a death
+clip's DropWeapon event (frame 1) the port lets the weapon fall straight down to the ground; the original's
+dropped-weapon motion is not read. The bazooka's rocket is not drawn.
 
 Mounted-gun soldiers use `swmg` (Idle0 30, Fire0/1/2, Death0 85, Death1 50); `sr*` are the Paris/other-mission
 sets and are not used by MIS3's foot soldiers (inferred from the bank choice above).

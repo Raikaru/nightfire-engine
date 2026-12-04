@@ -892,3 +892,11 @@ Used so far, in Alpine Escape:
 - Port's own or missing: see docs/driving-animation.md sections 3 and 4. No weapon models. Checkpoint starts do
   not run the script, so their soldiers have no entrance.
 - Runs: firing run from the garage completes; hard, six checkpoints, alps2, paris, underwater all exit 0.
+
+### Soldiers' weapons
+
+- Soldiers on foot hold the game's own machine gun or bazooka model on the right hand's weapon bone, and drop it
+  when they die. Seen: the gun in the hands of the soldier behind the car in the garage yard, and in the tool's
+  render of a fire clip. The dropped gun on the ground was not looked at.
+- `nfactor` takes `--weapon=<name>` to show a weapon (untextured) on a posed character.
+- Riders' guns and the bazooka's rocket are not drawn.
