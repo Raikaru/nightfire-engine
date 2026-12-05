@@ -598,7 +598,7 @@ switch script (holds at 0 and 6), is in every bin but placed only on `09`, `0a` 
 | `0700000d` | 3 | 8 | 1 | generic path on; the old path played `060009ef` once on its channel with the hold ignored |
 | `07000013` | 2 | 8 | 2 | generic path on; the old path used `preload` + `latch_on_action` for `06000959` and ignored both holds |
 | `07000009` | 3 + 12 | 10 | 30 | garage lift staging, `tick_to_hold`, Action resume; laser console pause at 31; `preload` + `latch_on_action` (`0600059b`); switch `preload` |
-| `0700000a` | 5 + 9 | 10 | 20 | laser console; Q-Worm `auto_play` off; switch `preload` |
+| `0700000a` | 5 + 9 | 10 | 20 | generic path on; the old path stopped the laser console at frame 31 and kept the Q-Worm players back by rule |
 | `07000012` | 4 | 11 | 5 | generic path on; the old path posed `06000530` and could never start it |
 | `0700000b` | 10 + 1 | 12 + 2 timed | 8 | "mode 1 waits for its channel" rule; Q-Worm `auto_play` off; switch `preload`; copter script staging |
 | `0700001b` | 74 | 43 + 3 timed | 54 on 37 players | couplings taken out of the list and run by the missile code (`tick_to_hold`, three hits); `06000818`, `060007fd`, `06000928`, `06000a31` staging |
@@ -1033,10 +1033,42 @@ swap to `060008bc` at updates 1512 (channel 187) and 6710 (channel 189). Not che
 turns channel 80 on in play, the lift's second release in play, the rider on the lift, and the switch
 with Kiko.
 
+### Sixteenth map: `0700000a` (played and confirmed 2026-12-05)
+
+Nine switches and five script players, all now on the generic path:
+
+1. Switch at placement 643 (channel 59, script `06000664`, 985 frames with holds at 2 and 497, disabled
+   by channel 60, not one-shot). The executive laser console. Off is the hold at frame 2. When channel
+   59 comes on the script runs to 497 and holds; when it goes off it runs on to 985, wraps and holds
+   at 2 again. The switch refuses Action while the script moves, so for about eight seconds after a
+   start the test cannot be cancelled, and for about eight seconds after a stop it cannot be started.
+   The old path staged the script, resumed it on the channel, stopped it at frame 31, and put it back
+   to frame 0 when the channel went off; a press always went through. The laser test timers in
+   `use_switch` and `tick_laser_tests` are the port's own and still run.
+2. Eight switches on channel 97, script `0600006f`, one-shot. The player cannot use these
+   (`Switch_Activate` refuses the player on channel 97); when the channel comes on, every lever runs to
+   its on pose. On the old path the player could flip channel 97 with Action.
+3. Placement 60, `06000597` (25 frames): mode 64, mask 4 (Action), channel 58, not removed. Action plays
+   it and turns channel 58 on; once it has finished, Action plays it again and turns channel 58 off.
+   The old path also started it when channel 58 came on by itself, and allowed one play only.
+4. Placement 681, `06000708` (channel 58): mode 64, mask 1, removed after. Placement 685, `06000744`:
+   mode 64, mask 4, removed after.
+5. Placement 779, `060009f0` (256 frames, hold at frame 0): mode 1, mask 1, channel 72, removed after.
+   Loaded at the start and held until channel 72. Placement 780, `06000951` (120 frames, hold at
+   frame 1): mode 8, mask 1, channel 72; held, then loops while the channel is on. The old path kept
+   both back with the "Q-Worm" rule (`auto_play` off for players on a Q-Worm install channel).
+
+Checked headlessly: 2500 updates idle and with channels 58, 72, 97 and 59 preset give the same
+movement trace with the generic path on and off. With a temporary hook (since removed) turning
+channel 59 on at update 300 and off at 1000: the console script holds at frame 2, runs from 301 to its
+hold at 497 (update 795), then from 1001 round to frame 2 (update 1490). Not checked: Action on the
+console in play (the placement's transform is at the origin, so the hook could not press it), the
+laser test timers against the new refusals, `06000597` played twice, and guards raising the alarm.
+
 ### Proposed order for the rest
 
-1. `0700000a`, `0700000b`, `07000009`: what is left on each is its own special cases (laser consoles,
-   garage lift, the "mode 1 waits for its channel" rule).
+1. `0700000b`, `07000009`: what is left on each is its own special cases (garage lift, office laser
+   console, the "mode 1 waits for its channel" rule, copter script staging).
 2. `0700001b` last.
 
 ## Suspected live bugs hidden by workarounds (from the audit, not confirmed in play)
