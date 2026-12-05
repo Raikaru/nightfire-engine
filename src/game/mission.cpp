@@ -1050,7 +1050,16 @@ void MissionSystem::update_script_player(SpObjects::ScriptPlayerAnchor& a, World
     // SP_Update (0x1dbda8). State 8 is the port's stand-in for the SP_LoadScript call that
     // SP_CreateScriptPlayer makes itself; state 5 is the removed object.
     if (a.state == 5) return;
-    if (a.state == 8) load_script_player(a);
+    if (a.state == 8) {
+        load_script_player(a);
+        // Switch_Create with a starting value of 1: clear the first hold and update until the script
+        // is held again, so the switch starts posed on.
+        if (CutscenePlayer* info = a.info[a.index]; info && a.switch_starts_on) {
+            info->tick(0);
+            info->unpause();
+            for (float left = info->duration() + 1; left > 0 && !info->paused(); --left) info->tick(1);
+        }
+    }
     const bool shot = std::exchange(a.shot, false);
     const float hit_damage = std::exchange(a.hit_damage, 0.0f);
     if (a.enable_channel != 0 && !channels_.on(a.enable_channel)) return;

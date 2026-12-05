@@ -243,6 +243,8 @@ public:
         std::uint64_t cooldown_from = 0;        // +52 as the tick it was set on (0 = never)
         float damage = 0;                       // +24: hit damage gathered while held
         std::array<CutscenePlayer*, 2> info{};  // +12
+        bool switch_owned = false;              // +0 is a switch: Action goes to Switch_Activate instead
+        bool switch_starts_on = false;          // Switch_Create runs the script to its second hold
         bool shot = false;                      // SP_Hit bit 2 gathered this tick
         float hit_damage = 0;                   // SP_GetHitDamage gathered this tick
     };
@@ -432,6 +434,16 @@ private:
         std::uint32_t label = 0;
         std::uint16_t sound = 0, disable = 0;  // Hint sound and disable channel
         bool fired = false;                  // one-shot latches (Hint/SoundTrigger)
+        // Switch_Create (0x1adcc0) fields for the ported Switch_Update / Switch_Activate. Only read
+        // when `generic` is set; see sp_generic_script_players().
+        bool generic = false;
+        std::uint16_t delay = 0;             // +16: param 2, updates before the channel flips back
+        bool initial = false;                // +22: param 3, the channel's starting value
+        bool one_shot = false;               // +25: param 4
+        bool state = false;                  // obj+244: the side the switch's script is posed on
+        std::uint8_t moves = 0;              // +24: times the script was let go
+        std::uint16_t timer = 0;             // obj+246: updates spent away from `initial`
+        std::size_t anchor = SIZE_MAX;       // +12: its own script player, in script_players_
     };
     struct MusicTrigger {
         std::uint16_t channel, stop_channel;
@@ -477,6 +489,7 @@ private:
     bool use_door(DoorObject& d, const Vec3& from);  // `Door_Activate` toggle/deny for one use edge
     void set_door_target(DoorObject& door, bool open, const Vec3& from);
     void smash(Breakable& b, WeaponSystem* weapons = nullptr);
+    void update_switch(Switch& sw);  // Switch_Update (0x1adea8), generic maps only
     bool use_switch(Switch& sw);   // switch toggle / lock-out set for one use edge
     void tick_switches(const std::vector<Toucher>& touchers, const std::vector<bool>& use_pressed);
     void tick_damage(const std::vector<Toucher>& touchers, const WeaponEvents& weapon_events, float dt_frames,

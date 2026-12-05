@@ -591,7 +591,7 @@ switch script (holds at 0 and 6), is in every bin but placed only on `09`, `0a` 
 | `07000001` | 3 | 3 | 0 | none (generic path on); the old path used `preload` for the fax machine and ignored its second script |
 | `07000004` | 2 | 3 | 0 | none (generic path on) |
 | `07000011` | 2 | 3 | 1 | generic path on; the old path played `060008c0` once on its channel with the hold ignored |
-| `07000014` | 15 + 2 | 3 | 4 | switch `preload`; hatch Action box (`06000a3b`) |
+| `07000014` | 15 + 2 | 3 | 4 | generic path on, switches included; hatch Action box (`06000a3b`) kept |
 | `0700000c` | 2 | 6 + 1 timed | 0 | none placed (`060008bc` is Omega's alternate track); generic path on |
 | `0700004a` | 4 | 7 | 1 | generic path on; the old path held the lift at `first_hold()` until the charge was disarmed |
 | `07000016` | 15 + 1 | 7 + 1 timed | 11 | `auto_play` off and `preload` on for `0600090a` / `060009e9`; shuttle lift pause; switch `preload` |
@@ -943,9 +943,9 @@ reach it. Not checked: real bullets on it in play, and how many shots a stage ta
 30): they loop from the start on both paths. `07000015` has no script players. Both give the same
 movement trace and log with the generic path on and off over 3000 updates.
 
-### Switches: read, not ported
+### Switches: ported behind the per-map switch
 
-`Switch_Create` (0x1adcc0), `Switch_Update` (0x1adea8) and `Switch_Activate` (0x1b02a8):
+`Switch_Create` (0x1adcc0), `Switch_Update` (0x1adea8) and `Switch_Activate` (0x1b02a8), as read:
 
 - Params: 0 channel, 1 script, 2 auto-reset delay in updates, 3 initial state, 4 one-shot, 5 disable
   channel. The channel starts at the initial state.
@@ -965,13 +965,44 @@ movement trace and log with the generic path on and off over 3000 updates.
   `Switch_Activate`; the player's own Action bit is never set. Class 54 (gun turret) gets `GT_Activate`
   first and then the normal Action.
 
-The port's switches (`use_switch`, the `switch_visual` anchors) carry per-map code for the laser tests
-and Kiko, and the hatch box on `07000014` reads old-path fields, so these maps were left alone.
+In the port, on maps with the generic path: `SpObjects::update_switch`, the extra tests at the top of
+`use_switch`, and a `switch_owned` script player per switch. Not ported: the facing test (the port
+still picks a switch by distance), the time stamp written when a channel goes off, and param 6. The
+per-map branches inside `use_switch` (laser tests, Kiko) still run after the new tests.
+[INFERENCE: the original deletes a switch whose player could not be made; the port keeps one without
+a script as a plain channel toggle.]
+
+Switch params on the remaining maps (delay is 0 and the initial state is off on all of them):
+`07000016` one switch on channel 144, not one-shot, disabled by 141. `0700000a` eight one-shot
+switches on channel 97 (the player cannot use those) and one on 59, not one-shot, disabled by 60.
+`0700000b` one one-shot on channel 9. `07000009` eleven one-shots on channels 124 and 125 and one on
+55, not one-shot.
+
+### Fourteenth map: `07000014` (played 2026-12-05; switches confirmed)
+
+Two wall switches and fifteen script players, all now on the generic path:
+
+1. Switches at placements 279 (channel 222) and 306 (channel 79), script `0600006f`: both one-shot.
+   Action turns the channel on and the lever runs from frame 0 to its hold at frame 6 and stays
+   there. A second Action does nothing. The old path flipped the channel on every press, so these
+   could be turned off again, and played the lever script once straight through.
+2. Nine hatch boxes, `06000a3b` (63 frames, no holds): mode 64, mask 4 (Action), removed after. The
+   Action box and the drop through the floor at placement 266 are the port's own code and still read
+   `started` and `staged`, which the generic path also sets.
+3. `06000833` (channel 126), `0600062f` (channel 8), `06000848` (channel 9): mode 0, mask 1, removed
+   after. Still played in world space (`script_origin`).
+4. Three `06000708` (channels 133, 84, 84): mode 64, mask 1, removed after.
+
+Checked headlessly: 2500 updates idle and with channels 222, 79, 126, 8, 9, 84 and 133 preset give the
+same movement trace with the generic path on and off. With a temporary hook (since removed) using the
+switch at placement 279: the first use turns channel 222 on and the script runs to frame 6 and holds;
+a use five updates later, while it moves, is refused; a use 300 updates later is refused (one-shot).
+Not checked: the hatch boxes and the drop at placement 266 in play, and the three scenes to their end.
 
 ### Proposed order for the rest
 
-1. Port the switch as read above behind the same per-map switch, then `07000014` (two wall switches,
-   hatch boxes), `07000016`, `0700000a`, `0700000b`, `07000009`.
+1. `07000016`, `0700000a`, `0700000b`, `07000009`: the switch is ported; what is left on each is its own
+   special cases (shuttle lift, laser consoles, garage lift, the "mode 1 waits for its channel" rule).
 2. `0700001b` last.
 
 ## Suspected live bugs hidden by workarounds (from the audit, not confirmed in play)

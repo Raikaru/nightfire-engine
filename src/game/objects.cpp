@@ -125,6 +125,7 @@ bool SpObjects::sp_generic_script_players(std::uint32_t level) {
     case 0x07000012:  // Phoenix Fire, second section (played and confirmed)
     case 0x0700000c:  // two looping players, no channels (played and confirmed)
     case 0x07000015:  // no script players
+    case 0x07000014:  // Countdown, first section (played; switches confirmed)
         return true;
     default:
         return false;
@@ -282,9 +283,34 @@ void SpObjects::build() {
             sw.channel = uparam16(s, 0);
             sw.gate = uparam16(s, 5);
             if (sw.channel != 0) channels_.set(int(sw.channel), uparam16(s, 3) != 0);
-            switches_.push_back(sw);
             const auto script = uparam(s, 1);
-            if ((script >> 24) == 6 && (script & 0x00ffffff) != 0) {
+            const bool has_script = (script >> 24) == 6 && (script & 0x00ffffff) != 0;
+            if (sp_generic_script_players(level_id_)) {
+                // Switch_Create (0x1adcc0). Its player comes from SP_Create (0x1dc7e0): the script in
+                // param 1, both modes 8, mask 4, never removed, and the switch as its linked object.
+                // [INFERENCE: the original deletes a switch whose player could not be made; the port
+                // keeps a switch without a script as a plain channel toggle.]
+                sw.generic = true;
+                sw.delay = uparam16(s, 2);
+                sw.initial = sw.state = uparam16(s, 3) != 0;
+                sw.one_shot = (uparam(s, 4) & 0xff) != 0;
+                if (has_script) {
+                    sw.anchor = script_players_.size();
+                    ScriptPlayerAnchor& anchor = script_players_.emplace_back();
+                    anchor.placement = i;
+                    anchor.generic = anchor.switch_owned = true;
+                    anchor.switch_starts_on = sw.initial;
+                    anchor.hash = script;
+                    anchor.hashes = {script, 0};
+                    anchor.modes = {8, 8};
+                    anchor.flags = 4;
+                    anchor.state = 8;
+                }
+                switches_.push_back(sw);
+                break;
+            }
+            switches_.push_back(sw);
+            if (has_script) {
                 ScriptPlayerAnchor& anchor = script_players_.emplace_back();
                 anchor.placement = i;
                 anchor.hash = script;
@@ -1199,10 +1225,39 @@ std::uint16_t SpObjects::alarm_switch_near(const Vec3& point) const {
     return channel;
 }
 
+void SpObjects::update_switch(Switch& sw) {
+    // Switch_Update (0x1adea8). SP_UnPause lets the switch's looping script run to its next hold.
+    if (sw.one_shot && sw.moves != 0) return;
+    const auto let_go = [&] {
+        ++sw.moves;
+        if (sw.anchor < script_players_.size()) script_players_[sw.anchor].action_requested = true;
+    };
+    if (sw.channel != 0 && channels_.on(int(sw.channel)) != sw.state) {
+        sw.state = !sw.state;
+        let_go();
+    }
+    if (sw.delay == 0 || channels_.on(int(sw.channel)) == sw.initial) return;
+    if (sw.timer++ <= sw.delay) return;
+    let_go();
+    if (sw.channel != 0) channels_.set(int(sw.channel), !channels_.on(int(sw.channel)));
+    sw.timer = 0;
+}
+
 bool SpObjects::use_switch(Switch& sw) {
     const StaticInstance* s = statics(sw.placement);
     const std::uint32_t cls = s ? s->object_class() : 0;
     if (cls == 41) {  // `Switch_Activate`: use toggles the channel (gated)
+        if (sw.generic) {
+            // Switch_Activate (0x1b02a8): a spent one-shot, the player on channel 97, a switch whose
+            // script has not caught up with the channel, and a script still moving all refuse.
+            if (sw.one_shot && sw.moves != 0) return false;
+            if (sw.channel == 0 || sw.channel == 97 || channels_.on(int(sw.channel)) != sw.state) return false;
+            if (sw.anchor < script_players_.size()) {
+                const ScriptPlayerAnchor& anchor = script_players_[sw.anchor];
+                const CutscenePlayer* info = anchor.info[anchor.index];
+                if (info && !info->paused()) return false;  // SP_GetState (0x1dc900) != 0
+            }
+        }
         if (sw.gate != 0 && channels_.on(int(sw.gate))) return false;
         if (level_id_ == kOmegaSector && sw.channel == kKikoStop) {
             if (!channels_.on(kKikoHandoff)) return false;
@@ -1384,6 +1439,8 @@ bool SpObjects::activate_at(const Vec3& center, float radius, std::optional<Vec3
         // SP_Activate (0x1dc338) has no state test: a generic player takes Action until it is removed.
         if ((script.generic ? script.state == 5 : script.started) || script.action_requested ||
             (script.flags & 4) == 0) continue;
+        // SP_Activate hands Action on a switch's player to Switch_Activate; the switch loop below does that.
+        if (script.switch_owned) continue;
         if (script.garage_lift) {
             if (!script.staged || !script.staged->staged()) continue;
             for (const auto& part : script.staged->entities()) {
@@ -2316,6 +2373,7 @@ void SpObjects::tick_switches(const std::vector<Toucher>& touchers, const std::v
         const StaticInstance* s = statics(sw.placement);
         const std::uint32_t cls = s ? s->object_class() : 0;
         if (cls == 41) {  // Switch_Activate: use toggles the channel (gated)
+            if (sw.generic) update_switch(sw);
             if (!use_near(sw.placement, 2.0f)) continue;
             use_switch(sw);
             continue;
