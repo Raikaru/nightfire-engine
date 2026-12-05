@@ -19,6 +19,7 @@ namespace nf {
 
 namespace {
 constexpr std::uint32_t kShuttleBayLift = 0x060009e9;
+constexpr std::uint16_t kPlayerDeadChannel = 98;  // `switch_channels[98]` (0x26fcf2)
 constexpr std::size_t kShuttleBayLiftReplacementStream = 8;
 constexpr std::uint32_t kSpaceStation = 0x0700001b;
 constexpr std::uint32_t kSpaceCouplingCollider = 0x02000a41;
@@ -1277,6 +1278,10 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
     }
     const float frames = timing.mul();  // 60 Hz frames this tick (2.0 at 30 Hz)
     for (auto& p : players_) {
+        // Channel 98 hands the game to the end-mission page (see below), so scenes stop where they
+        // stand: the fall scene keeps its camera and its hold on Bond. [INFERENCE: the original
+        // leaves the level on the update after channel 98; nothing was read that runs scripts on.]
+        if (channels_.on(kPlayerDeadChannel)) break;
         const bool garage_lift = level_id_ == 0x07000009 && (p->id() == 0x0600007d || p->id() == 0x0600007e);
         const bool shaft_lift = level_id_ == 0x0700004a && p->id() == 0x06000571;
         const bool shuttle_lift = level_id_ == 0x07000016 && p->id() == kShuttleBayLift;
@@ -1342,6 +1347,17 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
             set_channel(99, 1);
             fail_mission(0x02000059);  // Mission Failed - Kiko Escaped
         }
+    }
+    if (state_ == State::Playing && channels_.on(kPlayerDeadChannel)) {
+        // `Mission_Update` (0x182c60), state 1: channel 98 ends the mission as a death at once:
+        // Music_Event(6, 1), state 3, and the next update loads the end-mission page.
+        // `Player_HandleDeath` (0x190bb0) sets the channel after the death animation; the fall
+        // scenes set it themselves (event 13 in `06000952`, at frame 93 of 100), so Bond never
+        // comes back to first person.
+        state_ = State::Failed;
+        state_timer_ = 0;
+        fail_label_ = 0x04000034;
+        music(6, 1);
     }
     if (world.player(0) && !world.player(0)->alive() && state_ == State::Playing) {
         state_ = State::Failed;  // `byte_26FCF0` (`Player_CheckForDeath`): fail label 0x04000034

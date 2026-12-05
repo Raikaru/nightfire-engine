@@ -50,7 +50,7 @@ Line numbers quoted from the audit are as of commit `1666b47` and will have drif
 | Weapon drops | Pickup starts at the gun matrix and falls under gravity until a floor ray (mask `0x50d`) hits. | `Pickup_CreateSimple` `0x18f348`, `Pickup_Update` `0x18e148` | Yes |
 | Drop weapon mapping | 106 and 110 drop as 51. Ids 1, 69, 71, 80, 81, 83 leave no pickup. | `Pickup_CreateSimple` | No |
 | Hold frames | Lift and coupling scripts stop at their own event-3 times: 531 (garage lift), 1611 (shaft lift), 548 (shuttle lift), 650/665/680 (couplings). | `Script_EventHandler` `0x1d94c0` | No |
-| Script players, generic path | On maps in `SpObjects::sp_generic_script_players` (only `07000002` so far) every `SP_CreateScriptPlayer` object runs the original states, triggers, channel write-back and event-3 pause. | `SP_Update` `0x1dbda8`, `SP_LoadScript` `0x1dbc08`, `SP_Activate` `0x1dc338`, `SP_UnPause` `0x1dca58` | No |
+| Script players, generic path | On maps in `SpObjects::sp_generic_script_players` (`07000002` and `07000003` so far) every `SP_CreateScriptPlayer` object runs the original states, triggers, channel write-back and event-3 pause. | `SP_Update` `0x1dbda8`, `SP_LoadScript` `0x1dbc08`, `SP_Activate` `0x1dc338`, `SP_UnPause` `0x1dca58` | No |
 
 ## Placement rotation (2026-12-03)
 
@@ -482,8 +482,8 @@ Inferred or missing:
 ## Not done
 
 - **Generic script hold (audit item 6): started, one map at a time.** See "Script-player state
-  machine" below. The generic path exists and is on for `07000002` only. Every other map still uses
-  the special cases, and none of them has been deleted, `07000002`'s included.
+  machine" below. The generic path is on for `07000002` (played and confirmed) and `07000003` (not yet played).
+  Every other map still uses the special cases, and none of them has been deleted.
 - **One-sided door (door p10).** One door on `07000003`. `Door_Activate` plays the locked sound from the
   wrong side until the door has been opened once from the right side. The facing axis was not worked out.
 - **Multiplayer drops.** Still snap to a floor within 1 m with no rotation. Left alone because bots and
@@ -501,7 +501,7 @@ Inferred or missing:
   12. NPCs carried by moving geometry the way the player is.
 - **`exitq_m2.cpp`** in the repo root is a tracked one-off probe tool.
 
-## Script-player state machine (2026-12-04, uncommitted, not yet played)
+## Script-player state machine (2026-12-04, `07000002` played and confirmed)
 
 Audit item 6. The original runs every `SP_CreateScriptPlayer` object (class 217) through one state
 machine. The port had about twenty special cases instead. The state machine is now ported behind a
@@ -582,14 +582,14 @@ switch script (holds at 0 and 6), is in every bin but placed only on `09`, `0a` 
 | Map | Players + switch scripts | Holds in bin | Reachable holds | Special cases standing in |
 |---|---|---|---|---|
 | `07000002` | 2 | 2 | 0 | none (generic path on) |
-| `07000003` | 3 | 2 | 0 | none |
-| `07000005` | 6 | 2 | 0 | none |
+| `07000003` | 3 | 2 | 0 | none (generic path on); the old path used `preload` for the dragon |
+| `07000005` | 6 | 2 | 0 | none (generic path on) |
 | `07000006` | 4 | 2 | 0 | none (one shot-triggered player) |
 | `07000007` | 3 | 2 | 0 | none (one shot-triggered player) |
 | `07000008` | 6 | 2 | 0 | none |
 | `07000015` | 0 | 2 | 0 | none, no script players |
-| `07000001` | 3 | 3 | 0 | none |
-| `07000004` | 2 | 3 | 0 | none |
+| `07000001` | 3 | 3 | 0 | none (generic path on); the old path used `preload` for the fax machine and ignored its second script |
+| `07000004` | 2 | 3 | 0 | none (generic path on) |
 | `07000011` | 2 | 3 | 1 | mode-8 `auto_play` with the hold ignored (`060008c0`) |
 | `07000014` | 15 + 2 | 3 | 4 | switch `preload`; hatch Action box (`06000a3b`) |
 | `0700000c` | 2 | 6 + 1 timed | 0 | none placed (`060008bc` is Omega's alternate track) |
@@ -624,13 +624,124 @@ Checked headlessly:
   timed count, and `finish()` runs through every hold.
 - `NF_SP_GENERIC=all` on every map for 900 idle frames: no crash. Behaviour there was not compared.
 
-Not checked: anything in play, Action and shot triggers, the damage release, checkpoints and cutscene
+Played by the user on 2026-12-04: `07000002` confirmed correct on the generic path.
+
+Not checked: Action and shot triggers, the damage release, checkpoints and cutscene
 skip on a generic map.
+
+### Second map: `07000003`
+
+Three script players, all now on the generic path:
+
+1. Placement 110, `06000563` on the `masterarea_dragon` model: mode 64, mask 4 (Action), removed after.
+   Posed at frame 0 at load; Action at the dragon plays it. First use of the Action trigger and of the
+   "pose and wait" load on a generic map.
+2. Placement 475, `06000080`: mode 0, mask 1, channel 54, removed after. Loads and plays when channel 54
+   comes on.
+3. Placement 109, `06000563` again: mode 0, mask 4, placed at the world origin on the wedge model. Action
+   there would load and play it. Probably out of reach; the old path treated it the same way.
+
+No script here has an event 3. Checked headlessly: 3000 idle frames, and 3000 frames with `--channel 54=1`,
+give movement traces byte-identical to the committed build (one log line differs in wording). The Action
+trigger at the dragon was not exercised headlessly.
+
+Played by the user on 2026-12-04: `07000003` replayed and reported as looking good on the generic
+path.
+
+### Third map: `07000004`
+
+Two script players, both now on the generic path, the same shapes as on `07000002`:
+
+1. Placement 3, `06000083`: mode 1, mask 0, removed after. Plays at once when the map starts.
+2. Placement 2, `06000082`: mode 0, mask 1, channel 56, removed after. Loads and plays when channel 56
+   comes on; the map turns that channel on by itself within the first 3000 idle frames.
+
+Neither script has an event 3, and this map had no special cases of its own. Checked headlessly: 3000
+idle frames, and 3000 frames with `--channel 56=1`, give movement traces byte-identical to the build from
+before the generic path (one log line differs in wording); `02`, `03`, `05` and `14` re-run the same way
+are also identical.
+
+### Fourth map: `07000001`
+
+Three script players, all now on the generic path:
+
+1. Placement 277, `06000087`: mode 1, mask 0, removed after. Plays at once when the map starts.
+2. Placement 276, `06000086`: mode 0, mask 1, channel 51, removed after. Loads and plays when channel 51
+   comes on.
+3. Placement 79, the radio-room fax machine, `06000016` then `06000017`: modes 64 and 8, mask 4 (Action),
+   not removed. Posed at frame 0 at load. Action plays `06000016` once; when it ends the player swaps to
+   `06000017`, which loops from then on (state 3). A second Action moves it to state 4 and the loop
+   carries on; a loop never ends, so it stays there. This is the first two-script player on a generic
+   map, and the one behaviour change here: the old path never read the second script, so the fax
+   machine stopped after `06000016`.
+
+No script here has an event 3. Checked headlessly: 3000 idle frames, and 3000 frames with `--channel 51=1`,
+give movement traces byte-identical to the build from before the generic path (one log line differs in
+wording); `02`, `04`, `05` and `1b` re-run the same way are also identical. The fax machine was driven
+with a temporary hook (since removed) that requested Action at frames 600, 1200 and 1800: states went
+1, 2, 3, 4 as above. `06000016` (91 frames) was counted as playing until frame 151, so the loop starts
+about a second late; that is the port's `playing()` running 60 frames long, noted above.
+
+Played by the user on 2026-12-05: the fax machine and the channel-51 scene work on the generic path. Seen
+during the channel-51 scene, and there before this change: the NPCs have no guns in their hands. Not
+investigated here.
+
+### Fifth map: `07000005`
+
+Six script players, all now on the generic path:
+
+1. Placement 37, `06000a22`: mode 1, mask 0, removed after. The opening scene.
+2. Placement 38, `060008c8`: mode 0, mask 1, channel 92, removed after.
+3. Placement 298, `06000994`: mode 0, mask 1, channel 67, removed after.
+4. Placement 320 (`ScriptPlayer_EndLevel`), `06000a23`: mode 64, mask 1, channel 101, removed after. Posed
+   at load, plays when channel 101 comes on. First posed player on a channel trigger.
+5. Placement 284, `06000952`: mode 0, mask 1, channel 190, not removed. Channel 190 is what the twelve
+   `PlungeTrigger` boxes turn on, so this is the fall scene. First channel player that is kept: after
+   its one play it goes to state 3, and while channel 190 is still on that trigger turns the channel
+   back off (state 4, then state 1). It does not replay: `Script_Play` (0x1db588) sets the playing bit
+   but leaves the ended bit that `Script_IsPlaying` (0x1db630) tests, and only `SP_LoadScript` rewinds,
+   which a one-script player never reaches again. The old path left channel 190 on.
+6. Placement 71, `06000074`: mode 0, mask 1, channel 125. The script is in no loaded bank ("missing" in
+   the log, on both paths), so nothing plays.
+
+No script here has an event 3, and this map had no special cases of its own. Checked headlessly: 3000
+idle frames, and 3000 frames with each of channels 92, 190, 67, 101 and 125 preset, give movement traces
+byte-identical to the build from before the generic path. The logs differ in the wording of one line
+per started script and, with channel 190 preset, in the new `ch 190 = 0` at frame 101. `01`, `04`, `06`
+and `16` re-run idle are also identical.
+
+#### The fall scene and channel 98
+
+Seen by the user on 2026-12-05: after the fall scene the camera went back to first person, Bond fell
+past the hurt volumes, "died" and kept falling through the map under the blood wipe.
+
+Read in the original:
+
+- `06000952` (100 frames) locks the player and the drones (events 4 and 5) and sets channel 98 at frame
+  93 (event 13).
+- `Mission_Update` (0x182c60), state 1: channel 98 on gives `Music_Event(6, 1)`, mission state 3 and
+  `Player_SetHealth(0)`; state 3 on the next update sets the level to load to `07000048` with result 3.
+  `Player_HandleDeath` (0x190bb0) is the other writer of channel 98, after the death animation.
+- `Script_IsDeathNIS` (0x1dae60) names `06000952`, `0600098a` and `06000991`. For those `SP_Update` does
+  not let the skip button fast-forward, `Script_Update` leaves out the fade over the last 20 frames, and
+  `Script_Play` calls `Music_Event(6, 1)`.
+
+Ported in `MissionSystem` (`src/game/mission.cpp`), on every map: channel 98 on while playing fails the
+mission at once (label `04000034`, music event 6) with no timer, and while channel 98 is on no script
+is ticked, so the fall scene keeps its camera and its lock on Bond. The freeze is inferred, not read.
+Not ported: `Player_SetHealth(0)`, the skip and fade exceptions, the music event in `Script_Play` (the
+channel-98 one arrives 93 frames later), and the port's own death path does not set channel 98. The
+session still waits its usual three seconds before the end-mission page.
+
+Checked headlessly: `07000005` with `--channel 190=1` fails at frame 93 with Bond still at his spawn;
+all 21 mission maps idle for 1500 frames give the same movement traces as before the change.
+`0600098a` and `06000991` were not looked at.
+
+Played by the user on 2026-12-05: `07000004`, `07000005` and the fall reported as looking good.
 
 ### Proposed order for the rest
 
-1. No reachable hold, channel triggers only: `07000003` (first Action players), `07000004`, `07000001`
-   (first two-script player), `07000005`, `07000008`.
+1. No reachable hold, channel triggers only: `07000008`.
 2. Shot triggers: `07000007`, `07000006`.
 3. One reachable hold each: `07000011`, `0700000d`, then `07000013` (Action), `0700004a` (shaft lift),
    `07000012` (first damage release).
@@ -668,7 +779,6 @@ skip on a generic map.
 - Monitors on `01/02/0a/12` now show camera feeds instead of acting as switches.
 - Inverters on `07000006` and `07000012`.
 - Lifts and couplings since the hold frames were moved to script data (values are identical).
-- `07000002` on the generic script-player path: the opening scene and the channel-53 scene.
 - Section changes other than Phoenix Fire offices to shaft and Delta to Omega were not reproduced
   headlessly; the user's playthrough of the mission chains found no problems.
 
