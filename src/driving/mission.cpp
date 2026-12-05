@@ -1766,6 +1766,11 @@ void Mission::tick_player(const PadState& pad) {
         }
         }
         session_.tick(auto_pad, true);
+    } else if (script_car_stop_) {
+        // EForceCarStop: the script holds the car still (handbrake, no steering or throttle).
+        PadState held;
+        held.buttons = kPadCircle;
+        session_.tick(held);
     } else {
         session_.tick(pad);
     }
@@ -2158,7 +2163,8 @@ void Mission::tick_vanquish_script(const Vec3& previous) {
         // Default difficulty's EChangeMaxTraffic events on the public road.
         if (trigger.element == kVanquishMarketTraffic) max_traffic_ = 3;
         if (trigger.element == kVanquishEndTraffic) max_traffic_ = 0;
-        if (trigger.element == kVanquishExtractionTrigger) begin_vanquish_extraction();
+        // With the script running, its stage 11 runs the extraction and the finale on the lake.
+        if (trigger.element == kVanquishExtractionTrigger && !script_) begin_vanquish_extraction();
         if (trigger.element == 239) {
             objective_ = "Rendezvous with Q at the extraction point";
             message("Follow the road to the bridge", 5.0f);

@@ -1178,3 +1178,27 @@ Goal: another driving mission should run on the script without a hand-built host
   ignored once it has begun. The letterbox events themselves are not handled; the bars come with any scene
   camera.
 
+### Enemies Vanquished: the extraction and the finale on the lake run on the script
+
+- With the script running, the port's own extraction staging is off and the script's stage 11 runs it.
+  Handled now: `EForceCarStop` / `EEndCarStop` (the car is held on the handbrake), `EPlayCameraAnim` (a cut
+  to one of the track's `Cams` records), `EPlayCameraSpline` outside a ride (shown from the scene's queue),
+  `EEndCameraAnim`, `EResetPlayerCarPos` at any time, `EObjectiveDisplayText` 8721 ("Dispatch all enemies",
+  the port's wording, with the count of the six left), `ESetSubtitle` 8006, the music fade, and
+  `EPlayerWin`. The cargo plane is element 17 on `path_STDPlane`, moved by `ScriptScene`. All of the
+  script's speech and cutscene streams now play from the script.
+- **Traced** by putting the car on the extraction trigger and, 16 seconds later, destroying the six of the
+  last wave: car stopped 0.2 s in; at 4 s the wave appears, the view cuts to the fixed camera and the car is
+  set down on the lake; camera ends at 7 s; car released at 9 s; objective and Q's line at 11 s; on the sixth
+  death an 18 s timer starts: cutscene audio cued at 1 s, at 3 s the helicopters leave, the plane appears,
+  the car is stopped and moved and the plane camera plays, music fades at 6 s, subtitle at 14 s,
+  `EPlayerWin` at 17 s, banner MISSION COMPLETE. Stills show the fixed camera with the helicopters coming in,
+  the lake with "Enemies remaining: 6" and a lock bracket, and the cargo plane in the plane camera.
+- The second `ECallStage(9)` when the car is released does not restart the countdown: those rules fire once,
+  and already had at the start.
+- Seen in the trace, not looked into: the car left alone on the lake was carried about 80 units in five
+  seconds, apparently pushed by the sleds.
+- The whole mission now runs on its script from a fresh start except the helicopters' routes, the music, the
+  smoke gadget hand-out and the first objective texts. Checkpoint starts still use the port's staging
+  throughout.
+

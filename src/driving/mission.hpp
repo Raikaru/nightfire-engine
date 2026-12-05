@@ -465,6 +465,10 @@ private:
     std::vector<Trigger> vanquish_triggers_;
     std::unique_ptr<ScriptRuntime> script_;
     std::unique_ptr<ScriptScene> script_scene_;
+    std::vector<CameraPose> script_cameras_;   // the track's fixed cameras (`Cams` records), by index
+    bool script_camera_held_ = false;          // EPlayCameraAnim / EPlayCameraSpline outside a ride
+    bool script_car_stop_ = false;             // EForceCarStop
+    bool script_finale_ = false;               // the "dispatch all enemies" count is on screen
     float script_clock_ = 0;      // the scene's own clock: game time scaled by ESetSimRate
     float sim_rate_ = 1;
     bool script_riding_ = false;  // the script has the player's car on a spline

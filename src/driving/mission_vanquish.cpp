@@ -66,12 +66,26 @@ void Mission::begin_vanquish_extraction() {
 }
 
 bool Mission::vanquish_finale_target(const AiCar& actor) const {
-    return vanquish_stage_ == VanquishStage::Airstrip &&
+    return (script_ ? script_->stage() == 11 : vanquish_stage_ == VanquishStage::Airstrip) &&
         (std::ranges::find(kFinaleHelicopters, actor.roster_slot) != std::end(kFinaleHelicopters) ||
          std::ranges::find(kFinaleSleds, actor.roster_slot) != std::end(kFinaleSleds));
 }
 
 std::optional<Mat4> Mission::vanquish_plane_pose() const {
+    if (script_scene_) {
+        // With the script, the cargo plane is element 17 on path_STDPlane, moved by the scene.
+        for (const auto& actor : script_scene_->actors()) {
+            if (actor.element != 17 || !actor.active) continue;
+            Mat4 pose = actor.pose;
+            for (int i = 0; i < 3; ++i) {
+                const float forward = pose[i];
+                pose[i] = -pose[8 + i];
+                pose[8 + i] = forward;
+            }
+            return pose;
+        }
+        return std::nullopt;
+    }
     if (vanquish_stage_ != VanquishStage::Extraction || vanquish_plane_.positions.empty()) return std::nullopt;
     const int elapsed = ticks_ - vanquish_stage_tick_;
     if (elapsed < 3 * kTicksPerSecond) return std::nullopt;
@@ -88,7 +102,8 @@ std::optional<Mat4> Mission::vanquish_plane_pose() const {
 }
 
 bool Mission::tick_vanquish_finale() {
-    if (vanquish_stage_ == VanquishStage::Chase) return false;
+    // With the script running, its own events stage the extraction (see mission_script.cpp).
+    if (script_ || vanquish_stage_ == VanquishStage::Chase) return false;
     const int elapsed = ticks_ - vanquish_stage_tick_;
     const auto mix = [&](std::string_view name, bool speech = true) {
         sfx_.push_back({std::string(name), session_.player_position(), 1.0f, speech});

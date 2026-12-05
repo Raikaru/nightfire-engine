@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 
 #include "driving/event_names.hpp"
 
@@ -22,9 +23,18 @@ Vec3 unit_xz(const Vec3& v) {
 void Mission::start_mission_script(int difficulty) {
     script_ = std::make_unique<ScriptRuntime>(level_.carp());
     script_->set_difficulty(std::clamp(difficulty, 0, 2));
-    // Nothing here rides a spline through the scene class yet: this mission's helicopters and cargo plane
-    // have their own staging. The scene supplies the decoded records and the audio streams.
-    script_scene_ = std::make_unique<ScriptScene>(level_.carp(), [](const AiElement&) { return false; });
+    // The cargo plane rides its spline through the scene class; the helicopters keep the port's own routes.
+    script_scene_ = std::make_unique<ScriptScene>(level_.carp(), [](const AiElement& e) { return e.model == "plane"; });
+    // The fixed cameras EPlayCameraAnim names: a matrix each, looking along its third row.
+    for (const auto* entry : level_.carp().find("Cams")) {
+        const Bytes cameras = level_.carp().payload(*entry, entry->size);
+        for (std::size_t k = 0; k + 64 <= cameras.size(); k += 64) {
+            Mat4 pose;
+            for (std::size_t i = 0; i < pose.size(); ++i) pose[i] = load<float>(cameras, k + i * 4);
+            const Vec3 eye{pose[12], pose[13], pose[14]};
+            script_cameras_.push_back(CameraPose{eye, eye + Vec3{pose[8], pose[9], pose[10]}, {pose[4], pose[5], pose[6]}});
+        }
+    }
     // Every element waits offstage for its EActivateAIElement (they all carry the "deactivated" flag).
     for (AiCar& actor : ai_)
         if (script_scene_->ai().element(actor.roster_slot)) actor.active = false;
@@ -51,7 +61,8 @@ bool Mission::vanquish_radio_once(std::string_view stream) {
 }
 
 void Mission::tick_mission_script() {
-    if (!script_) return;    const auto box = [](const Vec3& pos, const Vec3& forward, const Vec3& velocity) {
+    if (!script_) return;
+    const auto box = [](const Vec3& pos, const Vec3& forward, const Vec3& velocity) {
         ScriptToucher body;
         body.pos = pos;
         body.velocity = velocity;
@@ -78,6 +89,21 @@ void Mission::tick_mission_script() {
     script_clock_ += dt;
     std::vector<Vec3> impacts;
     script_scene_->tick(dt, script_clock_, session_.player_position(), nullptr, *this, sfx_, impacts);
+    // A camera spline played outside a ride (the cargo plane's) is shown as the scene queues it.
+    if (script_camera_held_ && !script_riding_)
+        if (const auto shot = script_scene_->camera(script_clock_)) {
+            const Mat4& c = *shot;
+            const Vec3 eye{c[12], c[13], c[14]};
+            vanquish_scene_camera_ = CameraPose{.eye = eye, .target = eye + Vec3{c[0], c[1], c[2]},
+                                               .up = {c[4], c[5], c[6]}, .fovy = 0.88f};
+        }
+    // The count on screen while the six of the last wave are hunted (counter 47 counts their deaths).
+    if (script_finale_) {
+        const int remaining = int(std::ranges::count_if(ai_, [&](const AiCar& actor) {
+            return vanquish_finale_target(actor) && actor.live(); }));
+        hud_.enemies_remaining = remaining > 0 && state_ == MissionState::Running ? remaining : -1;
+        if (remaining == 0) script_finale_ = false;
+    }
 }
 
 // A scripted ride: while the script has the player's car on a spline (EControlToSpline: the bridge jump),
@@ -128,18 +154,71 @@ void Mission::event(const ScriptEvent& event, bool) {
         return who ? std::ranges::find(ai_, who->index, &AiCar::roster_slot) : ai_.end();
     };
     // The scene takes the path, camera and stream events. Speech and cutscene tracks play once each; the
-    // music is still started by the port, and so are the lines its own extraction staging plays.
+    // music is still started by the port.
     std::vector<SoundEvent> streams;
     const bool taken = script_scene_->event(event, script_clock_, &streams);
-    constexpr std::string_view staged[] = {kVanquishCargoMix, kVanquishDispatchRadio, kVanquishApproachRadio,
-                                           kVanquishPursuerRadio};
     for (SoundEvent& stream : streams)
-        if (stream.bank.empty() && std::ranges::find(staged, stream.name) == std::end(staged) &&
-            vanquish_radio_once(stream.name)) {
+        if (stream.bank.empty() && vanquish_radio_once(stream.name)) {
             stream.pos = session_.player_position();
             sfx_.push_back(std::move(stream));
         }
     if (taken) return;
+    // The extraction and the finale on the lake (stage 11, on timers 5 and 2).
+    if (name == "EForceCarStop" || name == "EEndCarStop") {
+        script_car_stop_ = name == "EForceCarStop";
+        return;
+    }
+    if (name == "EPlayCameraAnim") {
+        // A cut to one of the track's fixed cameras, held until EEndCameraAnim.
+        const std::string& text = event.args.empty() ? std::string() : event.args[0].text;
+        const auto at = text.rfind("::");
+        const std::size_t index = at == std::string::npos ? script_cameras_.size()
+                                                          : std::strtoul(text.c_str() + at + 2, nullptr, 10) / 64;
+        if (index < script_cameras_.size()) {
+            vanquish_scene_camera_ = script_cameras_[index];
+            script_camera_held_ = true;
+        }
+        return;
+    }
+    if (name == "EPlayCameraSpline") {
+        script_camera_held_ = true;   // shown from the scene's queue each tick
+        return;
+    }
+    if (name == "EEndCameraAnim") {
+        if (script_camera_held_ && !script_riding_) vanquish_scene_camera_.reset();
+        script_camera_held_ = false;
+        return;
+    }
+    if (name == "EObjectiveDisplayText") {
+        // The objective ids' texts are not read; the two this mission shows are named here.
+        const int id = event.args.empty() ? 0 : event.args[0].as_int();
+        if (id == 8721) {
+            objective_ = "Dispatch all enemies";
+            message(objective_, 5.0f);
+            script_finale_ = true;
+        }
+        return;
+    }
+    if (name == "ESetSubtitle") {
+        if (!event.args.empty() && event.args[0].as_int() == 8006) message("Welcome aboard, 007.", 4.0f);
+        return;
+    }
+    if (name == "ESetAudioMix") {
+        // The one mix the port acts on: the music fading out under the cargo plane.
+        const ScriptArg* what = arg(0, Kind::Text);
+        if (what && what->text == "music" && script_->stage() == 11)
+            sfx_.push_back({std::string(kVanquishFadeMusic), session_.player_position(), 1.0f, false});
+        return;
+    }
+    if (name == "EPlayerWin") {
+        if (state_ != MissionState::Running) return;
+        state_ = MissionState::Won;
+        banner_ = "MISSION COMPLETE";
+        hud_.won = true;
+        hud_.banner = banner_;
+        hud_.enemies_remaining = -1;
+        return;
+    }
     if (name == "ESetSimRate") {
         // Slow motion for a scripted ride: here it scales the scene's paths and cameras only.
         if (!event.args.empty()) sim_rate_ = std::clamp(event.args[0].as_float(), 0.05f, 4.0f);
