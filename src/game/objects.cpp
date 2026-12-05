@@ -117,6 +117,9 @@ bool SpObjects::sp_generic_script_players(std::uint32_t level) {
     case 0x07000005:  // The Exchange, first section (played and confirmed)
     case 0x07000008:  // The Exchange, last section (played and confirmed)
     case 0x07000007:  // The Exchange, third section (played and confirmed)
+    case 0x07000006:  // The Exchange, second section (played and confirmed)
+    case 0x07000011:  // Phoenix Fire, first section
+    case 0x0700000d:  // Island Infiltration, last section
         return true;
     default:
         return false;

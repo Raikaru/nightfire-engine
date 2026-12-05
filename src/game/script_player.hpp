@@ -47,6 +47,7 @@ public:
         std::uint32_t skin = 0, script = 0;
         float frame = 1;
         Mat4 transform = identity();
+        std::uint8_t weapon = 0;  // obj+220 +98, set by script event 11; 0 = unarmed
     };
     enum class SoundAction { Start, Move, End };
     struct Sound {

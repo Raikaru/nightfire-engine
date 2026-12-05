@@ -73,8 +73,12 @@ void control_standard(Drone& d) {
 
     find_opponent(d);
 
-    move_step(d);
-    collision_step(d);
+    // A scripted platform owns its rider's position (MissionSystem::update_script_models); the rider
+    // still thinks, aims and animates.
+    if (!d.riding_scripted_platform) {
+        move_step(d);
+        collision_step(d);
+    }
     weap::handle_firing(d);
     if (!d.sys->config().multiplayer && d.sys->callbacks().handle_explosives) d.sys->callbacks().handle_explosives(d);   // DroneFunc_HandleExplosives
     anim_update(d);

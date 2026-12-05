@@ -446,7 +446,7 @@ void DroneSystem::tick(World&, FrameTiming timing) {
             }
             continue;
         }
-        if (d->riding_scripted_platform && d->alive()) {
+        if (d->riding_scripted_platform && d->platform_holds_ai && d->alive()) {
             anim_update(*d);
             continue;
         }

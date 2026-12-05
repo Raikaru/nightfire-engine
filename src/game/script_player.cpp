@@ -328,7 +328,7 @@ void CutscenePlayer::fire(const ScriptCommand& cmd, Stream& s) {
         const std::size_t nargs = p[0];
         auto arg = [&](std::size_t k) { return nargs > k ? payload_u32(p, 2 + 4 * k) : 0; };
         // The event addresses the object in the previous stream.
-        const Stream* marker = &s != streams_.data() ? &s - 1 : nullptr;
+        Stream* marker = &s != streams_.data() ? &s - 1 : nullptr;
         const Vec3* at = marker && marker->has_entity ? &marker->epos : nullptr;
         switch (ev) {
         case 3:  // hold: SCRIPTINFO+156 = arg0 - 1, unless the scene is being fast-forwarded
@@ -362,8 +362,9 @@ void CutscenePlayer::fire(const ScriptCommand& cmd, Stream& s) {
         case 10:
             if (at) host_->break_near(*at);  // `Break_DoBreak`
             break;
-        case 11:
-            if (at) host_->set_link_byte(*at, std::uint8_t(arg(0) & 0xFF));
+        case 11:  // byte +98 of the object's +220 block: an animated actor's held weapon id, a door's lock
+            if (marker && marker->actor.skin != 0) marker->actor.weapon = std::uint8_t(arg(0) & 0xFF);
+            else if (at) host_->set_link_byte(*at, std::uint8_t(arg(0) & 0xFF));
             break;
         case 12:  // Script_KillStream leaves the object in the world at its last pose.
             detach_entities_ = true;

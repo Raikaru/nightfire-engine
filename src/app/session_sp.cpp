@@ -1167,8 +1167,13 @@ struct SpSession::Impl {
                 if (!actor) continue;
                 const Mat4 root = actor->bone_world(0);
                 const Vec3 position = transform_point(pose.transform, {root[12], root[13], root[14]});
+                // AnimObjectDraw binds the weapon row's third-person model at its grip datum.
+                std::optional<drone::weap::HeldWeapon> held;
+                if (pose.weapon != 0 && pose.weapon < WeaponTable::kWeaponCount)
+                    held = drone::weap::weapon_pose(*actor, *bank, weapons->table().weapon(pose.weapon));
                 chars->draw_projected(world_projection, view_right, view_up, actor->skin(), actor->palette(),
-                                      pose.transform, 0, actor->facial(), character_lighting(position));
+                                      pose.transform, 0, actor->facial(), character_lighting(position), 0,
+                                      held ? held->model_hash : 0u, held ? held->transform : Mat4{});
             }
         }
         renderer->draw_objects(wc, aspect, object_draws);

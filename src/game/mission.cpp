@@ -795,6 +795,7 @@ void MissionSystem::update_script_models(World& world, const WeaponEvents& event
         if (rider != drones.end()) {
             shuttle_lift_rider = *rider;
             shuttle_lift_rider->riding_scripted_platform = false;
+            shuttle_lift_rider->platform_holds_ai = true;
         }
     }
     const auto& chunks = level_.chunks();
@@ -841,6 +842,8 @@ void MissionSystem::update_script_models(World& world, const WeaponEvents& event
                 if (sp_) {
                     for (drone::Drone* d : sp_->sp_drones()) {
                         if (!d->alive() || d->skin_hash != 0x0500003b) continue; // Zoe
+                        // She keeps her own state machine on the ride: NDrone2_ControlDTYPE_Zoe runs
+                        // ControlSTANDARD every frame and behaviour bit 0x40 keeps her from walking off.
                         d->riding_scripted_platform = true;
                         d->pos = transform_point(entity.transform, {-.86f, deck_y, .7f}) +
                                  Vec3{0, d->stand_height, 0};
@@ -958,6 +961,20 @@ void MissionSystem::update_script_models(World& world, const WeaponEvents& event
             for (const ImpactEvent& impact : events.impacts) {
                 if (impact.on_body || impact.placement != collider.handle || impact.weapon < 0 ||
                     impact.weapon >= WeaponTable::kWeaponCount) continue;
+                if (a.hit_filter == 0 || a.hit_filter == impact.weapon) a.shot = true;
+                a.hit_damage += weapons_.table().weapon(impact.weapon).damage;
+            }
+        }
+        // A stream that names a placed model moves that placed object (SpObjects keeps its solid), so a
+        // bullet on the placement is a bullet on the script's object: the radio on 07000006.
+        for (const auto& entity : a.info[a.index]->entities()) {
+            const auto ref = entity.hash != 0 ? character_bank_->find_model(entity.hash) : std::nullopt;
+            if (!ref) continue;
+            for (const ImpactEvent& impact : events.impacts) {
+                if (impact.on_body || impact.placement >= level_.placements().size() || impact.weapon < 0 ||
+                    impact.weapon >= WeaponTable::kWeaponCount) continue;
+                const Placement& hit = level_.placements()[impact.placement];
+                if (hit.chunk != ref->chunk || hit.model != ref->model) continue;
                 if (a.hit_filter == 0 || a.hit_filter == impact.weapon) a.shot = true;
                 a.hit_damage += weapons_.table().weapon(impact.weapon).damage;
             }
@@ -1489,6 +1506,10 @@ void MissionSystem::skip_cutscene(World& world, FrameTiming timing) {
 }
 
 void MissionSystem::finish_checkpoint_scene(World& world, std::uint32_t hash, FrameTiming timing) {
+    // A generic looping player has no end to run to: it loads its loop itself and its channel,
+    // which the checkpoint presets, lets it go (the Q-Worm screen 060008c0 on 07000011).
+    for (const auto& anchor : objects_->script_players())
+        if (anchor.generic && anchor.hashes[0] == hash && anchor.modes[0] == 8) return;
     Mat4 origin = identity();
     for (auto& anchor : objects_->script_players()) {
         if (anchor.hash != hash) continue;

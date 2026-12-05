@@ -44,6 +44,9 @@ struct HeldWeapon {
 std::optional<HeldWeapon> held_weapon(const Drone& d);
 // The same pose for a given weapon row, whether or not the drone still holds it.
 std::optional<HeldWeapon> weapon_pose(const Drone& d, const WeaponDef& weapon);
+// The same for any animated character (AnimDatumGetWeaponInfo reads only the weapon row): script actors use it.
+std::optional<HeldWeapon> weapon_pose(const CharacterInstance& character, const CharacterBank& bank,
+                                      const WeaponDef& weapon);
 // Where bullets leave the drone (weapon datum, else the right hand height on the torso).
 Vec3 muzzle_position(const Drone& d);
 // DroneWeap_DropWeapon: selected weapon bone transformed to world space, or obj+0x30 if ray-blocked.

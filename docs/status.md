@@ -584,18 +584,18 @@ switch script (holds at 0 and 6), is in every bin but placed only on `09`, `0a` 
 | `07000002` | 2 | 2 | 0 | none (generic path on) |
 | `07000003` | 3 | 2 | 0 | none (generic path on); the old path used `preload` for the dragon |
 | `07000005` | 6 | 2 | 0 | none (generic path on) |
-| `07000006` | 4 | 2 | 0 | none (one shot-triggered player) |
+| `07000006` | 4 | 2 | 0 | none (generic path on); the old path never played the radio's scripts |
 | `07000007` | 3 | 2 | 0 | none (generic path on); the old path posed the urn but could never start it |
 | `07000008` | 6 | 2 | 0 | none (generic path on); the old path never ran the guard-room lights' second script |
 | `07000015` | 0 | 2 | 0 | none, no script players |
 | `07000001` | 3 | 3 | 0 | none (generic path on); the old path used `preload` for the fax machine and ignored its second script |
 | `07000004` | 2 | 3 | 0 | none (generic path on) |
-| `07000011` | 2 | 3 | 1 | mode-8 `auto_play` with the hold ignored (`060008c0`) |
+| `07000011` | 2 | 3 | 1 | generic path on; the old path played `060008c0` once on its channel with the hold ignored |
 | `07000014` | 15 + 2 | 3 | 4 | switch `preload`; hatch Action box (`06000a3b`) |
 | `0700000c` | 2 | 6 + 1 timed | 0 | none placed (`060008bc` is Omega's alternate track) |
 | `0700004a` | 4 | 7 | 1 | shaft lift stops at `first_hold()` until the charge is disarmed |
 | `07000016` | 15 + 1 | 7 + 1 timed | 11 | `auto_play` off and `preload` on for `0600090a` / `060009e9`; shuttle lift pause; switch `preload` |
-| `0700000d` | 3 | 8 | 1 | mode-8 `auto_play` with the hold ignored (`060009ef`) |
+| `0700000d` | 3 | 8 | 1 | generic path on; the old path played `060009ef` once on its channel with the hold ignored |
 | `07000013` | 2 | 8 | 2 | `preload` + `latch_on_action` (`06000959`) |
 | `07000009` | 3 + 12 | 10 | 30 | garage lift staging, `tick_to_hold`, Action resume; laser console pause at 31; `preload` + `latch_on_action` (`0600059b`); switch `preload` |
 | `0700000a` | 5 + 9 | 10 | 20 | laser console; Q-Worm `auto_play` off; switch `preload` |
@@ -788,14 +788,89 @@ fired at it.
 
 Played by the user on 2026-12-05: the urn breaks when shot.
 
+### Eighth map: `07000006`
+
+Four script players, all now on the generic path:
+
+1. Placement 807 (`Object_Radio`, at 32.4, 41.3, -24.6), `06000055` then `06000056`: modes 8 and 1, mask 2
+   (bullet hit), removed after. `06000055` (1999 frames, one stream, the radio itself) loops from load
+   (state 6). A bullet on the radio stops it and plays `06000056` (240 frames) once, then the player is
+   removed. First shot trigger with a second script, and a behaviour change: the old path never played
+   either script.
+2. Placement 808, `06000066`: mode 0, mask 1, channel 52, removed after.
+3. Placement 809 (`Script-IceTrigger`), `06000a28`: mode 64, mask 1, channel 40, removed after.
+4. Placement 810, `06000071`: mode 0, mask 1, channel 131, removed after.
+
+The radio needed one addition to the shot test. `SP_Hit` (0x1dc470) walks the collision list of each
+object in the current script's streams. The loop's only stream names the placed radio model, for which
+the port makes no script collider (`SpObjects` keeps the placed solid), so the shot test in
+`update_script_models` now also counts a bullet whose `ImpactEvent::placement` is a placement of a model
+that a stream of the current script names.
+
+No script here has an event 3. Checked headlessly: 3000 frames idle and with channels 52, 40 and 131
+preset give movement traces byte-identical to the build from before the generic path; the logs differ
+in wording and in the new `06000055` at load. `07`, `11` and `1b` re-run idle are identical. With a
+temporary hook (since removed) a forced shot at frame 400 stopped the loop, played `06000056` and left
+state 5; the radio stream resolves to the anchor's own placed model, which has collision. A real bullet
+was not fired at it.
+
+Played by the user on 2026-12-05: the radio is on the desk and shooting it works.
+
+### Ninth map: `07000011` (not yet played)
+
+Two script players, both now on the generic path. This is the first map where an event 3 fires.
+
+1. Placement 263 (`SCRIPTPLAYER_COMP_QWORM2A`, on the "Computer to hack" at -19.3, 48.1, 29.5),
+   `060008c0` (120 frames, hold at frame 0 of stream 1): mode 8, mask 1, channel 56, not removed. Loaded
+   and looping from load (state 6), it stops on its hold at frame 0. Channel 56, the Q-Worm
+   computer's output, releases it; while the channel stays on every update unpauses it, so it loops
+   through the hold on each lap. The old path showed nothing before channel 56, then played the
+   script once and ignored the hold.
+2. Placement 313, `0600098a` (110 frames): mode 0, mask 1, channel 124, not removed. The fall scene of
+   this map; it sets channel 98 at frame 103.
+
+`finish_checkpoint_scene` now leaves a generic looping player alone: the two stairwell checkpoints list
+`060008c0` as a scene to finish, and running a loop to its end and handing it over as a first play would
+have sent the player to state 3, whose trigger turns channel 56 off. The checkpoints preset channel 56,
+so the loop runs by itself. Not run: the checkpoints need the app.
+
+Checked headlessly: 3000 frames idle and with channel 56 preset give movement traces byte-identical to
+the build from before the generic path; with channel 124 preset the mission fails at frame 103 (the
+channel-98 change). With a temporary hook (since removed): idle, the script sits at frame 0, paused, in
+state 6 for the whole run; with channel 56 preset it runs from the second update and wraps every 120
+frames. `06` and `0d` re-run idle are identical.
+
+Seen in the same comparison, not from this work: `07000013` idle gives the same movement trace but
+different NPC sight and firing frames than the baseline. That map is not on the generic path. The
+likely source, read from the diff and not tested, is another session's uncommitted change to the
+NoOpponent state in `sp_states_combat.cpp`. The user played that part of `07000013` on 2026-12-05 and the
+NPCs engaged as expected.
+
+### Tenth map: `0700000d` (not yet played)
+
+Three script players, all now on the generic path:
+
+1. Placement 115 (`ScriptPlayer_ShippingCrane`), `060009ef` (3000 frames, nine streams, hold at frame 0
+   of stream 3): mode 8, mask 1, channel 43, not removed. The same shape as the Q-Worm screen on
+   `07000011`: loaded from the start and held at frame 0, so the crane and its load stand posed;
+   channel 43 lets it run, and it loops while the channel stays on. The old path placed nothing
+   until channel 43, then played the script once and ignored the hold.
+2. Placement 377, `0600068f`: mode 1, mask 0, removed after. The opening scene.
+3. Placement 492 (`ScriptPlayer_CraneRotate`), `06000a08`: mode 64, mask 1, channel 10, removed after.
+
+Checked headlessly: 3000 frames idle and with channels 43 and 10 preset give movement traces
+byte-identical to the build from before the generic path. The logs differ in wording and in the new
+`060009ef` at load. Two extra NPC sound lines with channel 10 preset are also there with
+`NF_SP_GENERIC=none`, so they come from the other sessions' uncommitted NPC changes. The crane's hold was
+not probed separately; it runs the code probed on `07000011`.
+
 ### Proposed order for the rest
 
-1. Shot trigger with a second script: `07000006`.
-2. One reachable hold each: `07000011`, `0700000d`, then `07000013` (Action), `0700004a` (shaft lift),
+1. One reachable hold each: `07000013` (Action), `0700004a` (shaft lift),
    `07000012` (first damage release).
-3. Needs switch-owned players read from `Switch_Create` first: `07000014`, `0700000a`, `07000009`,
+2. Needs switch-owned players read from `Switch_Create` first: `07000014`, `0700000a`, `07000009`,
    `0700000b`, `07000016`.
-4. `0700001b` last.
+3. `0700001b` last.
 
 ## Suspected live bugs hidden by workarounds (from the audit, not confirmed in play)
 

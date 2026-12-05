@@ -350,17 +350,19 @@ int state_no_opponent(Drone& d, const Msg& m) {
     case kMsgNone:
         return 1;
     case kMsgEnter:
-        anim_call(d, 0, kStandAlertLook);
-        set_idle_timeout(d, 3, 3);
+        // 0x1650a0: relaxed alert status, DASC 33, then a one-second poll. The drone holds this pose until
+        // FindOpponent gives it a target; there is no timeout into SearchArea.
+        drone::alert_status_set(d, AlertStatus::Relaxed);
+        anim_call(d, 0, kStandAlert);
+        d.timer1 = {d.now() + d.seconds(1.0f), 0};
         return 1;
-    case kMsgTimeout:
-        d.set_state(kStSearchArea);
+    case kMsgTick:
+        if (d.opponent.valid()) d.set_state(kStAttack);
         return 1;
-    case kMsgTick: {
-        const int next = enemy_look_for_opponent(d);
-        if (next != 0) d.set_state(next);
+    case kMsgTimer1:
+        if (d.opponent.valid()) d.set_state(kStAttack);
+        else d.timer1 = {d.now() + d.seconds(1.0f), 0};
         return 1;
-    }
     default:
         return skeleton(d, m);
     }

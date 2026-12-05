@@ -285,18 +285,23 @@ std::optional<HeldWeapon> held_weapon(const Drone& d) {
 }
 
 std::optional<HeldWeapon> weapon_pose(const Drone& d, const WeaponDef& held) {
+    if (!d.character) return std::nullopt;
+    return weapon_pose(*d.character, d.sys->bank(), held);
+}
+
+std::optional<HeldWeapon> weapon_pose(const CharacterInstance& character, const CharacterBank& bank,
+                                      const WeaponDef& held) {
     const WeaponDef* weapon = &held;
-    if (!d.character || weapon->pickup_celglist == 0 || weapon->pickup_celglist == 0xFFFFFFFFu) return std::nullopt;
+    if (weapon->pickup_celglist == 0 || weapon->pickup_celglist == 0xFFFFFFFFu) return std::nullopt;
 
     // AnimObjectDraw -> AnimDatumGetWeaponInfo binds the third-person model
     // at the weapon's datum ID in the animated palette.
     const int id = weapon->drop_bone == 0xFF ? 0 : weapon->drop_bone;
-    const SkinDef& skin = d.character->skin();
+    const SkinDef& skin = character.skin();
     const Datum* grip = skin.find_datum(id);
     if (!grip) {
         // Many guard skins omit weapon datums. The shared combat skin in
         // their level carries the same hand rig and authored grip offsets.
-        const auto& bank = d.sys->bank();
         const SkinDef* shared = bank.skin(0x05000007);
         const Skeleton* rig = bank.skeleton(skin.skeleton);
         const Skeleton* shared_rig = shared ? bank.skeleton(shared->skeleton) : nullptr;
@@ -310,7 +315,7 @@ std::optional<HeldWeapon> weapon_pose(const Drone& d, const WeaponDef& held) {
     }
     if (!grip || (grip->bone >= 0 && std::size_t(grip->bone) >= skin.parent.size())) return std::nullopt;
     const Mat4 local = quat_trans_to_mat(grip->rotation, grip->translation);
-    const Mat4 pose = grip->bone < 0 ? local : mul(d.character->bone_world(std::size_t(grip->bone)), local);
+    const Mat4 pose = grip->bone < 0 ? local : mul(character.bone_world(std::size_t(grip->bone)), local);
     return HeldWeapon{weapon->pickup_celglist, pose};
 }
 

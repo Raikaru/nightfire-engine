@@ -214,7 +214,8 @@ public:
     std::uint8_t alt_channel = 0;       // +0x135 (alt mode switch)
     bool alt_channel_snapshot = false;        // +0x137
     bool hidden = false;                // obj+0xf0 & 0x10: not drawn, not controlled (NDrone2_Enable(false))
-    bool riding_scripted_platform = false;
+    bool riding_scripted_platform = false;  // a scripted platform owns the position: no move or collision step
+    bool platform_holds_ai = false;         // ...and the rider only animates until the platform lets go
     bool ghost = false;                 // obj+0xf0 & 0x20: no longer hit by bullets
     std::uint32_t carried_item = 0;     // +0xbd4 (key card etc.)
     bool death_pending_channel = false; // +0xcd8
