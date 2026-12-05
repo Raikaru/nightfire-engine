@@ -115,6 +115,8 @@ bool SpObjects::sp_generic_script_players(std::uint32_t level) {
     case 0x07000004:  // Double Cross, assassin fight (played and confirmed)
     case 0x07000001:  // Double Cross, first section (played and confirmed)
     case 0x07000005:  // The Exchange, first section (played and confirmed)
+    case 0x07000008:  // The Exchange, last section (played and confirmed)
+    case 0x07000007:  // The Exchange, third section (played and confirmed)
         return true;
     default:
         return false;

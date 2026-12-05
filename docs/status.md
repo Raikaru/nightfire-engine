@@ -585,8 +585,8 @@ switch script (holds at 0 and 6), is in every bin but placed only on `09`, `0a` 
 | `07000003` | 3 | 2 | 0 | none (generic path on); the old path used `preload` for the dragon |
 | `07000005` | 6 | 2 | 0 | none (generic path on) |
 | `07000006` | 4 | 2 | 0 | none (one shot-triggered player) |
-| `07000007` | 3 | 2 | 0 | none (one shot-triggered player) |
-| `07000008` | 6 | 2 | 0 | none |
+| `07000007` | 3 | 2 | 0 | none (generic path on); the old path posed the urn but could never start it |
+| `07000008` | 6 | 2 | 0 | none (generic path on); the old path never ran the guard-room lights' second script |
 | `07000015` | 0 | 2 | 0 | none, no script players |
 | `07000001` | 3 | 3 | 0 | none (generic path on); the old path used `preload` for the fax machine and ignored its second script |
 | `07000004` | 2 | 3 | 0 | none (generic path on) |
@@ -739,15 +739,63 @@ all 21 mission maps idle for 1500 frames give the same movement traces as before
 
 Played by the user on 2026-12-05: `07000004`, `07000005` and the fall reported as looking good.
 
+### Sixth map: `07000008`
+
+Six script players, all now on the generic path:
+
+1. Placement 221 (`ScriptPlayer_GuardRoomLights`), `060008d7` then `060008d8`: modes 8 and 1, mask 1,
+   channel 137, removed after. `060008d7` (59 frames) loops from the moment the map loads (state 6);
+   channel 137 stops it and plays `060008d8` (149 frames) once, then the player is removed. This is the
+   behaviour change on this map and the first use of state 6 with a second script: the old path waited
+   for channel 137, then played `060008d7`, and never read `060008d8`.
+2. Placement 286 (`ScriptPlayer_SafePickUps`), `060009e2`: mode 64, mask 1, channel 136, removed after.
+3. Placement 294, `06000077`: mode 0, mask 1, channel 73, removed after.
+4. Placement 296, `06000078`: mode 0, mask 1, channel 83, removed after.
+5. Placement 295 (`ScriptPlayer_CableCar`), `0600004c`: mode 64, mask 1, channel 1, removed after.
+6. Placement 307 (`ScriptPlayer_Plunge`), `06000991`: mode 0, mask 1, channel 124, not removed. The fall
+   scene of this map; it sets channel 98 at frame 89, so it ends the mission as on `07000005`.
+
+No script here has an event 3. Checked headlessly, 3000 frames each, idle and with each of channels 137,
+136, 73, 1 and 83 preset: movement traces byte-identical to the build from before the generic path; the
+logs differ in wording and in the new `060008d7` at load and `060008d8` on channel 137. With channel
+124 preset the mission now fails at frame 89 (the channel-98 change), where the old build ran on. `02`,
+`05` and `0d` re-run idle are identical.
+
+Played by the user on 2026-12-05: works, except that Zoe stands in a T-pose in the cable car. That is
+the same on the old path (`NF_SP_GENERIC=none`): she is a placed NPC that `update_script_models` pins to
+the gondola deck with `riding_scripted_platform` from frame 0, after which `DroneSystem` only calls
+`anim_update` for her, so no state ever requests an animation (`cur_anim` 0, no script, state 88 for the
+whole run on both paths). Not fixed here.
+
+### Seventh map: `07000007`
+
+Three script players, all now on the generic path:
+
+1. Placement 312 (`OBJECT_UrnBreak`, at 49.3, 43.0, -53.5), `0600007a` (23 frames): mode 64, mask 2
+   (bullet hit), removed after. Posed at load; a bullet that hits the urn plays the break. First shot
+   trigger on a generic map, and a behaviour change: the old path posed the urn and had no test for
+   mask 2, so it never broke.
+2. Placement 419, `06000072`: mode 0, mask 1, channel 21, removed after.
+3. Placement 420, `06000073`: mode 0, mask 1, channel 72, removed after.
+
+No script here has an event 3. Checked headlessly: 3000 frames idle and with channels 21 and 72 preset
+give movement traces byte-identical to the build from before the generic path (log wording only); `06`,
+`08` and `12` re-run idle are identical. The urn was probed with a temporary hook (since removed): while
+posed it has two active script colliders, and a forced shot at frame 400 started `0600007a` and swapped
+in the nine pieces. Read, not run: bullet traces test moving meshes and carry the collider handle into
+`ImpactEvent::placement` (`projectiles.cpp`), which is what the shot test matches. A real bullet was not
+fired at it.
+
+Played by the user on 2026-12-05: the urn breaks when shot.
+
 ### Proposed order for the rest
 
-1. No reachable hold, channel triggers only: `07000008`.
-2. Shot triggers: `07000007`, `07000006`.
-3. One reachable hold each: `07000011`, `0700000d`, then `07000013` (Action), `0700004a` (shaft lift),
+1. Shot trigger with a second script: `07000006`.
+2. One reachable hold each: `07000011`, `0700000d`, then `07000013` (Action), `0700004a` (shaft lift),
    `07000012` (first damage release).
-4. Needs switch-owned players read from `Switch_Create` first: `07000014`, `0700000a`, `07000009`,
+3. Needs switch-owned players read from `Switch_Create` first: `07000014`, `0700000a`, `07000009`,
    `0700000b`, `07000016`.
-5. `0700001b` last.
+4. `0700001b` last.
 
 ## Suspected live bugs hidden by workarounds (from the audit, not confirmed in play)
 
