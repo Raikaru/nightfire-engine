@@ -587,19 +587,19 @@ switch script (holds at 0 and 6), is in every bin but placed only on `09`, `0a` 
 | `07000006` | 4 | 2 | 0 | none (generic path on); the old path never played the radio's scripts |
 | `07000007` | 3 | 2 | 0 | none (generic path on); the old path posed the urn but could never start it |
 | `07000008` | 6 | 2 | 0 | none (generic path on); the old path never ran the guard-room lights' second script |
-| `07000015` | 0 | 2 | 0 | none, no script players |
+| `07000015` | 0 | 2 | 0 | none, no script players (generic path on) |
 | `07000001` | 3 | 3 | 0 | none (generic path on); the old path used `preload` for the fax machine and ignored its second script |
 | `07000004` | 2 | 3 | 0 | none (generic path on) |
 | `07000011` | 2 | 3 | 1 | generic path on; the old path played `060008c0` once on its channel with the hold ignored |
 | `07000014` | 15 + 2 | 3 | 4 | switch `preload`; hatch Action box (`06000a3b`) |
-| `0700000c` | 2 | 6 + 1 timed | 0 | none placed (`060008bc` is Omega's alternate track) |
-| `0700004a` | 4 | 7 | 1 | shaft lift stops at `first_hold()` until the charge is disarmed |
+| `0700000c` | 2 | 6 + 1 timed | 0 | none placed (`060008bc` is Omega's alternate track); generic path on |
+| `0700004a` | 4 | 7 | 1 | generic path on; the old path held the lift at `first_hold()` until the charge was disarmed |
 | `07000016` | 15 + 1 | 7 + 1 timed | 11 | `auto_play` off and `preload` on for `0600090a` / `060009e9`; shuttle lift pause; switch `preload` |
 | `0700000d` | 3 | 8 | 1 | generic path on; the old path played `060009ef` once on its channel with the hold ignored |
-| `07000013` | 2 | 8 | 2 | `preload` + `latch_on_action` (`06000959`) |
+| `07000013` | 2 | 8 | 2 | generic path on; the old path used `preload` + `latch_on_action` for `06000959` and ignored both holds |
 | `07000009` | 3 + 12 | 10 | 30 | garage lift staging, `tick_to_hold`, Action resume; laser console pause at 31; `preload` + `latch_on_action` (`0600059b`); switch `preload` |
 | `0700000a` | 5 + 9 | 10 | 20 | laser console; Q-Worm `auto_play` off; switch `preload` |
-| `07000012` | 4 | 11 | 5 | `preload` for `06000530` (shot, damage 120); mode-8 `auto_play` (`06000958`) |
+| `07000012` | 4 | 11 | 5 | generic path on; the old path posed `06000530` and could never start it |
 | `0700000b` | 10 + 1 | 12 + 2 timed | 8 | "mode 1 waits for its channel" rule; Q-Worm `auto_play` off; switch `preload`; copter script staging |
 | `0700001b` | 74 | 43 + 3 timed | 54 on 37 players | couplings taken out of the list and run by the missile code (`tick_to_hold`, three hits); `06000818`, `060007fd`, `06000928`, `06000a31` staging |
 
@@ -816,7 +816,7 @@ was not fired at it.
 
 Played by the user on 2026-12-05: the radio is on the desk and shooting it works.
 
-### Ninth map: `07000011` (not yet played)
+### Ninth map: `07000011` (played and confirmed 2026-12-05)
 
 Two script players, both now on the generic path. This is the first map where an event 3 fires.
 
@@ -846,7 +846,7 @@ likely source, read from the diff and not tested, is another session's uncommitt
 NoOpponent state in `sp_states_combat.cpp`. The user played that part of `07000013` on 2026-12-05 and the
 NPCs engaged as expected.
 
-### Tenth map: `0700000d` (not yet played)
+### Tenth map: `0700000d` (played and confirmed 2026-12-05)
 
 Three script players, all now on the generic path:
 
@@ -864,13 +864,115 @@ byte-identical to the build from before the generic path. The logs differ in wor
 `NF_SP_GENERIC=none`, so they come from the other sessions' uncommitted NPC changes. The crane's hold was
 not probed separately; it runs the code probed on `07000011`.
 
+### Eleventh map: `07000013` (played and confirmed 2026-12-05)
+
+Two script players, both now on the generic path:
+
+1. Placement 65, `060006d7` (350 frames, no holds): mode 1, mask 0, removed after. The opening scene.
+2. Placement 161, `06000959` (25 frames, object `02000a2c`, holds at frames 0 and 16 of stream 1):
+   mode 64, mask 4 (Action), channel 35, removed after. Posed and held at frame 0. The first Action
+   clears the hold, starts the play and turns channel 35 on; the script runs to frame 16 and holds
+   again. A second Action lets it run to its end (event 12 at frame 22 leaves the object where it
+   stands), and the player is removed. The old path (`preload` + `latch_on_action`) set channel 35
+   on Action and played straight through with both holds ignored, so one press did everything.
+   Channel 35 comes on with the first press on both paths.
+
+Checked headlessly: 3000 frames idle give the same movement trace and the same log with the generic
+path on and off. With a temporary hook (since removed) pressing Action at updates 300 and 600: state 1,
+frame 0, paused until the first press; then state 2 with channel 35 on, running to frame 16 and
+pausing there; the second press runs it out. Not checked: the Action press through the real input path
+on this map (the picker is the code used for the dragon on `07000003`), and where the object stands.
+
+Read while here, for the switch-owned maps: `SP_Activate` (0x1dc338) first looks at the object the
+player was created for (+0). Class 54 gets `GT_Activate` and then the normal Action; class 57 gets a
+facing test and `Switch_Activate`, and the player's own Action bit is not set. Placed players are
+assumed to have no such object. [INFERENCE: the caller that passes it was not read.]
+
+### Twelfth map: `0700004a` (played and confirmed 2026-12-05)
+
+Four script players, all now on the generic path:
+
+1. Placement 42, `06000571` (5040 frames, hold at frame 1611 of stream 4): mode 1, mask 1, channel 34,
+   removed after. The lift. It plays from the start. At frame 1610 its own event 13 turns channel 64 on
+   and at 1611 it holds. With mask 1, `SP_Update` state 2 clears the hold whenever channel 34 is on.
+2. Placement 289, `060006cf` (575 frames): mode 0, mask 1, channel 64, removed after. The scene where
+   the charge is planted. Its last event turns channel 34 on, which is what releases the lift.
+3. Placement 273, `060006cf` on channel 131, and placement 276, `060006d3` on channel 132: mode 0,
+   mask 1, removed after.
+
+Behaviour change: the lift starts moving again when the planting scene ends, with the charge still
+armed. The old path kept the lift at its hold until the charge was disarmed
+(`shaft_lift && !shaft_charge_disarmed_`, now skipped on the generic path). The charge code
+(`update_shaft_charge`) is the port's own and stays; on the generic path the charge rides the deck from
+the moment it appears instead of only after it is disarmed. [INFERENCE: how the original puts the charge
+on the deck was not read. A satchel is a timed bullet (30 s for weapon 64) and a stuck one follows the
+object it is stuck to, `docs/spec-weapons.md`.]
+
+Checked headlessly, 5000 updates idle against the build from before the generic path: movement trace
+identical up to update 2186, where channel 34 comes on. From there the lift moves, the shaft's later
+channels (24, 63, 25, 69, 26, 62) fire as it passes, and the charge goes off 1800 frames later at the
+lift's new height with "Mission Fail". On the old build the lift waits and none of those channels fire.
+With a temporary hook (since removed): the lift script is at frame 1611, paused, from its hold until
+channel 34. Not checked: disarming the charge while the lift moves (needs the laser in play), and
+channels 131 and 132.
+
+### Thirteenth map: `07000012` (played and confirmed 2026-12-05)
+
+Four script players, all now on the generic path:
+
+1. Placement 660, `06000530` (520 frames, 39 streams, holds at frames 1, 74, 99 and 134 of stream 8):
+   mode 64, mask 2 (shot), damage threshold 120, removed after. Posed at frame 0. The first bullet on
+   any of its objects starts it and it stops at frame 1. From there each 120 points of bullet damage
+   landed while it is held lets it run to the next hold, and after the fourth it runs to its end, where
+   event 13 turns channel 60 on. Damage that lands while it is moving is not kept. The old path posed it
+   and had no way to start it (it never read shots), so the scene never played.
+2. Placement 662, `060005bb` (25 frames, no holds): mode 64, mask 4 (Action), removed after.
+3. Placement 765, `06000958` (120 frames, hold at frame 1): mode 8, mask 1, channel 52. The shape of the
+   Q-Worm screen on `07000011`: loaded at the start and held, runs and loops while channel 52 is on.
+4. Placement 767, `0600098a`: mode 0, mask 1, channel 124. The fall scene.
+
+Checked headlessly: 3000 updates idle and with channels 52 and 124 preset give the same movement trace
+with the generic path on and off. With a temporary hook (since removed) that sets the shot bit at
+update 300 and adds 40 damage every 30 updates: holds at 1, 74, 99 and 134 in turn, channel 60 on at
+update 1135. While posed the script has three solids and names twenty placed models, so bullets can
+reach it. Not checked: real bullets on it in play, and how many shots a stage takes with each weapon.
+
+### `0700000c` and `07000015` (played and confirmed 2026-12-05)
+
+`0700000c` has two players, both mode 8 with mask 0 and no channel (`06000762`, and `0600090c` at scale
+30): they loop from the start on both paths. `07000015` has no script players. Both give the same
+movement trace and log with the generic path on and off over 3000 updates.
+
+### Switches: read, not ported
+
+`Switch_Create` (0x1adcc0), `Switch_Update` (0x1adea8) and `Switch_Activate` (0x1b02a8):
+
+- Params: 0 channel, 1 script, 2 auto-reset delay in updates, 3 initial state, 4 one-shot, 5 disable
+  channel. The channel starts at the initial state.
+- The switch makes its own script player through `SP_Create` (0x1dc7e0): script = param 1, both modes
+  8, mask 4, not removed, and the switch as the player's linked object (+0). So the script loops and
+  stops at each hold; `0600006f` has one at frame 0 (off) and one at frame 6 (on).
+- With initial state 1, creation clears the first hold and runs `SP_Update` until `SP_GetState`
+  (0x1dc900: 2 in states 3 and 5, else 1 while not held, 0 while held) is 0 again, so the switch starts
+  posed on.
+- `Switch_Update`: nothing once a one-shot has moved. When the channel differs from the switch's own
+  state, the state flips and `SP_UnPause` lets the script run to its next hold. With a delay, a channel
+  away from its initial state counts updates and after `delay` flips the channel back.
+- `Switch_Activate`: refused for a spent one-shot, for the player on channel 97, when the channel and
+  the switch's state disagree, when the disable channel is on, and while the script is not held.
+  Otherwise it flips the channel.
+- `SP_Activate` on a player whose linked object is a switch (class 57) does a facing test and calls
+  `Switch_Activate`; the player's own Action bit is never set. Class 54 (gun turret) gets `GT_Activate`
+  first and then the normal Action.
+
+The port's switches (`use_switch`, the `switch_visual` anchors) carry per-map code for the laser tests
+and Kiko, and the hatch box on `07000014` reads old-path fields, so these maps were left alone.
+
 ### Proposed order for the rest
 
-1. One reachable hold each: `07000013` (Action), `0700004a` (shaft lift),
-   `07000012` (first damage release).
-2. Needs switch-owned players read from `Switch_Create` first: `07000014`, `0700000a`, `07000009`,
-   `0700000b`, `07000016`.
-3. `0700001b` last.
+1. Port the switch as read above behind the same per-map switch, then `07000014` (two wall switches,
+   hatch boxes), `07000016`, `0700000a`, `0700000b`, `07000009`.
+2. `0700001b` last.
 
 ## Suspected live bugs hidden by workarounds (from the audit, not confirmed in play)
 

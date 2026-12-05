@@ -618,7 +618,7 @@ void MissionSystem::update_shaft_charge(const WeaponEvents& events, float frames
     if (!ref || ref->chunk >= level_.chunks().size() ||
         level_.chunks()[ref->chunk].entry.hash != character_bank_->chunks()[ref->chunk].entry.hash) return;
     // Last charge key of 060006cf, in world space at its channel-64 anchor.
-    const Vec3 position{3.226f, -54.310f, -5.379f};
+    Vec3 position{3.226f, -54.310f, -5.379f};
     Mat4 pose = quat_trans_to_mat({-.3436f, -.159129f, -.119143f, -.917835f}, position);
     float lift_height = shaft_charge_lift_height_;
     for (const auto& script : players_) {
@@ -632,6 +632,15 @@ void MissionSystem::update_shaft_charge(const WeaponEvents& events, float frames
         moving_geometry_->add_model(level_, handle, ref->chunk, ref->model, pose);
         shaft_charge_collision_ = true;
         shaft_charge_lift_height_ = lift_height;
+    }
+    // On the generic path channel 34 releases the lift as the charge appears, so the charge rides
+    // the deck from the start. [INFERENCE: a stuck satchel follows the object it is stuck to
+    // (docs/spec-weapons.md); how the original puts this one on the deck was not read.]
+    const bool rides = shaft_charge_disarmed_ || SpObjects::sp_generic_script_players(level_id_);
+    if (rides) {
+        position[1] += lift_height - shaft_charge_lift_height_;
+        pose[13] = position[1];
+        moving_geometry_->move_model(handle, pose);
     }
     if (!shaft_charge_disarmed_) {
         const bool heating = std::any_of(events.impacts.begin(), events.impacts.end(), [&](const ImpactEvent& hit) {
@@ -654,10 +663,6 @@ void MissionSystem::update_shaft_charge(const WeaponEvents& events, float frames
     }
     // The disarmed satchel stays on the deck as the original display scrambles.
     shaft_charge_display_frames_ += shaft_charge_disarmed_ ? frames : 0.0f;
-    if (shaft_charge_disarmed_) {
-        pose[13] += lift_height - shaft_charge_lift_height_;
-        moving_geometry_->move_model(handle, pose);
-    }
     script_models_.push_back({ref->chunk, ref->model, 0, pose});
     const int number = shaft_charge_disarmed_
         ? (int(shaft_charge_display_frames_ / 6.0f) * 37 + 61) % 100
@@ -1314,8 +1319,9 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
         if (garage_lift && !p->staged()) {
             // Event 3 in each lift track holds at the garage landing until Action.
             if (!p->tick_to_hold(frames) && p->time() >= p->duration()) p->stage();
-        } else if (shaft_lift && !shaft_charge_disarmed_) {
-            // Event 3 holds the car beside the satchel charge until it is disarmed.
+        } else if (shaft_lift && !shaft_charge_disarmed_ && !SpObjects::sp_generic_script_players(level_id_)) {
+            // Event 3 holds the car beside the satchel charge until it is disarmed. (Old path only:
+            // the script player's own channel, 34, releases the hold on the generic path.)
             p->tick(std::max(0.0f, std::min(frames, p->first_hold() - p->time())));
         } else if (shuttle_lift && !p->staged()) {
             // Event 3 holds both the landed car and the replacement at this cue.

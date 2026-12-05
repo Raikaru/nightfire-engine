@@ -118,8 +118,13 @@ bool SpObjects::sp_generic_script_players(std::uint32_t level) {
     case 0x07000008:  // The Exchange, last section (played and confirmed)
     case 0x07000007:  // The Exchange, third section (played and confirmed)
     case 0x07000006:  // The Exchange, second section (played and confirmed)
-    case 0x07000011:  // Phoenix Fire, first section
-    case 0x0700000d:  // Island Infiltration, last section
+    case 0x07000011:  // Phoenix Fire, first section (played and confirmed)
+    case 0x0700000d:  // Island Infiltration, last section (played and confirmed)
+    case 0x07000013:  // Phoenix Fire, third section (played and confirmed)
+    case 0x0700004a:  // Phoenix Fire, lift shaft (played and confirmed)
+    case 0x07000012:  // Phoenix Fire, second section (played and confirmed)
+    case 0x0700000c:  // two looping players, no channels (played and confirmed)
+    case 0x07000015:  // no script players
         return true;
     default:
         return false;
