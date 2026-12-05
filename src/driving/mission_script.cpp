@@ -12,6 +12,13 @@ namespace nf::driving {
 // stage and what they are doing; how a car drives, shoots and dies is still the port's AiDriver, chosen by a
 // role read off the element's command.
 
+namespace {
+Vec3 unit_xz(const Vec3& v) {
+    const float l = std::sqrt(v[0] * v[0] + v[2] * v[2]);
+    return l > 1e-5f ? Vec3{v[0] / l, 0, v[2] / l} : Vec3{0, 0, 1};
+}
+}  // namespace
+
 void Mission::start_mission_script(int difficulty) {
     script_ = std::make_unique<ScriptRuntime>(level_.carp());
     script_->set_difficulty(std::clamp(difficulty, 0, 2));
@@ -66,6 +73,49 @@ void Mission::tick_mission_script() {
     script_->touch(box(session_.player_position(), forward, forward * session_.player_speed()),
                    ScriptRuntime::kToucherPlayer, *this);
     script_->tick(1.0f / 60.0f, *this);
+    // The scene's paths and cameras run on game time, which ESetSimRate slows.
+    const float dt = sim_rate_ / 60.0f;
+    script_clock_ += dt;
+    std::vector<Vec3> impacts;
+    script_scene_->tick(dt, script_clock_, session_.player_position(), nullptr, *this, sfx_, impacts);
+}
+
+// A scripted ride: while the script has the player's car on a spline (EControlToSpline: the bridge jump),
+// the car is the path's own key pose and the view is the script's camera spline, until EControlToPlayer
+// hands it back. Triggers and rules keep running, since a trigger along the path is what ends the ride.
+bool Mission::tick_script_ride() {
+    if (!script_ || !script_scene_) return false;
+    if (!script_scene_->player_pose() && !script_riding_) return false;
+    const Vec3 before = session_.player_position();
+    tick_mission_script();
+    if (const auto pose = script_scene_->player_pose()) {
+        script_riding_ = true;
+        script_ride_pose_ = *pose;
+        const Vec3 at{(*pose)[12], (*pose)[13], (*pose)[14]};
+        session_.set_scene_car_pose(*pose, (at - before) * 60.0f, false);
+        if (const auto shot = script_scene_->camera(script_clock_)) {
+            const Mat4& c = *shot;
+            const Vec3 eye{c[12], c[13], c[14]};
+            vanquish_scene_camera_ = CameraPose{.eye = eye, .target = eye + Vec3{c[0], c[1], c[2]},
+                                               .up = {c[4], c[5], c[6]}, .fovy = 0.88f};
+        }
+        if (hud_.message_timer > 0.0f) hud_.message_timer -= 1.0f / 60.0f;
+        hud_.time_s = float(++ticks_) / 60.0f;
+        return true;
+    }
+    // Handed back: land on the road at the path's last pose and carry on under the player's control.
+    script_riding_ = false;
+    const Vec3 at{script_ride_pose_[12], script_ride_pose_[13], script_ride_pose_[14]};
+    Vec3 velocity = (at - before) * 60.0f;
+    velocity[1] = 0;
+    if (length(velocity) < 1.0f) velocity = Vec3{script_ride_pose_[0], 0, script_ride_pose_[2]} * 18.0f;
+    session_.set_scene_car_pose(script_ride_pose_, velocity, true);
+    vanquish_scene_camera_.reset();
+    vanquish_last_ground_ = session_.player_position();
+    vanquish_last_yaw_ = std::atan2(session_.player_forward()[0], session_.player_forward()[2]);
+    vanquish_fall_time_ = 0.0f;
+    hud_.time_s = float(++ticks_) / 60.0f;
+    return true;
 }
 
 void Mission::event(const ScriptEvent& event, bool) {
@@ -77,19 +127,51 @@ void Mission::event(const ScriptEvent& event, bool) {
     const auto actor_of = [&](const ScriptArg* who) {
         return who ? std::ranges::find(ai_, who->index, &AiCar::roster_slot) : ai_.end();
     };
-    if (name == "EStreamEvent" || name == "EReleaseStream") {
-        // Speech and cutscene tracks, once each. The music is still started by the port.
-        std::vector<SoundEvent> streams;
-        script_scene_->event(event, clock_, &streams);
-        // Lines the port's own bridge and extraction staging plays at its own moments are left to it.
-        constexpr std::string_view staged[] = {kVanquishBridgeMix, kVanquishCargoMix, kVanquishDispatchRadio,
-                                               kVanquishApproachRadio, kVanquishPursuerRadio};
-        for (SoundEvent& stream : streams)
-            if (stream.bank.empty() && std::ranges::find(staged, stream.name) == std::end(staged) &&
-                vanquish_radio_once(stream.name)) {
-                stream.pos = session_.player_position();
-                sfx_.push_back(std::move(stream));
-            }
+    // The scene takes the path, camera and stream events. Speech and cutscene tracks play once each; the
+    // music is still started by the port, and so are the lines its own extraction staging plays.
+    std::vector<SoundEvent> streams;
+    const bool taken = script_scene_->event(event, script_clock_, &streams);
+    constexpr std::string_view staged[] = {kVanquishCargoMix, kVanquishDispatchRadio, kVanquishApproachRadio,
+                                           kVanquishPursuerRadio};
+    for (SoundEvent& stream : streams)
+        if (stream.bank.empty() && std::ranges::find(staged, stream.name) == std::end(staged) &&
+            vanquish_radio_once(stream.name)) {
+            stream.pos = session_.player_position();
+            sfx_.push_back(std::move(stream));
+        }
+    if (taken) return;
+    if (name == "ESetSimRate") {
+        // Slow motion for a scripted ride: here it scales the scene's paths and cameras only.
+        if (!event.args.empty()) sim_rate_ = std::clamp(event.args[0].as_float(), 0.05f, 4.0f);
+        return;
+    }
+    if (name == "EResetPlayerCarPos") {
+        // Puts the car down at a trigger's place, facing the way the trigger does. Ignored once the port's
+        // own extraction staging has begun, which moves the car itself.
+        const ScriptArg* where = arg(0, Kind::Trigger);
+        if (!where || std::size_t(where->index) >= script_->triggers().size() ||
+            vanquish_stage_ != VanquishStage::Chase) return;
+        const ScriptTrigger& spot = script_->triggers()[std::size_t(where->index)];
+        const float yaw = std::atan2(spot.forward[0], spot.forward[2]);
+        // The float is taken as a height above the trigger. At the bridge the script uses it to chain two
+        // lists: trigger 294 on the ramp resets the car 18 units above trigger 295, which is where the
+        // otherwise unreachable sphere trigger 267 hangs, and that one starts the jump. So the place the car
+        // is put is offered to the triggers at once, and if that starts a ride the car is not moved at all.
+        const Vec3 place = spot.pos + Vec3{0, event.args.size() > 1 ? event.args[1].as_float() : 0.0f, 0};
+        ScriptToucher body;
+        body.pos = place;
+        body.forward = unit_xz(spot.forward);
+        body.velocity = body.forward * 18.0f;
+        body.right = Vec3{body.forward[2], 0, -body.forward[0]};
+        body.up = {0, 1, 0};
+        body.radius = 6.0f;
+        body.half = {1.0f, 0.8f, 2.3f};
+        script_->touch(body, ScriptRuntime::kToucherPlayer, *this);
+        if (script_scene_->player_pose()) return;
+        session_.place_at_start(place + Vec3{0, 0.5f, 0}, yaw);
+        vanquish_last_ground_ = session_.player_position();
+        vanquish_last_yaw_ = yaw;
+        vanquish_fall_time_ = 0.0f;
         return;
     }
     if (name == "EActivateAIElement") {

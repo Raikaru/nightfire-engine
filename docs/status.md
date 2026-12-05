@@ -1155,3 +1155,26 @@ Goal: another driving mission should run on the script without a hand-built host
   everything in the other missions.
 - Not played. The lock rule and the police tally were not exercised in a run.
 
+### Enemies Vanquished: the bridge jump runs on the script
+
+- **How the script stages it** (read from its lists; one step inferred). Trigger 294 on the ramp runs
+  `EPlayCameraAnim` and `EResetPlayerCarPos(trigger 295, 18)`. Trigger 295 is at the ramp; 18 units above it
+  hangs sphere trigger 267, which no car could otherwise reach. Its list swaps the police cars, turns the
+  letterbox on, plays `path_CameraBridgeJump`, puts the car on `path_STDVanquishBridgeJump`, sets the sim rate
+  to 0.6 and releases the `bridgejump` stream. Trigger 268 on the far side turns it all off with
+  `EControlToPlayer`. Inferred: the float of `EResetPlayerCarPos` is a height above the trigger, which is the
+  only reading that lets trigger 267 fire.
+- **In the port.** `EResetPlayerCarPos` offers the place it would put the car to the triggers at once, and if
+  that starts a ride the car is left where it is. While the script has the car on a spline the car is the
+  path's key pose and the view is the script's camera spline; `ESetSimRate` slows the scene's paths and
+  cameras (not the rest of the world). `ScriptScene` now treats `EControlToPlayer` as the end of a ride. The
+  port's own bridge staging is used only on checkpoint starts.
+- **Traced** by driving at the ramp: reset and `EControlToSpline` on the same tick, 240 ticks (4.0 s) on the
+  path at rate 0.6, handed back at (1150, -161, 97), and the car drives on. The hand version took 5 s. Two
+  stills show the letterboxed bridge with the police cars across it, a third the car on the far side.
+  Patches of bare background show in the sky in those stills; that was there before.
+- **Not converted:** the drop to the ice lake and the finale there (`EForceCarStop`, the resets and cameras of
+  stage 11, the second countdown, `EPlayerWin`). The port's staging still runs them, and script resets are
+  ignored once it has begun. The letterbox events themselves are not handled; the bars come with any scene
+  camera.
+

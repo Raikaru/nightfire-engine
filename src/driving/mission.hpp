@@ -302,6 +302,7 @@ private:
     float target_speed(int kind, int ai_element) override;
     std::optional<AiRole> role_of_command(int command) const;
     bool vanquish_radio_once(std::string_view stream);
+    bool tick_script_ride();
     void tick_vanquish_police();
     std::optional<TrafficTarget> vanquish_pursuit_target(const AiCar& car, const Vec3& player);
     void start_vanquish_checkpoint(DrivingCheckpoint checkpoint);
@@ -464,6 +465,10 @@ private:
     std::vector<Trigger> vanquish_triggers_;
     std::unique_ptr<ScriptRuntime> script_;
     std::unique_ptr<ScriptScene> script_scene_;
+    float script_clock_ = 0;      // the scene's own clock: game time scaled by ESetSimRate
+    float sim_rate_ = 1;
+    bool script_riding_ = false;  // the script has the player's car on a spline
+    Mat4 script_ride_pose_ = identity();
     ScenePath vanquish_bridge_camera_, vanquish_bridge_car_;
     std::optional<Trigger> vanquish_bridge_trigger_;
     std::optional<CameraPose> vanquish_scene_camera_;

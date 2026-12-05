@@ -24,7 +24,8 @@ void Mission::load_vanquish_bridge() {
 }
 
 bool Mission::begin_vanquish_bridge(const Vec3& previous) {
-    if (!vanquish_bridge_trigger_) return false;
+    // With the script running, its own EControlToSpline starts the jump (see tick_script_ride).
+    if (script_ || !vanquish_bridge_trigger_) return false;
     const Trigger& trigger = *vanquish_bridge_trigger_;
     const Vec3 pos = session_.player_position();
     const Vec3 step = pos - previous;

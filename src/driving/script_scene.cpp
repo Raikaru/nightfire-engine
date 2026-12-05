@@ -206,6 +206,12 @@ bool ScriptScene::event(const ScriptEvent& event, float clock, std::vector<Sound
         }
         return false;
     }
+    if (name == "EControlToPlayer" && player_) {
+        // Hands the car back to the player outright (the car missions' end of a scripted ride).
+        player_.reset();
+        player_released_ = true;
+        return false;
+    }
     if (name == "EEndControlToSpline") {
         if (!event.args.empty() && event.args[0].word == 0 && player_) {
             player_.reset();

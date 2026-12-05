@@ -976,6 +976,7 @@ void Mission::tick(const PadState& pad) {
         return;
     }
     if (tick_vanquish_bridge()) return;
+    if (tick_script_ride()) return;
     if (alpine_) {
         const bool had_armor = alpine_->armor();
         const bool had_ravine_armor = alpine_->ravine_armor_collected();
