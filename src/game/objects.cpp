@@ -126,6 +126,7 @@ bool SpObjects::sp_generic_script_players(std::uint32_t level) {
     case 0x0700000c:  // two looping players, no channels (played and confirmed)
     case 0x07000015:  // no script players
     case 0x07000014:  // Countdown, first section (played; switches confirmed)
+    case 0x07000016:  // Countdown, Omega sector (played and confirmed)
         return true;
     default:
         return false;

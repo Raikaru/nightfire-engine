@@ -1315,7 +1315,9 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
         if (channels_.on(kPlayerDeadChannel)) break;
         const bool garage_lift = level_id_ == 0x07000009 && (p->id() == 0x0600007d || p->id() == 0x0600007e);
         const bool shaft_lift = level_id_ == 0x0700004a && p->id() == 0x06000571;
-        const bool shuttle_lift = level_id_ == 0x07000016 && p->id() == kShuttleBayLift;
+        // On the generic path the lift's own holds (frames 0 and 548) and channel 80 do this.
+        const bool shuttle_lift = level_id_ == 0x07000016 && p->id() == kShuttleBayLift &&
+                                  !SpObjects::sp_generic_script_players(level_id_);
         if (level_id_ == kSpaceStation) {
             const auto mechanism = std::ranges::find_if(space_missiles_, [&](const SpaceMissile& m) {
                 return m.mechanism == p.get() && m.hits < kSpaceCouplingHits;

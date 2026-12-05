@@ -594,7 +594,7 @@ switch script (holds at 0 and 6), is in every bin but placed only on `09`, `0a` 
 | `07000014` | 15 + 2 | 3 | 4 | generic path on, switches included; hatch Action box (`06000a3b`) kept |
 | `0700000c` | 2 | 6 + 1 timed | 0 | none placed (`060008bc` is Omega's alternate track); generic path on |
 | `0700004a` | 4 | 7 | 1 | generic path on; the old path held the lift at `first_hold()` until the charge was disarmed |
-| `07000016` | 15 + 1 | 7 + 1 timed | 11 | `auto_play` off and `preload` on for `0600090a` / `060009e9`; shuttle lift pause; switch `preload` |
+| `07000016` | 15 + 1 | 7 + 1 timed | 11 | generic path on; the old path staged `0600090a` and `060009e9`, paused the shuttle lift in the tick loop and never played `0600090c` |
 | `0700000d` | 3 | 8 | 1 | generic path on; the old path played `060009ef` once on its channel with the hold ignored |
 | `07000013` | 2 | 8 | 2 | generic path on; the old path used `preload` + `latch_on_action` for `06000959` and ignored both holds |
 | `07000009` | 3 + 12 | 10 | 30 | garage lift staging, `tick_to_hold`, Action resume; laser console pause at 31; `preload` + `latch_on_action` (`0600059b`); switch `preload` |
@@ -999,10 +999,44 @@ switch at placement 279: the first use turns channel 222 on and the script runs 
 a use five updates later, while it moves, is refused; a use 300 updates later is refused (one-shot).
 Not checked: the hatch boxes and the drop at placement 266 in play, and the three scenes to their end.
 
+### Fifteenth map: `07000016` (played and confirmed 2026-12-05)
+
+One switch and fifteen script players, all now on the generic path:
+
+1. Placement 347, `060009e9` (555 frames, holds at frames 0 and 548 of stream 7): mode 1, mask 1,
+   channel 80, removed after. The shuttle bay lift. It loads at the start and holds at frame 0 until
+   channel 80 comes on. At frame 180 the script itself turns channel 80 off, so it holds again at 548.
+   The next time channel 80 comes on (the launch scene does it at its frame 2240) it runs out: event 12
+   at 552 leaves the replacement car in the world, and the player is removed. The old path took
+   `auto_play` off, staged it, and stopped it at its hold with `pause()` in the tick loop; that branch
+   is skipped on the generic path.
+2. Placement 272, `0600090a` (7810 frames, hold at frame 6): mode 1, mask 1, channel 185, removed after.
+   The launch scene. It plays from the start and holds at frame 6 until channel 185. The old path
+   staged it at frame 0, so on the generic path everything in it happens six frames earlier.
+3. Placements 273 to 278, `0600090c` then `060008bc`: modes 8 and 1, mask 1, channels 187 (three) and
+   189 (three), removed after. `0600090c` (380 frames) loops from the start. On the channel the player
+   swaps to `060008bc`, which holds at frame 1 for a timed wait of 120; with mask 1 and the channel on,
+   state 2 clears that wait on the next update. The old path never played `0600090c` and started
+   `060008bc` on the channel.
+4. Switch at placement 346 (channel 144, script `060008ba` with holds at 2 and 29, disabled by channel
+   141, not one-shot). The Kiko branch in `use_switch` still decides what the press does.
+5. Four `06000999` (channels 39 and 40): mode 64, mask 1. `06000631` (129) and `06000632` (130): mode 0,
+   mask 1. `060009f6` (142): mode 64, mask 1. All removed after.
+
+Checked headlessly: 2500 updates idle and with channels 39, 40, 130, 144, 80 and 187 preset give the
+same movement trace with the generic path on and off. With channel 129 preset the trace is the same
+until update 2353 and the launch scene's channels come six updates earlier (the hold at frame 6
+against the old staging at frame 0). With channel 185 preset, 8600 updates give the same movement
+trace and the same channel events. With a temporary hook (since removed): the lift waits at frame 0,
+runs on channel 80, turns it off at 180 and holds at 548; the six exhaust players loop `0600090c` and
+swap to `060008bc` at updates 1512 (channel 187) and 6710 (channel 189). Not checked: what first
+turns channel 80 on in play, the lift's second release in play, the rider on the lift, and the switch
+with Kiko.
+
 ### Proposed order for the rest
 
-1. `07000016`, `0700000a`, `0700000b`, `07000009`: the switch is ported; what is left on each is its own
-   special cases (shuttle lift, laser consoles, garage lift, the "mode 1 waits for its channel" rule).
+1. `0700000a`, `0700000b`, `07000009`: what is left on each is its own special cases (laser consoles,
+   garage lift, the "mode 1 waits for its channel" rule).
 2. `0700001b` last.
 
 ## Suspected live bugs hidden by workarounds (from the audit, not confirmed in play)
