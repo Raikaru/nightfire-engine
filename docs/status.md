@@ -18,6 +18,9 @@ Line numbers quoted from the audit are as of commit `1666b47` and will have drif
   spawner and pickup placements, live NPC state), F10 kills the aimed-at NPC.
 - `nightfire --mission <bin> --debug mission,collision,markers,kill=N --frames N --shot out.bmp` for
   headless runs. `--channel CH=VAL` presets a switch channel. `--difficulty 1|2|3` (1 is easiest).
+- `NF_SP_GENERIC=all|none|<hex level>[,<hex level>]` in the environment overrides the per-map table that
+  picks the generic script-player path (see "Script-player state machine"). `none` gives the old path
+  on every map; a level id tries a map before its entry is added.
 - `--lighting original` output of `07000014.bin` at 120 frames is compared byte-for-byte against a saved
   baseline after every change, to prove the classic render path is untouched.
 
@@ -47,6 +50,7 @@ Line numbers quoted from the audit are as of commit `1666b47` and will have drif
 | Weapon drops | Pickup starts at the gun matrix and falls under gravity until a floor ray (mask `0x50d`) hits. | `Pickup_CreateSimple` `0x18f348`, `Pickup_Update` `0x18e148` | Yes |
 | Drop weapon mapping | 106 and 110 drop as 51. Ids 1, 69, 71, 80, 81, 83 leave no pickup. | `Pickup_CreateSimple` | No |
 | Hold frames | Lift and coupling scripts stop at their own event-3 times: 531 (garage lift), 1611 (shaft lift), 548 (shuttle lift), 650/665/680 (couplings). | `Script_EventHandler` `0x1d94c0` | No |
+| Script players, generic path | On maps in `SpObjects::sp_generic_script_players` (only `07000002` so far) every `SP_CreateScriptPlayer` object runs the original states, triggers, channel write-back and event-3 pause. | `SP_Update` `0x1dbda8`, `SP_LoadScript` `0x1dbc08`, `SP_Activate` `0x1dc338`, `SP_UnPause` `0x1dca58` | No |
 
 ## Placement rotation (2026-12-03)
 
@@ -471,19 +475,15 @@ Inferred or missing:
   doors still works.
 - **Drops tip flat.** The original keeps the hand's orientation all the way down. The port turns the
   thinnest side to face up while falling.
-- **Timed event 3.** With a non-zero argument the event stores `arg - 1` in the pause field. Read from
-  the data as a timed wait; not confirmed in `Script_Run`.
+- **Timed event 3.** With a non-zero argument the event stores `arg - 1` in the pause field. Now read
+  in the code: `Script_Update` (`0x1da9c4`) returns early while the field is non-zero and counts a
+  positive value down by one per call. Only the generic path honours it; elsewhere it is still ignored.
 
 ## Not done
 
-- **Generic script hold (audit item 6).** Event 3 pauses a script (`SCRIPTINFO+156`). `SP_UnPause`
-  (`0x1dca58`) resumes it from: the script player's channel when flag bit 1 is set; Action when flag
-  bit 4 is set (`SP_Activate` `0x1dc338`); or accumulated hit damage reaching the threshold at
-  `SCRIPTPLAYER+20` (`SP_Update` `0x1dbda8`). Census: 155 hold events in 90 scripts on every map, 46 on
-  Equinox; most sit at frame 0 or 1 ("load, then wait to be started"). Doing this properly means porting
-  `SP_Update` / `SP_LoadScript` and deleting about twenty special cases (per-level `auto_play`,
-  `preload`, staging code in `start_ready_scripts`, the resume logic for lifts, consoles, copter and
-  missile bays). It touches every scripted set piece at once.
+- **Generic script hold (audit item 6): started, one map at a time.** See "Script-player state
+  machine" below. The generic path exists and is on for `07000002` only. Every other map still uses
+  the special cases, and none of them has been deleted, `07000002`'s included.
 - **One-sided door (door p10).** One door on `07000003`. `Door_Activate` plays the locked sound from the
   wrong side until the door has been opened once from the right side. The facing axis was not worked out.
 - **Multiplayer drops.** Still snap to a floor within 1 m with no rotation. Left alone because bots and
@@ -500,6 +500,143 @@ Inferred or missing:
   11. Sensor (camera) semantics: p4 as a disable channel everywhere, one lens orientation.
   12. NPCs carried by moving geometry the way the player is.
 - **`exitq_m2.cpp`** in the repo root is a tracked one-off probe tool.
+
+## Script-player state machine (2026-12-04, uncommitted, not yet played)
+
+Audit item 6. The original runs every `SP_CreateScriptPlayer` object (class 217) through one state
+machine. The port had about twenty special cases instead. The state machine is now ported behind a
+per-map switch, `SpObjects::sp_generic_script_players(level)` in `src/game/objects.cpp`. A map is either
+all generic or all old; the old code is untouched and still the default.
+
+### Read from the shipped code
+
+`SP_CreateScriptPlayer` (`0x1db9a8`) copies the placement params into `SCRIPTPLAYER`:
+
+| Param | Field | Meaning |
+|---|---|---|
+| 0, 1 | +28, +32 | Two script hashes. The second is optional. |
+| 2, 3 | +38, +40 | Mode of each script: 1 play at once, 8 loop, 0 load on the first trigger, anything else (64 in the data) run frame 0 and wait. |
+| 4 | +53 | Non-zero: the object is removed when the first play ends. |
+| 5 | +46 | Trigger mask: 1 channel is on, 2 a bullet hit one of the script's objects, 4 Action, 8 and 16 touch by object classes 3 and 2 (no placed player uses 8 or 16). |
+| 6 | +48 | Channel. Cleared at creation. |
+| 7 | +20 | Hit damage that releases a hold. |
+| 8 | +55 | If set, only a bullet with this id counts as a shot. |
+| 9 | +50 | Enable channel. While it is off `SP_Update` does nothing at all. |
+| 10 | info +148 | Translation scale, x0.01. |
+
+`SP_Update` (`0x1dbda8`) each frame: `Script_Update`, gather hits (`SP_Hit` `0x1dc470`), then by state
+(`+36`, jump table at `0x3057f0`):
+
+| State | Meaning | On a trigger, or when the script ends |
+|---|---|---|
+| 7 | Mode 1, not loaded yet | Loads and plays on the first update (state 2). |
+| 0 | Mode 0, not loaded | Trigger: load, play, state 2. If the player is dead or the mission is over the object goes to state 5 instead. |
+| 1 | Posed at frame 0 | Trigger: play, state 2, channel written 1. |
+| 2 | First play | While the channel is on and mask bit 1 is set, `SP_UnPause` every frame. At the end: state 5 if param 4, else swap to the other script if there is one, state 3. |
+| 3 | Played once | Trigger: play, state 4, channel written 0. |
+| 4 | Second play | At the end: swap to the other script if there is one, state 1. |
+| 6 | Looping (mode 8), or mask 0 | Trigger: unpause; if there is another script, stop this one and play that (state 2). |
+| 5 | Removed | Object deleted. |
+
+- A trigger is `(hits & mask) != 0`. Action counts through `+44`, which `SP_Activate` and `SP_UnPause`
+  set. After a trigger in state 1 or 3 there is a five-update lockout (`+52`).
+- Event 3 writes `arg0 - 1` to the pause field `SCRIPTINFO+156` (`0x1d95b8`): -1 with no argument.
+  `Script_Update` does nothing while it is non-zero. `Script_Play` and `Script_Set2Start` do not clear it;
+  only `Script_Load`, `SP_UnPause`, `SP_Activate` and state 6 do. `Script_FFwd` sets `+2741` bit 0, which
+  makes event 3 do nothing while a scene is skipped.
+- Release by damage: only while held and only with a threshold. `SP_GetHitDamage` (`0x1dc5f8`) sums
+  `Collide_GetDamageNObjects` over the script's objects; at the threshold `SP_UnPause` runs and the
+  threshold is subtracted.
+- `SP_Activate` passes Action on to an owning switch or `GT` object first. A `Switch_Create` script is
+  therefore a script player owned by the switch. `Switch_Create` was not read, so those stay on the old
+  path on every map.
+
+### In the port
+
+- `CutscenePlayer::set_generic_holds` turns on the pause field. Playback stops on the exact frame of an
+  event 3, and `finish()` ignores holds like `Script_FFwd`.
+- `MissionSystem::update_script_player` is `SP_Update`; `load_script_player` is `SP_LoadScript`.
+  `SpObjects::activate_at` already applied `SP_Activate`'s tests.
+
+Inferred or different from the original:
+
+- The update runs at each of the three points per tick where the old code started scripts, not once
+  per frame, so a chained scene still starts before the player is released. The lockout is counted in
+  ticks, which is ten frames at 30 Hz.
+- "Script ended" is the port's `playing()`, which lets a script that does not lock the player run 60
+  frames past its end.
+- State 0's "mission is over" test reads `Mission_Status() > 1`; mapped to the port's Failed and Done.
+- Shots and hit damage come from weapon impacts on the script's solids, with the weapon id as the bullet
+  id and the weapon's damage as the amount. Written but never exercised: `07000002` has neither.
+- Not ported: the channel clear at creation, the streamed-load wait in state 0 (`isLoadable`), the
+  skip-button test in state 2 (the port has its own cutscene skip), touch triggers (mask 8 and 16), holds
+  inside sub-scripts.
+
+### Census, and what stands in for each hold today
+
+155 event-3 commands in 90 scripts across the mission bins (148 holds and 7 timed waits). "Reachable"
+counts event-3 commands in scripts that a placed script player or switch on that map names, once per
+object that names them. `0600006f`, the wall
+switch script (holds at 0 and 6), is in every bin but placed only on `09`, `0a` and `14`.
+
+| Map | Players + switch scripts | Holds in bin | Reachable holds | Special cases standing in |
+|---|---|---|---|---|
+| `07000002` | 2 | 2 | 0 | none (generic path on) |
+| `07000003` | 3 | 2 | 0 | none |
+| `07000005` | 6 | 2 | 0 | none |
+| `07000006` | 4 | 2 | 0 | none (one shot-triggered player) |
+| `07000007` | 3 | 2 | 0 | none (one shot-triggered player) |
+| `07000008` | 6 | 2 | 0 | none |
+| `07000015` | 0 | 2 | 0 | none, no script players |
+| `07000001` | 3 | 3 | 0 | none |
+| `07000004` | 2 | 3 | 0 | none |
+| `07000011` | 2 | 3 | 1 | mode-8 `auto_play` with the hold ignored (`060008c0`) |
+| `07000014` | 15 + 2 | 3 | 4 | switch `preload`; hatch Action box (`06000a3b`) |
+| `0700000c` | 2 | 6 + 1 timed | 0 | none placed (`060008bc` is Omega's alternate track) |
+| `0700004a` | 4 | 7 | 1 | shaft lift stops at `first_hold()` until the charge is disarmed |
+| `07000016` | 15 + 1 | 7 + 1 timed | 11 | `auto_play` off and `preload` on for `0600090a` / `060009e9`; shuttle lift pause; switch `preload` |
+| `0700000d` | 3 | 8 | 1 | mode-8 `auto_play` with the hold ignored (`060009ef`) |
+| `07000013` | 2 | 8 | 2 | `preload` + `latch_on_action` (`06000959`) |
+| `07000009` | 3 + 12 | 10 | 30 | garage lift staging, `tick_to_hold`, Action resume; laser console pause at 31; `preload` + `latch_on_action` (`0600059b`); switch `preload` |
+| `0700000a` | 5 + 9 | 10 | 20 | laser console; Q-Worm `auto_play` off; switch `preload` |
+| `07000012` | 4 | 11 | 5 | `preload` for `06000530` (shot, damage 120); mode-8 `auto_play` (`06000958`) |
+| `0700000b` | 10 + 1 | 12 + 2 timed | 8 | "mode 1 waits for its channel" rule; Q-Worm `auto_play` off; switch `preload`; copter script staging |
+| `0700001b` | 74 | 43 + 3 timed | 54 on 37 players | couplings taken out of the list and run by the missile code (`tick_to_hold`, three hits); `06000818`, `060007fd`, `06000928`, `06000a31` staging |
+
+### First map: `07000002`
+
+Two script players, both now on the generic path:
+
+1. Placement 400, `06000084`: mode 1, mask 0, removed after. The opening scene.
+2. Placement 399, `0600007f`: mode 0, mask 1, channel 53, removed after. Loads and plays when channel 53
+   comes on.
+
+Neither script has an event 3, so no hold fires on this map; what it exercises is load, trigger and
+removal. Nothing was deleted: this map had no special cases of its own.
+
+Checked headlessly:
+
+- `nfgame 07000002.bin --sp`, 2500 idle frames, and 3000 frames with `--channel 53=1`: movement traces
+  are byte-identical to the committed build; the logs differ only in the wording of one line.
+- All 21 mission maps, 1500 idle frames each: logs and traces identical to the committed build.
+- The pause field on real scripts, in a scratch harness: `060009fb` stops at 1, `0600066d` at 0 and 59,
+  `060007ea` at 650, 665 and 680, the looping `060008c0` stops at 0 after each lap, `060008bc` waits its
+  timed count, and `finish()` runs through every hold.
+- `NF_SP_GENERIC=all` on every map for 900 idle frames: no crash. Behaviour there was not compared.
+
+Not checked: anything in play, Action and shot triggers, the damage release, checkpoints and cutscene
+skip on a generic map.
+
+### Proposed order for the rest
+
+1. No reachable hold, channel triggers only: `07000003` (first Action players), `07000004`, `07000001`
+   (first two-script player), `07000005`, `07000008`.
+2. Shot triggers: `07000007`, `07000006`.
+3. One reachable hold each: `07000011`, `0700000d`, then `07000013` (Action), `0700004a` (shaft lift),
+   `07000012` (first damage release).
+4. Needs switch-owned players read from `Switch_Create` first: `07000014`, `0700000a`, `07000009`,
+   `0700000b`, `07000016`.
+5. `0700001b` last.
 
 ## Suspected live bugs hidden by workarounds (from the audit, not confirmed in play)
 
@@ -531,6 +668,7 @@ Inferred or missing:
 - Monitors on `01/02/0a/12` now show camera feeds instead of acting as switches.
 - Inverters on `07000006` and `07000012`.
 - Lifts and couplings since the hold frames were moved to script data (values are identical).
+- `07000002` on the generic script-player path: the opening scene and the channel-53 scene.
 - Section changes other than Phoenix Fire offices to shaft and Delta to Omega were not reproduced
   headlessly; the user's playthrough of the mission chains found no problems.
 

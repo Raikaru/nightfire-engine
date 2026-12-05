@@ -205,8 +205,12 @@ private:
     void monitor_objectives();
     void update_state(FrameTiming timing);
     CutscenePlayer* play_script(std::uint32_t hash, bool stage = false, const Mat4& origin = identity(),
-                                bool repeat = false, float translation_scale = 1.0f);
+                                bool repeat = false, float translation_scale = 1.0f, bool generic_holds = false);
     void start_ready_scripts(World& world);
+    // The original script-player state machine, for maps with SpObjects::sp_generic_script_players().
+    Mat4 script_origin(const SpObjects::ScriptPlayerAnchor& anchor) const;
+    void load_script_player(SpObjects::ScriptPlayerAnchor& anchor);
+    void update_script_player(SpObjects::ScriptPlayerAnchor& anchor, World& world);
     void apply_script_locks(World& world);
     void finish_cutscene(World& world, CutscenePlayer& scene, FrameTiming timing);
     void update_moving_geometry(World& world);

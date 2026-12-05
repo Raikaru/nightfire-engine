@@ -97,6 +97,13 @@ public:
     void set_origin(const Mat4& origin) { origin_ = origin; }
     void set_repeat(bool repeat) { repeat_ = repeat && end_time_ > 0; }
     void set_translation_scale(float scale) { translation_scale_ = scale; }
+    // The original pause field (SCRIPTINFO+156). With generic holds on, every event 3 writes `arg0 - 1`
+    // to it (Script_EventHandler 0x1d95b8): -1 holds until unpause(), a positive value counts down in
+    // Script_Update (0x1da9c4). Nothing advances while it is non-zero. Off by default, in which case
+    // event 3 does nothing here and the caller stops the script with next_hold() / tick_to_hold().
+    void set_generic_holds(bool on) { generic_holds_ = on; }
+    bool paused() const { return pause_ != 0; }
+    void unpause() { pause_ = 0; }
 
     // Script-camera override (`ScriptCam` + `Script_UpdateCamera`): eye and forward when a camera
     // stream is active, with the +32 lens value projected for the original 4:3 view.
@@ -143,6 +150,7 @@ private:
     struct Stream;
     void fire(const ScriptCommand& cmd, Stream& s);
     void advance(float frames);
+    void step(float frames);
     void interpolate(Stream& s);
     std::array<float, 3> key_pos(std::size_t i) const;
     std::array<float, 4> key_quat(std::size_t i) const;
@@ -199,6 +207,10 @@ private:
     bool playing_ = false;
     bool staged_ = false;
     std::vector<float> holds_;   // sorted times of the argument-less event 3 commands after frame 1
+    std::vector<float> all_holds_;  // sorted times of every event 3, for stopping exactly on one
+    bool generic_holds_ = false;
+    bool ignore_holds_ = false;  // SCRIPTINFO+2741 bit 0, set by Script_FFwd
+    float pause_ = 0;            // SCRIPTINFO+156, in 60 Hz frames when positive
     bool repeat_ = false;
     bool detach_entities_ = false;
     Mat4 origin_ = identity();

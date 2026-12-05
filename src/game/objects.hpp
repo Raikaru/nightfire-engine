@@ -228,7 +228,28 @@ public:
         bool switch_visual = false;  // Switch_Create attaches a staged script to the wall switch.
         bool laser_console = false;
         bool garage_lift = false;
+        // SCRIPTPLAYER fields for the ported SP_Update state machine (MissionSystem::update_script_player).
+        // Only read when `generic` is set; see sp_generic_script_players().
+        bool generic = false;
+        std::array<std::uint32_t, 2> hashes{};  // +28: params 0 and 1
+        std::array<std::uint16_t, 2> modes{};   // +38: params 2 and 3 (1 play at once, 8 loop, other = pose and wait)
+        bool remove_after = false;              // +53: param 4, the player goes away after the first play
+        float damage_threshold = 0;             // +20: param 7, hit damage that releases a hold
+        std::uint16_t hit_filter = 0;           // +55: param 8, the only bullet id that counts as a shot
+        std::uint16_t enable_channel = 0;       // +50: param 9, nothing runs while this channel is off
+        std::uint8_t state = 0;                 // +36
+        std::uint8_t index = 0;                 // +42: which of the two scripts is current
+        bool unpause = false;                   // +44: SP_UnPause / SP_Activate happened since the last update
+        std::uint64_t cooldown_from = 0;        // +52 as the tick it was set on (0 = never)
+        float damage = 0;                       // +24: hit damage gathered while held
+        std::array<CutscenePlayer*, 2> info{};  // +12
+        bool shot = false;                      // SP_Hit bit 2 gathered this tick
+        float hit_damage = 0;                   // SP_GetHitDamage gathered this tick
     };
+    // Per-map switch: true when a map's SP_CreateScriptPlayer objects run the ported SP_Update state
+    // machine (holds from script event 3 included) instead of the per-level staging in
+    // MissionSystem::start_ready_scripts. NF_SP_GENERIC=all|none|<hex level>[,..] overrides the table.
+    static bool sp_generic_script_players(std::uint32_t level);
     // One live script entity (`Script_CreateEntity`): model hash + interpolated key pose.
     // Entity hashes name models (`SP_SetPosRot` drives the object); poses are key offsets
     // composed with the placement transform.

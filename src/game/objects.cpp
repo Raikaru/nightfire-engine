@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <utility>
 
 #include "assets/nav_data.hpp"
@@ -92,6 +94,27 @@ const StaticInstance* SpObjects::statics(std::size_t placement) const {
 std::array<float, 3> SpObjects::placement_pos(std::size_t placement) const {
     const Placement& p = level_.placements()[placement];
     return {p.transform[12], p.transform[13], p.transform[14]};
+}
+
+bool SpObjects::sp_generic_script_players(std::uint32_t level) {
+    // Development override, so a map can be tried before its entry is added below.
+    if (const char* list = std::getenv("NF_SP_GENERIC")) {
+        if (std::strcmp(list, "all") == 0) return true;
+        if (std::strcmp(list, "none") == 0) return false;
+        for (const char* at = list; *at;) {
+            char* end = nullptr;
+            if (std::strtoul(at, &end, 16) == level) return true;
+            if (end == at) break;
+            at = *end ? end + 1 : end;
+        }
+        return false;
+    }
+    switch (level) {
+    case 0x07000002:  // Double Cross, second section
+        return true;
+    default:
+        return false;
+    }
 }
 
 void SpObjects::build() {
@@ -571,6 +594,23 @@ void SpObjects::build() {
             // SP_Update state 1 writes the switch on Action. Param 4 controls
             // what happens after playback, including whether the script can run again.
             sp.latch_on_action = sp.preload && sp.trigger_channel != 0 && (sp.flags & 5) == 4;
+            if (sp_generic_script_players(level_id_)) {
+                // SP_CreateScriptPlayer (0x1db9a8) field for field; none of the per-level edits above apply.
+                sp.generic = true;
+                sp.hashes = {uparam(s, 0), uparam(s, 1)};
+                sp.hash = sp.hashes[0];
+                sp.modes = {uparam16(s, 2), uparam16(s, 3)};
+                sp.remove_after = (uparam(s, 4) & 0xff) != 0;
+                sp.trigger_channel = uparam16(s, 6);
+                sp.damage_threshold = float(uparam(s, 7));
+                sp.hit_filter = std::uint16_t(uparam(s, 8) & 0xff);
+                sp.enable_channel = uparam16(s, 9);
+                sp.translation_scale = scale != 0 ? float(scale) * 0.01f : 1.0f;
+                sp.garage_lift = sp.auto_play = sp.preload = sp.repeat = sp.latch_on_action = false;
+                sp.state = sp.modes[0] == 1 ? 7 : sp.flags == 0 ? 6 : 0;
+                // Any other non-zero mode loads at creation; update_script_player does that from state 8.
+                if (sp.modes[0] != 1 && sp.modes[0] != 0) sp.state = 8;
+            }
             script_players_.push_back(sp);
             break;
         }
@@ -617,6 +657,7 @@ void SpObjects::build() {
         }
     }
     for (auto& anchor : script_players_) {
+        if (anchor.generic) continue;
         // SP_CreateScriptPlayer mode 1 still waits for its switch when attached to a Q-Worm PC.
         if (std::any_of(q_worm_computers_.begin(), q_worm_computers_.end(), [&](const QWormComputer& pc) {
                 return anchor.trigger_channel == pc.install_channel;
@@ -1326,7 +1367,9 @@ bool SpObjects::activate_at(const Vec3& center, float radius, std::optional<Vec3
     }
     ScriptPlayerAnchor* best_script = nullptr;
     for (ScriptPlayerAnchor& script : script_players_) {
-        if (script.started || script.action_requested || (script.flags & 4) == 0) continue;
+        // SP_Activate (0x1dc338) has no state test: a generic player takes Action until it is removed.
+        if ((script.generic ? script.state == 5 : script.started) || script.action_requested ||
+            (script.flags & 4) == 0) continue;
         if (script.garage_lift) {
             if (!script.staged || !script.staged->staged()) continue;
             for (const auto& part : script.staged->entities()) {

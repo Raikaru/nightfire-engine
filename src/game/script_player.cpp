@@ -33,7 +33,9 @@ CutscenePlayer::CutscenePlayer(const CutsceneBin* bin, std::uint32_t id, Host* h
         Stream st;
         st.cmds = decode_stream(s);
         for (const ScriptCommand& c : st.cmds) {
-            if (c.op != std::uint8_t(CutsceneOp::Event) || c.payload.size() < 2 || c.payload[1] != 3 || c.time <= 1) continue;
+            if (c.op != std::uint8_t(CutsceneOp::Event) || c.payload.size() < 2 || c.payload[1] != 3) continue;
+            all_holds_.push_back(c.time);
+            if (c.time <= 1) continue;
             const bool timed = c.payload[0] > 0 && c.payload.size() >= 6 &&
                 (c.payload[2] | c.payload[3] | c.payload[4] | c.payload[5]) != 0;
             if (!timed) holds_.push_back(c.time);
@@ -42,6 +44,7 @@ CutscenePlayer::CutscenePlayer(const CutsceneBin* bin, std::uint32_t id, Host* h
         st.entity_last = s.flags;
         streams_.push_back(std::move(st));
     }
+    std::sort(all_holds_.begin(), all_holds_.end());
     std::sort(holds_.begin(), holds_.end());
     holds_.erase(std::unique(holds_.begin(), holds_.end()), holds_.end());
 }
@@ -328,7 +331,8 @@ void CutscenePlayer::fire(const ScriptCommand& cmd, Stream& s) {
         const Stream* marker = &s != streams_.data() ? &s - 1 : nullptr;
         const Vec3* at = marker && marker->has_entity ? &marker->epos : nullptr;
         switch (ev) {
-        case 3:  // loop/restart bookkeeping: nothing to present
+        case 3:  // hold: SCRIPTINFO+156 = arg0 - 1, unless the scene is being fast-forwarded
+            if (generic_holds_ && !ignore_holds_) pause_ = float(std::int32_t(arg(0))) - 1.0f;
             break;
         case 4:
             locks_player_ = true;
@@ -445,10 +449,37 @@ void CutscenePlayer::fire(const ScriptCommand& cmd, Stream& s) {
     }
 }
 
+void CutscenePlayer::step(float frames) {
+    if (!generic_holds_) {
+        advance(frames);
+        return;
+    }
+    // Stop on the frame of each event 3 so nothing after a hold runs in the same call.
+    if (time_ == 0) {
+        advance(0);
+        if (pause_ != 0) return;
+    }
+    for (;;) {
+        const auto next = std::upper_bound(all_holds_.begin(), all_holds_.end(), time_);
+        const float part = next == all_holds_.end() ? frames : std::min(frames, *next - time_);
+        advance(part);
+        frames -= part;
+        if (pause_ != 0 || !(frames > 0)) return;
+    }
+}
+
 void CutscenePlayer::tick(float frames) {
     if (!playing_ || staged_) return;
+    if (generic_holds_ && pause_ != 0) {
+        // Script_Update: a held script does nothing; a timed wait counts down first.
+        if (pause_ < 0) return;
+        const float wait = std::min(pause_, frames);
+        pause_ -= wait;
+        frames -= wait;
+        if (pause_ > 0) return;
+    }
     if (!repeat_) {
-        advance(frames);
+        step(frames);
         if (time_ >= end_time_ && (depth_ != 0 || locks_player_ || locks_drones_ || time_ >= end_time_ + 60)) stop();
         return;
     }
@@ -456,12 +487,13 @@ void CutscenePlayer::tick(float frames) {
     // the boundary frame before resetting so the last EntityEnd/SoundEnd still fire.
     while (frames >= end_time_ - time_) {
         const float remaining = end_time_ - time_;
-        advance(remaining);
+        step(remaining);
+        if (pause_ != 0) return;
         for (Stream& s : streams_) cue_sound(s, SoundAction::End);
         play(false);
         frames -= remaining;
     }
-    advance(frames);
+    step(frames);
 }
 
 void CutscenePlayer::advance(float frames) {
@@ -517,10 +549,13 @@ void CutscenePlayer::finish(float frames) {
         std::erase_if(sounds_, [](const Sound& sound) { return sound.action != SoundAction::End; });
         lights_.clear();
     };
+    ignore_holds_ = true;
+    pause_ = 0;
     while (playing_) {
         tick(frames);
         keep_cleanup();
     }
+    ignore_holds_ = false;
 }
 
 std::optional<CutscenePlayer::Camera> CutscenePlayer::camera() const {

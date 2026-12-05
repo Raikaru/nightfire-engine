@@ -948,16 +948,31 @@ void MissionSystem::update_script_models(World& world, const WeaponEvents& event
     }
     for (const auto& [hash, collider] : script_colliders_)
         if (!collider.active) moving_geometry_->set_model_enabled(collider.handle, false);
+    // SP_Hit / SP_GetHitDamage for generic script players: bullets that struck the script's solids.
+    for (SpObjects::ScriptPlayerAnchor& a : objects_->script_players()) {
+        if (!a.generic || ((a.flags & 2) == 0 && a.damage_threshold == 0) || !a.info[a.index]) continue;
+        for (const auto& [key, collider] : script_colliders_) {
+            const std::size_t owner = std::get<0>(key);
+            if (!collider.active || owner >= players_.size() || players_[owner].get() != a.info[a.index]) continue;
+            for (const ImpactEvent& impact : events.impacts) {
+                if (impact.on_body || impact.placement != collider.handle || impact.weapon < 0 ||
+                    impact.weapon >= WeaponTable::kWeaponCount) continue;
+                if (a.hit_filter == 0 || a.hit_filter == impact.weapon) a.shot = true;
+                a.hit_damage += weapons_.table().weapon(impact.weapon).damage;
+            }
+        }
+    }
 }
 
 CutscenePlayer* MissionSystem::play_script(std::uint32_t hash, bool stage, const Mat4& origin,
-                                          bool repeat, float translation_scale) {
+                                          bool repeat, float translation_scale, bool generic_holds) {
     for (const auto& [h, bin] : scripts_) {
         if (h != hash) continue;
         auto player = std::make_unique<CutscenePlayer>(&bin, hash, this, character_bank_);
         player->set_origin(origin);
         player->set_repeat(repeat);
         player->set_translation_scale(translation_scale);
+        player->set_generic_holds(generic_holds);
         if (stage) player->stage();
         else {
             player->play(false);
@@ -971,11 +986,165 @@ CutscenePlayer* MissionSystem::play_script(std::uint32_t hash, bool stage, const
     return nullptr;
 }
 
+Mat4 MissionSystem::script_origin(const SpObjects::ScriptPlayerAnchor& a) const {
+    // Both shaft bomb scenes use staging sets in world space. Their marker
+    // positions only trigger playback, including the nested digit and FX tracks.
+    const bool shaft_bomb_scene = level_id_ == 0x0700004a &&
+        (a.hash == 0x060006cf || a.hash == 0x060006d3);
+    // These NIS tracks use world-space actors and cameras. The vent and
+    // other prop scripts in the same map still use their placement origin.
+    const bool countdown_scene = level_id_ == 0x07000014 &&
+        (a.hash == 0x06000833 || a.hash == 0x0600062f || a.hash == 0x06000848);
+    return shaft_bomb_scene || countdown_scene ? identity() : level_.placements()[a.placement].transform;
+}
+
+void MissionSystem::load_script_player(SpObjects::ScriptPlayerAnchor& a) {
+    // SP_LoadScript (0x1dbc08): load the current script or set it back to its start, then by mode:
+    // 1 plays (state 2), 8 loops (state 6), anything else runs frame 0 and stops (state 1).
+    const std::uint16_t mode = a.modes[a.index];
+    const bool waits = mode != 1 && mode != 8;
+    CutscenePlayer*& info = a.info[a.index];
+    a.hash = a.hashes[a.index];
+    if (!info) {
+        info = play_script(a.hash, waits, script_origin(a), mode == 8, a.translation_scale, true);
+    } else {
+        info->set_repeat(mode == 8);
+        if (waits) info->stage();
+        else {
+            info->play(false);
+            info->tick(0);
+        }
+    }
+    a.staged = info;
+    a.state = mode == 1 ? 2 : mode == 8 ? 6 : 1;
+    if (info && !waits) {
+        a.started = true;
+        info->inherit_locks(player_disabled_, drones_disabled_);
+    }
+}
+
+void MissionSystem::update_script_player(SpObjects::ScriptPlayerAnchor& a, World& world) {
+    // SP_Update (0x1dbda8). State 8 is the port's stand-in for the SP_LoadScript call that
+    // SP_CreateScriptPlayer makes itself; state 5 is the removed object.
+    if (a.state == 5) return;
+    if (a.state == 8) load_script_player(a);
+    const bool shot = std::exchange(a.shot, false);
+    const float hit_damage = std::exchange(a.hit_damage, 0.0f);
+    if (a.enable_channel != 0 && !channels_.on(a.enable_channel)) return;
+
+    const auto current = [&]() -> CutscenePlayer* { return a.info[a.index]; };
+    const auto is_playing = [&] { return current() && current()->playing() && !current()->staged(); };
+    const auto unpause = [&] {  // SP_UnPause (0x1dca58)
+        a.unpause = true;
+        if (current()) current()->unpause();
+    };
+    const auto play = [&] {  // Script_Play on a loaded script: it carries on from where it stands
+        CutscenePlayer* info = current();
+        if (!info) return;
+        info->set_repeat(a.modes[a.index] == 8);
+        if (info->staged()) info->resume();
+        info->inherit_locks(player_disabled_, drones_disabled_);
+        a.started = true;
+        std::printf("mission nis: %08x (resumed)\n", info->id());
+    };
+    const auto other_hash = [&] { return a.hashes[a.index == 0 ? 1 : 0]; };
+    const auto swap_script = [&] {
+        a.index = a.index == 0 ? 1 : 0;
+        load_script_player(a);
+    };
+
+    // SP_Activate (0x1dc338). SpObjects::activate_at already applied its flag and channel tests.
+    if (std::exchange(a.action_requested, false)) unpause();
+
+    const bool on = a.trigger_channel != 0 && channels_.on(a.trigger_channel);
+    // The five-update lockout after a trigger (+52): no hits for six updates, no Action for five.
+    const std::uint64_t since = a.cooldown_from == 0 ? 1000 : frame_ - a.cooldown_from;
+    unsigned hits = 0;
+    if (since >= 6) hits = (on ? 1u : 0u) | (shot ? 2u : 0u);  // SP_Hit (0x1dc470)
+    if (a.unpause && since >= 5) hits |= 4;
+    a.unpause = false;
+    const bool triggered = (hits & a.flags) != 0;
+    bool value = on;  // what a trigger writes back to the channel
+
+    switch (a.state) {
+    case 7:
+        load_script_player(a);
+        break;
+    case 6:  // looping, or never loaded
+        if (!triggered) break;
+        if (current()) current()->unpause();
+        if (other_hash() != 0) {
+            if (a.info[0]) a.info[0]->stop();
+            a.info[0] = nullptr;
+            swap_script();
+            a.state = 2;
+        }
+        break;
+    case 0: {  // not loaded: a trigger loads and plays
+        if (!triggered) break;
+        const Player* bond = world.player(0);
+        if (!(bond && bond->alive()) || state_ == State::Failed || state_ == State::Done) {
+            a.state = 5;
+            break;
+        }
+        load_script_player(a);
+        play();
+        a.state = 2;
+        break;
+    }
+    case 1:  // posed at frame 0
+        if (!triggered) break;
+        a.state = 2;
+        a.cooldown_from = frame_;
+        play();
+        value = true;
+        break;
+    case 2:  // first play
+        if ((a.flags & 1) != 0 && on) unpause();
+        if (is_playing()) break;
+        if (a.remove_after) {
+            a.state = 5;
+            break;
+        }
+        if (other_hash() != 0) swap_script();
+        a.state = 3;
+        break;
+    case 3:  // played once
+        if (!triggered) break;
+        a.state = 4;
+        a.cooldown_from = frame_;
+        play();
+        value = false;
+        break;
+    case 4:  // second play
+        if (is_playing()) break;
+        if (other_hash() != 0) swap_script();
+        a.state = 1;
+        break;
+    default:
+        break;
+    }
+    if (a.trigger_channel != 0 && triggered) set_channel(a.trigger_channel, value ? 1 : 0);
+
+    // A held script lets go once enough hit damage has landed on its objects.
+    CutscenePlayer* info = current();
+    if (!info || !info->paused() || a.damage_threshold == 0 || hit_damage == 0) return;
+    a.damage += hit_damage;
+    if (a.damage_threshold <= a.damage) {
+        unpause();
+        a.damage -= a.damage_threshold;
+    }
+}
+
 void MissionSystem::start_ready_scripts(World& world) {
     // Script-player anchors can start automatically, on their channel, or on Action.
     const Player* bond = world.player(0);
     const bool can_trigger = state_ == State::Playing && bond && bond->alive();
     for (SpObjects::ScriptPlayerAnchor& a : objects_->script_players()) {
+        if (a.generic) {
+            update_script_player(a, world);
+            continue;
+        }
         if (a.garage_lift) {
             if (!a.staged && can_trigger) a.staged = play_script(a.hash, true, level_.placements()[a.placement].transform);
             if (!a.staged) continue;
@@ -1015,15 +1184,7 @@ void MissionSystem::start_ready_scripts(World& world) {
             }
             continue;
         }
-        // Both shaft bomb scenes use staging sets in world space. Their marker
-        // positions only trigger playback, including the nested digit and FX tracks.
-        const bool shaft_bomb_scene = level_id_ == 0x0700004a &&
-            (a.hash == 0x060006cf || a.hash == 0x060006d3);
-        // These NIS tracks use world-space actors and cameras. The vent and
-        // other prop scripts in the same map still use their placement origin.
-        const bool countdown_scene = level_id_ == 0x07000014 &&
-            (a.hash == 0x06000833 || a.hash == 0x0600062f || a.hash == 0x06000848);
-        const Mat4 origin = shaft_bomb_scene || countdown_scene ? identity() : level_.placements()[a.placement].transform;
+        const Mat4 origin = script_origin(a);
         const bool triggered = channels_.on(a.trigger_channel);
         // Executive-floor mode-1 scripts can pause before their first cue (Script_EventHandler
         // event 3). SP_Update resumes them on the channel when flag 1 is set. In particular,
@@ -1322,6 +1483,12 @@ void MissionSystem::finish_checkpoint_scene(World& world, std::uint32_t hash, Fr
         return scene->id() == hash && (scene->playing() || scene->staged());
     });
     CutscenePlayer* scene = active == players_.end() ? play_script(hash, false, origin) : active->get();
+    for (auto& anchor : objects_->script_players()) {
+        // A generic player picks the finished scene up as its first play.
+        if (!anchor.generic || anchor.hash != hash || !scene) continue;
+        anchor.info[anchor.index] = anchor.staged = scene;
+        anchor.state = 2;
+    }
     if (scene) {
         if (scene->staged()) scene->resume();
         apply_script_locks(world);
