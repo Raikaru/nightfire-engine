@@ -617,6 +617,7 @@ void Mission::spawn_ai(bool alpine_compound) {
         c.model = model;
         c.node = road_.empty() ? -1 : road_.nearest(p);
         c.roster_slot = s.roster_slot;
+        c.police = level_.vehicle_attributes(s.car).get_int("IS_POLICE", 0) != 0;
         c.active = !paris && !underwater && (!vanquish ||
             (std::ranges::find(kVanquishActorCues, s.roster_slot, &VanquishActorCue::slot) ==
                  std::end(kVanquishActorCues) &&
@@ -1026,6 +1027,7 @@ void Mission::tick(const PadState& pad) {
     if (level_.desc().viv == "MIS4") {
         if (begin_vanquish_bridge(before_motion)) return;
         tick_vanquish_script(before_motion);
+        tick_vanquish_police();
         tick_mission_script();
     }
     if (paris_chase_) tick_paris_chase(before_motion);
@@ -2019,6 +2021,9 @@ void Mission::tick_ai(float now) {
         if (paris_road_ai && a.driver->dyn() == AiDynamics::Car && a.driver->role() != AiRole::Parked)
             lane = paris_lane_target(a, pp);
         else if (a.lane_direction != 0) lane = vanquish_traffic_target(a, pp);
+        else if (level_.desc().viv == "MIS4" && a.driver->role() == AiRole::Pursuer &&
+                 a.driver->dyn() == AiDynamics::Car)
+            lane = vanquish_pursuit_target(a, pp);
         else if (island && (a.roster_slot == 0 || a.roster_slot == 1))
             lane = island_compound_target(a);
         const AiEvents ev = a.driver->step(pp, pv, road_, a.node, session_.collision(), blockers, projectiles_,
@@ -2179,6 +2184,66 @@ void Mission::tick_vanquish_script(const Vec3& previous) {
     });
 }
 
+// A pursuing car keeps to the road. It steers at the point of the mission's road walk a few nodes on from
+// where it is, towards the player's place on that walk, and only turns straight at the player once it is
+// close with nothing in between. A car that has got ahead keeps going at 0.6 of the player's speed and lets
+// him catch up, as the original's pursue mode does on a route (AIGroundVehicle::DoAttackMode 0x12e808); the
+// catch-up speeds are the port's. Before this the car drove in a straight line at the player from wherever it
+// was, which on a mountain road meant into the nearest wall.
+std::optional<TrafficTarget> Mission::vanquish_pursuit_target(const AiCar& car, const Vec3& player) {
+    if (spine_.empty() || car.walk < 0 || !car.driver) return std::nullopt;
+    const Vec3 at = car.driver->position();
+    const Vec3 gap = player - at;
+    const float distance = length(gap);
+    if (distance < 30.0f && std::abs(gap[1]) < 4.0f) {
+        SegmentHit wall;
+        const Vec3 eye = at + Vec3{0, 1.0f, 0};
+        if (!session_.collision().segment_hit(eye, player + Vec3{0, 1.0f, 0}, wall) || wall.t > 0.97f)
+            return std::nullopt;   // close and in the clear: ram
+    }
+    const int last = int(spine_.size()) - 1;
+    const bool ahead = car.walk > player_walk_ + 2;
+    const int step = car.walk <= player_walk_ || ahead ? 2 : -2;
+    const int to = std::clamp(car.walk + step, 0, last);
+    const Vec3 aim = road_.node(std::size_t(spine_[std::size_t(to)])).pos;
+    const float player_speed = std::abs(session_.player_speed());
+    const float speed = ahead ? std::max(8.0f, 0.6f * player_speed)
+                              : std::clamp(player_speed * 1.15f + std::min(distance * 0.12f, 14.0f), 16.0f, 52.0f);
+    Vec3 heading = aim - at;
+    heading[1] = 0;
+    const float span = length(heading);
+    if (span < 1.0f) return std::nullopt;
+    return TrafficTarget{aim, heading * (1.0f / span), speed, true};
+}
+
+// PBondCar's damage tally for police cars (0x187608): the damage dealt to a car whose attributes say
+// IS_POLICE adds up, and past 499 points programmer event 2 is raised, which the script answers with M's
+// line and EPlayerLose. Here the tally is the health the car has lost, scaled to its record's health.
+void Mission::tick_vanquish_police() {
+    if (state_ != MissionState::Running) return;
+    for (AiCar& car : ai_) {
+        if (!car.police || !car.driver || !car.active) continue;
+        const float health = std::max(0.0f, car.driver->weapons().health());
+        if (car.last_health >= 0 && health < car.last_health) car.harm += car.last_health - health;
+        car.last_health = health;
+        const AiElement* element = script_scene_ ? script_scene_->ai().element(car.roster_slot) : nullptr;
+        const float record = element && element->health > 0 ? element->health : 750.0f;
+        const float limit = std::min(1.0f, 499.0f / record) * car.driver->weapons().max_health();
+        if (car.harm <= limit && health > 0) continue;
+        car.harm = 0;
+        car.police = false;   // counted once
+        if (script_) {
+            script_->raise_programmer_event(2);
+        } else {
+            state_ = MissionState::Lost;
+            banner_ = "MISSION FAILED";
+            hud_.lost = true;
+            hud_.banner = banner_;
+            sfx_.push_back({std::string(kVanquishFailureRadio), session_.player_position(), 1.0f, true});
+        }
+    }
+}
+
 void Mission::tick_q_smoke() {
     hud_.gadget_smoke = player_weapons_.gadget_count(GadgetKind::Smoke);
     hud_.smoke_available = hud_.gadget_smoke > 0 && !paris_emp_available_;
@@ -2215,13 +2280,28 @@ void Mission::update_vanquish_lock() {
         const AiCar& actor = ai_[i];
         if (!actor.live()) continue;
         const AiRole role = actor.driver->role();
-        if (!vanquish_finale_target(actor) && role != AiRole::Pursuer &&
-            (role != AiRole::Parked || actor.car != "alpine_police")) continue;
+        // Police cars are never offered as a target: they are not enemies (their elements lack the enemy
+        // flag), and harming one fails the mission.
+        if (actor.police) continue;
+        if (!vanquish_finale_target(actor) && role != AiRole::Pursuer) continue;
         const Vec3 offset = actor.driver->position() - pos;
         const float distance = length(offset);
         const bool held = vanquish_lock_ == int(i);
         if (distance < 0.1f || distance > (held ? 210.0f : 185.0f)) continue;
-        // Direction is a preference only. The target and the camera are independent.
+        // The target has to be on screen: inside the camera's view, with a little slack to keep a lock
+        // already held. What the original requires for a lock was not read; this is the port's rule.
+        {
+            const CameraPose& camera = session_.camera_pose();
+            const auto unit_of = [](const Vec3& v) { return v * (1.0f / std::max(length(v), 1e-5f)); };
+            const Vec3 look = unit_of(camera.target - camera.eye);
+            const Vec3 side = unit_of(cross(camera.up, look)), top = cross(look, side);
+            const Vec3 to = actor.driver->position() + Vec3{0, 0.55f, 0} - camera.eye;
+            const float depth = dot(to, look), slack = held ? 1.15f : 0.92f;
+            const float half_y = std::tan(0.5f * camera.fovy), half_x = half_y * (16.0f / 9.0f);
+            if (depth < 1.0f || std::abs(dot(to, side)) > depth * half_x * slack ||
+                std::abs(dot(to, top)) > depth * half_y * slack) continue;
+        }
+        // Among targets on screen, nearer and more central wins.
         const float score = distance + (1.0f - dot(forward, offset) / distance) * 22.0f - (held ? 18.0f : 0.0f);
         if (score < best_score) {
             best = int(i);

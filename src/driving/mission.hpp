@@ -62,6 +62,9 @@ struct AiCar {
     int roster_slot = -1;
     bool active = true;  // authored actor waiting offstage until a mission trigger
     bool smoke_evaded = false;
+    bool police = false;      // the vehicle's attribute file says IS_POLICE: never a missile target
+    float last_health = -1;   // for the damage the player has dealt to a police car
+    float harm = 0;
     int lane_direction = 0;  // +1 / -1 for traffic following the alpine road in either direction
     float lane_distance = 0;
     int paris_lane = -1;
@@ -299,6 +302,8 @@ private:
     float target_speed(int kind, int ai_element) override;
     std::optional<AiRole> role_of_command(int command) const;
     bool vanquish_radio_once(std::string_view stream);
+    void tick_vanquish_police();
+    std::optional<TrafficTarget> vanquish_pursuit_target(const AiCar& car, const Vec3& player);
     void start_vanquish_checkpoint(DrivingCheckpoint checkpoint);
     void load_vanquish_finale();
     void begin_vanquish_extraction();

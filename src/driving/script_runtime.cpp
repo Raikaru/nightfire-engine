@@ -403,6 +403,14 @@ bool ScriptRuntime::test(ScriptRule& rule, Host& host) {
     const int target_kind = p[0].as_int(), target = p[1].index;
     switch (rule.type) {
     case 0: return true;                                                        // SRuleAlways (0x209df0)
+    case 2: {                                                                   // SRuleDamage (0x209ff0)
+        // More than the threshold of health lost since the last look.
+        const float health = host.target_health(target_kind, target);
+        const float lost = rule.has_previous ? rule.previous - health : 0.0f;
+        rule.previous = health;
+        rule.has_previous = true;
+        return float(p[2].as_int()) < lost;
+    }
     case 3: return host.target_health(target_kind, target) == 0;                // SRuleDeath (0x20a108)
     case 4:                                                                     // SRuleHealth (0x20a1f8)
         return crossed(host.target_health(target_kind, target), float(p[3].as_int()), p[2].as_int() != 0);
@@ -450,7 +458,7 @@ bool ScriptRuntime::test(ScriptRule& rule, Host& host) {
         default: return false;
         }
     }
-    // Not implemented yet: ammo, damage, PIP, player dir. SRuleCollision (type 11, 0x20aec0)
+    // Not implemented yet: ammo, PIP, player dir. SRuleCollision (type 11, 0x20aec0)
     // is `return 0` in the original.
     default: return false;
     }

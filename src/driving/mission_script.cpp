@@ -157,7 +157,11 @@ float Mission::target_health(int kind, int ai_element) {
     if (kind != 4) return 1;
     const auto actor = std::ranges::find(ai_, ai_element, &AiCar::roster_slot);
     if (actor == ai_.end() || !actor->driver) return 1;
-    return actor->driver->weapons().alive() ? 1.0f : 0.0f;
+    // On the record's own scale, so SRuleDamage's thresholds mean what they did.
+    const AiElement* element = script_scene_->ai().element(ai_element);
+    const float record = element && element->health > 0 ? element->health : 100.0f;
+    const WeaponSet& body = actor->driver->weapons();
+    return body.alive() ? record * body.health() / std::max(body.max_health(), 1.0f) : 0.0f;
 }
 
 }  // namespace nf::driving

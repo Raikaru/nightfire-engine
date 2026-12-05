@@ -1133,3 +1133,25 @@ Goal: another driving mission should run on the script without a hand-built host
   and traffic lights in Paris; hangar lights, fish and sharks underwater; guard towers, flood lights and
   freighters on the island. Not changed because none of it was looked at.
 
+### Enemies Vanquished: police are off limits, lock-on needs a target in view, pursuers keep to the road
+
+- **Police.** A car whose attribute file says `IS_POLICE` is never offered as a missile target. The damage
+  dealt to one adds up, and past 499 points of its record's health (750, or 1250 for car 30) programmer event
+  2 is raised, which the script answers with M's line and `EPlayerLose` (`PBondCar` 0x187608, read). Here the
+  tally is the health the car has lost, whoever took it. On a checkpoint start, with no script, the port ends
+  the mission itself.
+- **`SRuleDamage`** (0x209ff0) is evaluated: more than the threshold of health lost since the last look. The
+  script uses it for M's warning the first time police car 0 or 30 takes more than 19 points at once. The
+  host now reports an element's health on its record's scale.
+- **Lock-on.** A missile lock is only taken on a target inside the camera's view (with a little slack to keep
+  a lock already held); before, anything within 185 units could be locked, on screen or not. What the
+  original requires was not read; this rule is the port's.
+- **Pursuing cars.** A wheeled pursuer used to drive in a straight line at the player from wherever it was.
+  It now steers along the mission's road walk towards the player's place on it and turns straight at him only
+  within 30 units with a clear line. One that has got ahead holds 0.6 of the player's speed, as the
+  original's pursue mode does on a route; the catch-up speeds are the port's. Traced with police car 0 forced
+  to pursue while the player was moved ahead along the road: it advanced node by node for 30 seconds at 15 to
+  39 units a second without stopping. Sleds still chase directly (the lake is open ground), and so does
+  everything in the other missions.
+- Not played. The lock rule and the police tally were not exercised in a run.
+
