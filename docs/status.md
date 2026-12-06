@@ -597,10 +597,10 @@ switch script (holds at 0 and 6), is in every bin but placed only on `09`, `0a` 
 | `07000016` | 15 + 1 | 7 + 1 timed | 11 | generic path on; the old path staged `0600090a` and `060009e9`, paused the shuttle lift in the tick loop and never played `0600090c` |
 | `0700000d` | 3 | 8 | 1 | generic path on; the old path played `060009ef` once on its channel with the hold ignored |
 | `07000013` | 2 | 8 | 2 | generic path on; the old path used `preload` + `latch_on_action` for `06000959` and ignored both holds |
-| `07000009` | 3 + 12 | 10 | 30 | garage lift staging, `tick_to_hold`, Action resume; laser console pause at 31; `preload` + `latch_on_action` (`0600059b`); switch `preload` |
+| `07000009` | 3 + 12 | 10 | 30 | generic path on; the old path staged the garage lifts and ran them with `tick_to_hold`, and stopped the laser console at frame 31 |
 | `0700000a` | 5 + 9 | 10 | 20 | generic path on; the old path stopped the laser console at frame 31 and kept the Q-Worm players back by rule |
 | `07000012` | 4 | 11 | 5 | generic path on; the old path posed `06000530` and could never start it |
-| `0700000b` | 10 + 1 | 12 + 2 timed | 8 | "mode 1 waits for its channel" rule; Q-Worm `auto_play` off; switch `preload`; copter script staging |
+| `0700000b` | 10 + 1 | 12 + 2 timed | 8 | generic path on; the old path used a "mode 1 waits for its channel" rule and never looped `06000048` |
 | `0700001b` | 74 | 43 + 3 timed | 54 on 37 players | couplings taken out of the list and run by the missile code (`tick_to_hold`, three hits); `06000818`, `060007fd`, `06000928`, `06000a31` staging |
 
 ### First map: `07000002`
@@ -1065,11 +1065,219 @@ hold at 497 (update 795), then from 1001 round to frame 2 (update 1490). Not che
 console in play (the placement's transform is at the origin, so the hook could not press it), the
 laser test timers against the new refusals, `06000597` played twice, and guards raising the alarm.
 
+### Seventeenth map: `0700000b` (played and confirmed 2026-12-05)
+
+One switch and ten script players, all now on the generic path:
+
+1. Placement 232, `06000048` (1239 frames, timed waits of 500 at frames 0 and 630) then `06000a09`
+   (10 frames): modes 8 and 1, mask 1, channel 117, removed after. `06000048` loops from the start:
+   it waits 500 frames, runs to frame 630, waits 500 again and runs round. When channel 117 comes on
+   the player swaps to `06000a09`, whose event 12 at frame 5 leaves its objects in the world, and is
+   removed. The old path showed nothing until channel 117 and then played `06000048` once with the
+   waits ignored; it never played `06000a09`. What the objects are was not looked at. (The escape
+   copter is a separate object, class 0x2f, with its own code.)
+2. Switch at placement 249 (channel 9, script `0600066d`, 60 frames with holds at 0 and 59, one-shot).
+   The script also turns channel 9 on itself at frame 58. The port's branch in `use_switch` that only
+   ever sets this channel still runs.
+3. Placement 326, `060009f9` (50 frames, hold at frame 23): mode 64, mask 1, channel 119, removed
+   after. Channel 119 starts it; at frame 10 the script turns channel 119 off, so it stops at 23 and
+   waits for channel 119 to come on a second time, then runs out (event 12 at 49). The old path played
+   it straight through.
+4. Placement 355, `060009fb` (390 frames, hold at frame 1): mode 1, mask 1, channel 78, removed after.
+   Kiko's warning: loaded at the start, held at frame 1 until channel 78. Placement 347, `060009ee`
+   (256 frames, hold at frame 0): mode 1, mask 1, channel 76, the same shape. The old path's "mode 1
+   waits for its channel" rule for this map stood in for these two holds.
+5. Placement 298, `060008bd` (120 frames, hold at frame 1): mode 8, mask 1, channel 76. Held, then
+   loops while the channel is on.
+6. `06000037` (channel 9) and `06000035` (channel 10): mode 64, mask 1. `060004fa` (45), `060004f9`
+   (51) and the fall scene `0600098a` (123): mode 0, mask 1. All removed after.
+
+Checked headlessly: 2500 updates idle and with channels 9, 10, 45, 51, 117, 76, 78, 119 and 123
+preset give the same movement trace and the same channel, text and music lines with the generic path
+on and off. With a temporary hook (since removed): idle, `06000048` leaves its first wait at update
+499, holds at 630 from 1129 to 1628 and is back at 0 at 2237; `060009fb` sits at frame 1 and
+`060009ee` at frame 0. With the channels preset: `06000048` swaps to `06000a09` at once, the switch
+script runs to 59, and `060009f9` stops at 23 after turning channel 119 off at update 10. Not
+checked: any of it in play, and the second release of `060009f9`.
+
+### Script objects and the key track's opacity
+
+Found on `0700000a` after it was confirmed: the Q symbol (`02000a22`, script `06000951`) showed on the
+computer screen before the Q-Worm was installed. The generic path loads that looping script at the
+start and holds it at frame 1, as the original does, and the port drew its object solid.
+
+`Script_GetInterp` (0x1da158) returns two more values per key besides position and rotation: the
+float at key +32, times the script's scale (+148), which `Script_Interp` (0x1d9a08) applies as a
+uniform scale when it is not 1; and the float at key +36, which becomes a byte (`* 255 + 0.5`) stored
+at obj+262. In `06000951` that value is 0 at frames 0 and 11, 1 at 60 and 0 at 120, so the symbol is
+transparent while held and pulses once per loop while it runs. The same four keys are in `060008c0`
+(`07000011`), `06000958` (`07000012`), `060008bd` (`0700000b`) and `060009e8` (`0700000d`); of 195
+scripts in the mission bins, 34 have any key that is not 1.
+
+The port now reads key +36 (`CutscenePlayer::key_alpha`, `EntityPose::alpha`) on every path and
+leaves a script object out of the draw list while its byte is 0. Not done: a blended draw, so the
+symbol appears at full strength as soon as the byte is above 0 and goes at 0 instead of fading; and
+the scale from key +32, which the port uses only as a camera's field of view. Checked with a
+temporary hook (since removed): the byte is 0 while `06000951` is held and runs 0, 16, 94, 172, 250,
+196, 132, 68, 4 over one loop. All 20 mission maps give the same movement trace as before the change.
+Not looked at in play.
+
+### Eighteenth map: `07000009` (played 2026-12-05; lifts, switches and console reported working)
+
+Twelve switches and three script players, all now on the generic path. With this the three Night Shift
+maps (`09`, `0a`, `0b`) are all on it.
+
+1. Placements 21 and 22, `0600007e` and `0600007d` (1080 frames, 21 streams, holds at frames 1 and 531
+   of stream 9): mode 8, mask 4 (Action), not removed. The two garage lifts. Each loads at the start,
+   loops, and stops at frame 1. Action lets it run to 531, where it stops again; Action there lets it
+   run on to 1080, wrap, and stop at frame 1. The old path staged each lift, resumed it on Action,
+   stopped it with `tick_to_hold` in the tick loop and staged it again at the end; that branch is
+   skipped on the generic path. The Action picker still measures to the lift's two button objects
+   (`020006b2`, `020006b3`), the port's own rule, and on the generic path takes Action only while the
+   lift stands at a hold.
+2. Placement 70, `0600059b` (25 frames, holds at 0 and 16): mode 64, mask 4, channel 57, removed after.
+   The shape of `06000959` on `07000013`: first Action plays to frame 16 and turns channel 57 on, a
+   second Action finishes it. The old path did all of it on one press.
+3. Switch at placement 71 (channel 55, script `06000667`, 985 frames with holds at 2 and 497, not
+   one-shot). The office laser console, the same shape as the executive one on `0700000a`.
+4. Eleven switches on channels 124 and 125, script `0600006f`, one-shot. One press turns the channel
+   on; every switch on that channel then moves to its on pose and is spent.
+
+Checked headlessly: 2500 updates idle and with channels 57, 55, 124 and 125 preset give the same
+movement trace with the generic path on and off. With a temporary hook (since removed) pressing
+Action at one lift's buttons: the press at update 300 starts it (the buttons go from y -368.0 to
+-375.7), a press at 400 while it moves is not taken, it stops at frame 531 at update 829, and a press
+at 1200 runs it round to frame 1 by update 1749. Not checked: riding a lift in play, the second lift,
+`0600059b`, the laser console and its timers, and the hand-over to `0700000a`.
+
+### Night Shift playthrough, 2026-12-05: four reports
+
+Outcome: after the fixes in this section and the three that follow it (start floor, momentary Touch
+triggers, the roof door's Action), the user replayed Night Shift and reported all of it working,
+2026-12-05. That covers `07000009`, `0700000a` and `0700000b` on the generic path, the lift doors,
+the lower start and lift ride, the roof door and cutscene, and the checkpoints.
+
+The user played `07000009`, `0700000a` and `0700000b` in order and reported four things.
+
+1. **`0700000b` started on the upper floor.** The map has three start markers: class 45 at
+   (9.9, 48.5, 21.5), class 36 `Player_1` at (28.9, 13.3, 28.7) and class 45 at (-0.4, 58.5, 27.1).
+   `find_spawn_points` took the first in map order. It now puts class 36 markers ahead of class 45
+   ones. Of the mission maps only `0700000b` changes its start. [INFERENCE: what class 45 is for was
+   not read; `0700000a` and `07000016` also have one, placed after their class 36 marker.]
+   The lower start is about 20 m from the outside lift, which stands at the bottom for its first 500
+   frames. Not checked: walking onto it and riding it up.
+   `Player_Start` (0x190fd0) confirms the choice: both classes call `Player_AddNewStartPos`
+   (0x195c00), class 36 with flag 1 and class 45 with flag 0, and `Player_Start` only takes entries
+   with flag 1 (the first whose param-0 channel is 0 or on, else the first).
+   First try killed the player at once: the marker is at y 13.28 and the outside terrace it belongs
+   to is at 13.98, so the floor probe (0.1 above the marker, 3 down) found nothing, Bond dropped
+   onto the ground-level fall volume (channel 122, top at y 12.0) and the fall scene ran on update
+   15. `Player::stand_at` now looks for a floor up to 1.5 above the marker when there is none
+   below, and Bond starts on the terrace. [INFERENCE: how the original gets him onto that floor was
+   not read.] Checked: 4000 updates idle with no channel 122 and no fail; no other mission map's
+   start moves.
+2. **A lift car hanging still while the lift ran.** `06000048` moves two placed models: `02000367`
+   on stream 0 and `02000421` on stream 1, attached to stream 0 with keys of its own at zero. The
+   poses handed to `SpObjects::update_script_entities` were each stream's own keys, so the attached
+   part never left its placement. They are now composed with the parent's pose first, as
+   `Script_Interp` does with the stream at +37. Checked: the movement traces of the other nineteen
+   mission maps are unchanged. Not checked in play.
+3. **The fall scene after the parachute jump.** On `0700000b` the mission completes through channel
+   65 (the parachute pickup's channel 63, then the ring of volumes on channel 64 below the roof edge),
+   and the fall scene `0600098a` starts on channel 123 = 121 or 122, where 121 = 87 and 120 (a ring at
+   mid height) and 122 is a ring at ground level. `SP_Update` state 0 only loads a script while
+   `Mission_Status` (0x1830d0) is 0 or 1; the port tested for failed and done but not for succeeded,
+   so the scene could start during the four seconds after "Mission Complete". It now tests for
+   succeeded too. That explains the falling animation followed by "Mission Complete". It does not
+   explain the runs that ended in a death: there the fall scene must have started before channel 65
+   came on, and why was not found.
+4. **The lift doors at the `0700000a` start stay shut and can be walked through.** They are two
+   class 226 objects (`room-m_LIFTDOOR2`, `room-M_LIFTDOOR1`, params 1 1 0 0 65535 0), not doors and
+   not script players. Class 226 is the original's SIMPLESCRIPT (`SS_Create` 0x1a9c58, `SS_Update`
+   0x1a9948, `SS_Operate` 0x1a9df8, `SS_Activate` 0x1a9ea8): an object with its own key path and a
+   mode in param 0. The port handles only mode 0x40 (as a channel-driven door) and treats every
+   other mode as a touch trigger that writes to the channel numbered by the mode. Mode 1 was not
+   ported, so these never moved and had no solid. Fixed afterwards; see the class 226 section.
+
+### Touch triggers are momentary in the original
+
+Reported on `0700000b`: after the cutscene that sends Bond to the roof (`060004fa`, channel 45), the
+fall scene played and killed him.
+
+`Trigger_Calc` (0x1b1900) runs once an update: it clears the output channel of every trigger of type
+2, then calls `Trigger_Update` (0x1b1a78) on each of them, which ORs the touch back in
+(`channels[out] |= touched`). So a Touch trigger (`Trigger_Touch`, class 235) is on only while
+something is inside it, and several on one channel OR together. TouchOnce (`Trigger_TouchOnce`,
+class 234, type 1) is the one that latches. The port latched both, except for a hand-picked list on
+`07000014`.
+
+On `0700000b` the fall scene runs on channel 123 = 121 or 122, with 121 = 87 and 120. Channel 120 is
+a ring of Touch volumes at mid height that the outside lift carries Bond through on the way up, and
+channel 87 comes on at the end of the roof cutscene. With 120 latched from the ride, 121 came on the
+moment 87 did.
+
+Now behind a per-map switch, `SpObjects::touch_triggers_momentary` (override
+`NF_TOUCH_MOMENTARY=all|none`), on for `0700000b` only: class 235 outputs are cleared before the
+touches are sampled, and they and the AND/OR outputs fed by them are kept out of the drone-side
+channel mirror so the clear holds. Checked headlessly with channel 120 preset and the cutscene run:
+with the switch off, channel 121 comes on one update after 87, the fall scene starts and channel 98
+follows; with it on, none of that happens. The idle run and channels 9, 76 and 78 give the same event
+log either way, and the other 19 mission maps are untouched. Not checked in play. Every other map
+still latches its Touch triggers.
+
+Follow-up the same day: the roof door on `0700000b` (a class 235 trigger with mask 4, channel 53,
+gated by 79) stopped answering Action. `Trigger_Activate` (0x1b2318) writes the channel directly and
+the original's next `Trigger_Calc` pass clears it, so the objects updated in between see it once.
+In the port the clear is the first thing in the update, so the press was gone before the sequence
+on channel 52 (54 then 53) looked. An Action on a momentary trigger now counts as a touch for the
+next update. Checked with a temporary hook (since removed) pressing at the door with its gate on:
+without the carry-over channels 52 and 45 stay off; with it they come on and `060004fa` starts.
+
+### Night Shift debug checkpoints
+
+Added to the checkpoint menu (`kNightShiftCheckpoints` in `src/app/session_sp.cpp`, mission base
+`07000009`): `night-office` (start of `0700000a`), `night-executive` (start of `0700000b`),
+`night-roof-door` (by the roof door on `0700000b` with channels 75, 76, 77 and 6 set, so the door is
+armed) and `night-roof` (the same channels, `060004fa` finished, on the helipad). Each was launched
+headlessly in the app with `--checkpoint`: the presets are applied and the player is placed, and a
+captured frame shows the corridor for the door one and the helipad for the roof one. Not checked:
+which way the player faces at the door, and pressing the door from the checkpoint in the app.
+
+### Class 226, the original's SIMPLESCRIPT
+
+Read: `SS_Create` (0x1a9c58), `SS_Update` (0x1a9948), `SS_Operate` (0x1a9df8), `SS_Activate`
+(0x1a9ea8). An object with a key path of its own (it is not created without one).
+
+- Params: 0 mode, 1 one play only, 2 operate mask, 3 value channel, 4 sound (0 = none), 5 stop time,
+  6 spline, 7 unknown. The clock runs in key units, `(keys - 1) / frames` a frame, frames defaulting
+  to 75.
+- `SS_Operate`: operated when something in the mask touches it (2 bullet, 8 player, 16 drone), or
+  when the value channel is on. Without mask bit 1, being operated turns the value channel on.
+- Mode 8 loops the path. Mode 64 waits; operated, it plays its sound and goes to mode 1. Mode 1
+  plays: past the last key the clock goes back to 0 and the mode becomes 0 (done) with param 1 set,
+  else 64 again. A clock a hair past the stop time also goes back to mode 64.
+- `SS_Activate` (Action, mask 4): mode 1, and the value channel on.
+
+The port had mode 64 on a channel as a channel-driven door, and made every other one a touch
+trigger writing to the channel numbered by its mode. On `0700000b` one of those, by the upper lift
+landing, wrote to channel 64, which is the ring the parachute exit waits for after channel 63.
+[INFERENCE: this is a likely cause of the deaths on the parachute jump; not reproduced.]
+
+Now, on every map: mode 1 plays from the first update, mode 64 with mask 4 and no channel plays on
+Action, and no object of the class writes to a channel named by its mode. Not ported: mode 8 (none
+placed on the mission maps), operation by touch, replay (param 1 = 0) and the stop time. The objects
+left still by that are the shot-operated ones (mask 2): 16 on `07000001`, 11 on `07000002`, 7 on
+`07000003`, 22 on `07000006`, 3 on `0700000c`. They were still before as well.
+
+The lift doors at the `0700000a` start (placements 524 and 525, mode 1, five keys, 75 frames) now
+open from the first update and are solid until they do. Checked with a temporary hook (since
+removed) and by all 20 mission maps giving the same idle movement trace as before. Not seen in play.
+
 ### Proposed order for the rest
 
-1. `0700000b`, `07000009`: what is left on each is its own special cases (garage lift, office laser
-   console, the "mode 1 waits for its channel" rule, copter script staging).
-2. `0700001b` last.
+1. `0700001b`, the last map: 74 players, couplings run by the missile code.
+2. Momentary Touch triggers on the other maps, one at a time (`touch_triggers_momentary`).
+3. Class 226 operated by a shot, with replay and the stop time, for the objects listed above.
 
 ## Suspected live bugs hidden by workarounds (from the audit, not confirmed in play)
 

@@ -96,6 +96,20 @@ std::array<float, 3> SpObjects::placement_pos(std::size_t placement) const {
     return {p.transform[12], p.transform[13], p.transform[14]};
 }
 
+bool SpObjects::touch_triggers_momentary(std::uint32_t level) {
+    // Development override, as for the script-player path: NF_TOUCH_MOMENTARY=all|none.
+    if (const char* mode = std::getenv("NF_TOUCH_MOMENTARY")) {
+        if (std::string_view(mode) == "all") return true;
+        if (std::string_view(mode) == "none") return false;
+    }
+    switch (level) {
+    case 0x0700000b:  // Night Shift, executive floor and roof
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool SpObjects::sp_generic_script_players(std::uint32_t level) {
     // Development override, so a map can be tried before its entry is added below.
     if (const char* list = std::getenv("NF_SP_GENERIC")) {
@@ -128,6 +142,8 @@ bool SpObjects::sp_generic_script_players(std::uint32_t level) {
     case 0x07000014:  // Countdown, first section (played; switches confirmed)
     case 0x07000016:  // Countdown, Omega sector (played and confirmed)
     case 0x0700000a:  // Night Shift, executive floor (played and confirmed)
+    case 0x0700000b:  // Night Shift, rooftop (played and confirmed)
+    case 0x07000009:  // Night Shift, first section (played and confirmed)
         return true;
     default:
         return false;
@@ -229,6 +245,15 @@ void SpObjects::build() {
                 t.momentary = true;
                 transient_channels_[t.out_channel] = true;
             }
+            // Trigger_Calc (0x1b1900) clears the output of every type-2 trigger each update before
+            // Trigger_Update ORs the touches back in, so a Touch trigger (class 235) is on only while
+            // something is inside it; TouchOnce (class 234) is the latch. The port latched both. This
+            // is switched on per map, like the script-player path, so each can be replayed.
+            if (cls == 235 && t.type == 2 && touch_triggers_momentary(level_id_) && t.out_channel != 0 &&
+                t.out_channel < 256) {
+                t.momentary = true;
+                transient_channels_[t.out_channel] = true;
+            }
             if (level_id_ == 0x0700000b && t.out_channel == 53 && (t.touch_mask & 4))
                 t.gate_channel = 79;
             if (phoenix_office && t.out_channel == 73 && (t.touch_mask & 4))
@@ -323,26 +348,32 @@ void SpObjects::build() {
             }
             break;
         }
-        case 226: {  // SS_Create: mode = p0, touch mask = p2, value channel = p3
-            if (uparam(s, 0) == 0x40 && uparam(s, 3) != 0 && (uparam(s, 2) & 0x1a) == 0) {
+        case 226: {  // SS_Create (0x1a9c58): mode = p0, one play only = p1, operate mask = p2, value channel = p3
+            // SS_Update (0x1a9948): mode 1 plays the object's own key path from the start, mode 8
+            // loops it, mode 64 waits until it is operated and then plays. It is operated by a
+            // touch from a class in the mask (2 bullet, 8 player, 16 drone) or by the value channel
+            // being on; Action (mask 4, SS_Activate 0x1a9ea8) starts it and turns the channel on.
+            // Ported here: mode 64 on its channel, mode 64 on Action, and mode 1. Not ported: mode 8,
+            // operation by touch (every placed one that uses it is shot, mask 2), p1 = 0 (replay)
+            // and the stop time in p5. Those objects stay still.
+            const auto mode = uparam(s, 0);
+            const auto mask = uparam(s, 2);
+            const bool by_channel = mode == 0x40 && uparam(s, 3) != 0;
+            const bool by_action = mode == 0x40 && (mask & 4) != 0;
+            if ((by_channel || by_action || mode == 1) && (mask & 0x1a) == 0) {
                 DoorObject motion;
                 motion.placement = i;
                 motion.signal_driven = true;
-                motion.action_opens = (uparam(s, 2) & 4) != 0;  // SS_Activate
+                motion.action_opens = (mask & 4) != 0;  // SS_Activate
                 motion.open_signal = uparam16(s, 3);
                 motion.open_sound = uparam16(s, 4);
                 motion.spline = uparam(s, 6) != 0;
+                motion.opening = mode == 1;  // plays from the first update
                 doors_.push_back(motion);
-                break;
             }
-            TriggerObject t;
-            t.placement = i;
-            t.type = 2;  // touch-driven (SS_Operate: touch bits & mask, or value channel)
-            t.out_channel = uparam(s, 0);
-            t.extra = uparam16(s, 1);  // class mask [INFERENCE: players always pass]
-            t.value = uparam(s, 3);
-            t.rate = float(uparam(s, 4));  // sound id (reuses the spline-rate slot: SS never roves)
-            triggers_.push_back(t);
+            // The object never writes to a channel numbered by its mode. An earlier reading made
+            // every other one a touch trigger on channel p0, which on 0700000b was channel 64, the
+            // one the parachute exit waits for.
             break;
         }
         case 32: {  // Break_Create (0x12c230): p0 type (2 = glass), p1 hit points, p2 collision filter
@@ -648,7 +679,8 @@ void SpObjects::build() {
                 sp.hit_filter = std::uint16_t(uparam(s, 8) & 0xff);
                 sp.enable_channel = uparam16(s, 9);
                 sp.translation_scale = scale != 0 ? float(scale) * 0.01f : 1.0f;
-                sp.garage_lift = sp.auto_play = sp.preload = sp.repeat = sp.latch_on_action = false;
+                // garage_lift stays set: it only tells the Action picker to measure to the lift's buttons.
+                sp.auto_play = sp.preload = sp.repeat = sp.latch_on_action = false;
                 sp.state = sp.modes[0] == 1 ? 7 : sp.flags == 0 ? 6 : 0;
                 // Any other non-zero mode loads at creation; update_script_player does that from state 8.
                 if (sp.modes[0] != 1 && sp.modes[0] != 0) sp.state = 8;
@@ -733,7 +765,7 @@ void SpObjects::build() {
     }
     // These outputs are driven by the object circuit. The drone-side channel
     // mirror must not latch a previous frame's trip or camera signal back on.
-    if (!laser_trips_.empty() || level_id_ == 0x07000014) {
+    if (!laser_trips_.empty() || level_id_ == 0x07000014 || touch_triggers_momentary(level_id_)) {
         for (const Sensor& sensor : sensors_)
             if (sensor.alarm_channel < 256) transient_channels_[sensor.alarm_channel] = true;
         for (const TriggerObject& mux : multiplex_) {
@@ -1123,7 +1155,14 @@ bool SpObjects::use_door(DoorObject& d, const Vec3& from) {
     if (d.drone_only) return false;
     if (d.signal_driven) {
         if (!d.action_opens || d.opening) return false;
-        channels_.set(d.open_signal, true);
+        if (d.open_signal != 0) {
+            channels_.set(d.open_signal, true);
+        } else {
+            // SS_Activate with no value channel: the mode goes to 1 and nothing else is told.
+            d.opening = true;
+            if (d.open_sound != 0 && d.open_sound != 0xffff)
+                sounds_.push_back({d.open_sound, placement_pos(d.placement), true});
+        }
         return true;
     }
     if (d.player_blocked) return false;
@@ -1392,6 +1431,10 @@ bool SpObjects::activate_at(const Vec3& center, float radius, std::optional<Vec3
             continue;
         if (trigger.type == 1) trigger.once_fired = true;
         channels_.set(int(trigger.out_channel), true);
+        // Trigger_Activate (0x1b2318) writes the channel and Trigger_Calc clears it on its next pass,
+        // so everything updated in between sees it once. The port's clear comes first in its update;
+        // this carries the press over it.
+        trigger.activated = true;
         // The duplicated lift control volumes in the security room share one terminal.
         if (level_id_ == 0x07000012 && (trigger.out_channel == 73 || trigger.out_channel == 89)) {
             channels_.set(73, true);
@@ -1444,7 +1487,8 @@ bool SpObjects::activate_at(const Vec3& center, float radius, std::optional<Vec3
         // SP_Activate hands Action on a switch's player to Switch_Activate; the switch loop below does that.
         if (script.switch_owned) continue;
         if (script.garage_lift) {
-            if (!script.staged || !script.staged->staged()) continue;
+            // Old path: only a staged lift takes Action. Generic path: only a lift standing at a hold.
+            if (!script.staged || !(script.generic ? script.staged->paused() : script.staged->staged())) continue;
             for (const auto& part : script.staged->entities()) {
                 if (part.hash != 0x020006b2 && part.hash != 0x020006b3) continue;
                 const Vec3 button{part.transform[12], part.transform[13], part.transform[14]};
@@ -1901,7 +1945,7 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
                     sounds_.push_back({0x249, center, true});
                 }
             }
-            if (!d.opening && channels_.on(d.open_signal)) {
+            if (!d.opening && d.open_signal != 0 && channels_.on(d.open_signal)) {
                 d.opening = true;
                 if (d.open_sound != 0 && d.open_sound != 0xffff) sounds_.push_back({d.open_sound, center, true});
             }
@@ -2089,6 +2133,7 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
                 });
             }
         }
+        if (std::exchange(t.activated, false) && t.momentary) touch = true;
         const bool was = t.touched;
         t.touched = touch;
         switch (t.type) {

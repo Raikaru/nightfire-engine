@@ -602,8 +602,15 @@ void Player::stand_at(const Vec3& position, float new_yaw, const CollisionWorld&
         params_.health.damage.mode == GameMode::SinglePlayer ? pick::kIgnoreMaterials0D0E : 0;
     const bool crouched_start = substate == SubState::Crouch && params_.crouch_body_height > 0;
     if (crouched_start) applied_height_ = stand_height;
-    if (auto floor = world.point_on_floor(probe, 3.0f, {0, -1, 0}, floor_pick))
+    if (auto floor = world.point_on_floor(probe, 3.0f, {0, -1, 0}, floor_pick)) {
         pos[1] = (*floor)[1] + (crouched_start ? stand_height : 1.1f);
+    } else if (auto above = world.point_on_floor({position[0], position[1] + 1.5f, position[2]}, 1.5f, {0, -1, 0},
+                                                 floor_pick)) {
+        // Nothing under the marker: 0700000b's start marker sits 0.7 below the terrace it belongs to,
+        // and Bond dropped through onto the fall volume beneath. [INFERENCE: how the original gets
+        // him onto that floor was not read; this looks for one up to 1.5 above the marker.]
+        pos[1] = (*above)[1] + (crouched_start ? stand_height : 1.1f);
+    }
     settled_pos = prev_pos_ = pos;
     water.room = rooms ? rooms->find(pos, world) : RoomMap::kNone;   // build_LinkToRoom
     water.room_from = pos;

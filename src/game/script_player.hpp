@@ -122,9 +122,11 @@ public:
         std::array<float, 3> pos{};
         std::array<float, 4> quat{0, 0, 0, 1};
         bool visible = true;
+        std::uint8_t alpha = 255;  // obj+262: key +36 * 255 + 0.5 (`Script_GetInterp`)
         std::uint8_t kind = 0;
         Mat4 transform{};
         std::size_t stream = 0;
+        int parent = -1;  // +37: the stream whose object this one is attached to
         std::array<std::uint32_t, 7> params{};
     };
     std::vector<EntityPose> entities() const;
@@ -156,7 +158,8 @@ private:
     std::array<float, 3> key_pos(std::size_t i) const;
     std::array<float, 4> key_quat(std::size_t i) const;
     float key_time(std::size_t i) const;
-    float key_aux(std::size_t i) const;  // +32 float (fov / aux channel)
+    float key_aux(std::size_t i) const;
+    float key_alpha(std::size_t i) const;  // +32 float (fov / aux channel)
     std::size_t key_count() const;
     void cue_sound(Stream& stream, SoundAction action);
     void animation_sounds(Stream& stream, float frame);
@@ -184,6 +187,7 @@ private:
         int obj_ref = -1;        // +37: entity index other streams address (-1 none)
         std::array<float, 3> epos{};              // interpolated pose (`Script_GetInterp`)
         std::array<float, 4> equat{0, 0, 0, 1};  // (identity = rest pose before first tick)
+        float ealpha = 1.0f;                      // key +36, the object's opacity
         ActorPose actor;
         float last_actor_frame = 0;
         Sprite sprite{};

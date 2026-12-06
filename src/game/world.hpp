@@ -29,6 +29,7 @@ struct SpawnPoint {
     // (substate 8), 3 crouched (substate 4); anything else walks.
     std::uint32_t start_type = 0;
     std::uint16_t entry_channel = 0;
+    bool preferred = false;  // class 36, taken ahead of class 45 markers
 };
 // Single-player markers first, then multiplayer ones, each in map order.
 std::vector<SpawnPoint> find_spawn_points(const Level& level);

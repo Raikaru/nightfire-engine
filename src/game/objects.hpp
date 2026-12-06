@@ -106,6 +106,7 @@ struct TriggerObject {
     std::uint32_t script_hash = 0;  // MoviePlayer script to play
     bool once_fired = false;        // TouchOnce latch
     bool momentary = false;        // clear before sampling all plates on this channel
+    bool activated = false;        // Action reached a momentary trigger since the last update
     bool touched = false;           // touch state last tick (rising edges)
     std::uint32_t value = 0;        // SS value channel (param 3): out |= channels[value]
 };
@@ -252,6 +253,8 @@ public:
     // machine (holds from script event 3 included) instead of the per-level staging in
     // MissionSystem::start_ready_scripts. NF_SP_GENERIC=all|none|<hex level>[,..] overrides the table.
     static bool sp_generic_script_players(std::uint32_t level);
+    // Per-map switch: Touch triggers (class 235) are on only while touched, as in Trigger_Calc.
+    static bool touch_triggers_momentary(std::uint32_t level);
     // One live script entity (`Script_CreateEntity`): model hash + interpolated key pose.
     // Entity hashes name models (`SP_SetPosRot` drives the object); poses are key offsets
     // composed with the placement transform.

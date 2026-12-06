@@ -352,11 +352,33 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
         if (level_id_ == 0x0700000b && (p->id() == 0x06000037 || p->id() == 0x06000035)) continue;
         if (level_id_ == 0x0700004a) continue;  // the lift has a rideable collision mesh
         if (level_id_ == 0x07000016 && p->id() == kShuttleBayLift) continue;  // parented meshes below
-        for (const auto& e : p->entities()) {
+        const auto entities = p->entities();
+        for (const auto& e : entities) {
             SpObjects::ScriptEntity se;
             se.hash = e.hash;
             se.pos = e.pos;
             se.quat = e.quat;
+            // An attached object takes its parent's pose first (`Script_Interp` multiplies by the
+            // matrix of the stream at +37), so the second part of a lift rides with the first.
+            int parent = e.parent;
+            for (std::size_t depth = 0; parent >= 0 && depth < entities.size(); ++depth) {
+                const auto up = std::ranges::find_if(entities, [&](const auto& other) {
+                    return other.stream == std::size_t(parent);
+                });
+                if (up == entities.end()) break;
+                const auto& a = up->quat;
+                const auto b = se.quat;
+                const Vec3 v{se.pos[0], se.pos[1], se.pos[2]};
+                const Vec3 u{a[0], a[1], a[2]};
+                const Vec3 t = cross(u, v) * 2.0f;
+                const Vec3 turned = v + t * a[3] + cross(u, t);
+                se.pos = {up->pos[0] + turned[0], up->pos[1] + turned[1], up->pos[2] + turned[2]};
+                se.quat = {a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+                           a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+                           a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+                           a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]};
+                parent = up->parent;
+            }
             script_ents.push_back(se);
         }
     }
@@ -927,7 +949,10 @@ void MissionSystem::update_script_models(World& world, const WeaponEvents& event
                     }
                 }
             }
-            if (!coupling) script_models_.push_back({ref->chunk, rendered_model, 0, entity.transform});
+            // The key track's opacity (obj+262 in the original). The port has no blended draw for
+            // these, so an object is left out only while it is fully transparent.
+            if (!coupling && entity.alpha != 0)
+                script_models_.push_back({ref->chunk, rendered_model, 0, entity.transform});
             if (level_id_ == kSpaceStation && (entity.hash == 0x020007f9 || entity.hash == 0x0200098b) &&
                 std::ranges::any_of(space_missiles_, [&](const SpaceMissile& missile) {
                     return missile.mechanism && missile.mechanism->time() >= kSpaceCouplingOpen &&
@@ -1115,7 +1140,11 @@ void MissionSystem::update_script_player(SpObjects::ScriptPlayerAnchor& a, World
     case 0: {  // not loaded: a trigger loads and plays
         if (!triggered) break;
         const Player* bond = world.player(0);
-        if (!(bond && bond->alive()) || state_ == State::Failed || state_ == State::Done) {
+        // `Mission_Status` (0x1830d0) must be 0 or 1: once the mission is won or lost nothing new is
+        // loaded. That keeps the rooftop's fall scene from starting after the parachute jump has
+        // already completed the mission.
+        if (!(bond && bond->alive()) || state_ == State::Succeeded || state_ == State::Failed ||
+            state_ == State::Done) {
             a.state = 5;
             break;
         }
@@ -1313,7 +1342,9 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
         // stand: the fall scene keeps its camera and its hold on Bond. [INFERENCE: the original
         // leaves the level on the update after channel 98; nothing was read that runs scripts on.]
         if (channels_.on(kPlayerDeadChannel)) break;
-        const bool garage_lift = level_id_ == 0x07000009 && (p->id() == 0x0600007d || p->id() == 0x0600007e);
+        // On the generic path each lift's own holds (frames 1 and 531) and Action do this.
+        const bool garage_lift = level_id_ == 0x07000009 && (p->id() == 0x0600007d || p->id() == 0x0600007e) &&
+                                 !SpObjects::sp_generic_script_players(level_id_);
         const bool shaft_lift = level_id_ == 0x0700004a && p->id() == 0x06000571;
         // On the generic path the lift's own holds (frames 0 and 548) and channel 80 do this.
         const bool shuttle_lift = level_id_ == 0x07000016 && p->id() == kShuttleBayLift &&

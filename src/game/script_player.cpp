@@ -193,6 +193,13 @@ float CutscenePlayer::key_aux(std::size_t i) const {
     return f;
 }
 
+float CutscenePlayer::key_alpha(std::size_t i) const {
+    std::uint32_t v = load<std::uint32_t>(bin_->keys, i * 48 + 36);
+    float f = 0;
+    std::memcpy(&f, &v, 4);
+    return f;
+}
+
 void CutscenePlayer::interpolate(Stream& s) {
     // `Script_GetInterp`: sample the key track at the stream time (spline or linear blend,
     // slerped rotation, +32 fov). Segment search, weights and blends mirror the originals.
@@ -218,6 +225,7 @@ void CutscenePlayer::interpolate(Stream& s) {
         if (s.has_entity) {
             s.epos = key_pos(begin) * translation_scale_;
             s.equat = key_quat(begin);
+            s.ealpha = key_alpha(begin);
         }
         return;
     }
@@ -227,8 +235,11 @@ void CutscenePlayer::interpolate(Stream& s) {
     const auto q = slerp_acc(qa, qb, seg.f);
     std::array<float, 3> p;
     float fov = 0.7853982f;
+    float alpha = 1.0f;
     if (s.spline) {
         const auto w = spline_weights(seg.f);
+        alpha = key_alpha(std::size_t(seg.i0)) * w[0] + key_alpha(std::size_t(seg.i1)) * w[1] +
+                key_alpha(std::size_t(seg.i2)) * w[2] + key_alpha(std::size_t(seg.i3)) * w[3];
         const auto p0 = key_pos(std::size_t(seg.i0)), p3 = key_pos(std::size_t(seg.i3));
         p = spline_eval3d(p0, pa, pb, p3, seg.f);
         fov = key_aux(std::size_t(seg.i0)) * w[0] + key_aux(std::size_t(seg.i1)) * w[1] +
@@ -237,11 +248,13 @@ void CutscenePlayer::interpolate(Stream& s) {
         const float w0 = 1.0f - seg.f, w1 = seg.f;
         for (int k = 0; k < 3; ++k) p[std::size_t(k)] = pa[std::size_t(k)] * w0 + pb[std::size_t(k)] * w1;
         fov = key_aux(std::size_t(seg.i1)) * w0 + key_aux(std::size_t(seg.i2)) * w1;
+        alpha = key_alpha(std::size_t(seg.i1)) * w0 + key_alpha(std::size_t(seg.i2)) * w1;
     }
     if (s.has_camera) set_camera(p, q, fov);
     if (s.has_entity) {
         s.epos = p * translation_scale_;
         s.equat = q;
+        s.ealpha = alpha;
     }
 }
 
@@ -590,8 +603,11 @@ std::vector<CutscenePlayer::EntityPose> CutscenePlayer::entities() const {
         e.hash = s.entity_hash;
         e.pos = s.epos;
         e.quat = s.equat;
+        e.alpha = std::uint8_t(std::clamp(s.ealpha * 255.0f + 0.5f, 0.0f, 255.0f));
         e.kind = s.entity_kind;
         e.stream = std::size_t(&s - streams_.data());
+        if (s.obj_ref >= 0 && std::size_t(s.obj_ref) < streams_.size() && streams_[std::size_t(s.obj_ref)].has_entity)
+            e.parent = s.obj_ref;
         e.params = s.entity_params;
         e.transform = mul(origin_, entity_transform(std::size_t(&s - streams_.data())));
         out.push_back(e);

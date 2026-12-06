@@ -207,8 +207,21 @@ const Checkpoint kCountdownCheckpoints[] = {
         {{71, 1}, {72, 1}, {74, 1}, {133, 1}, {135, 1}, {136, 1}}},
 };
 
+// Night Shift. On 0700000b channel 75 is the section's entry channel (the objectives wait for it),
+// 76 and 77 are the first two objectives, and 6 feeds 78 ("files") through the map's own OR, which
+// with 76 arms the roof door. Finishing 060004fa sets what that scene sets at its end (87, 89, 117).
+const Checkpoint kNightShiftCheckpoints[] = {
+    {"night-office", "Office floor", "0700000a.bin", std::nullopt, 0, -1, {}},
+    {"night-executive", "Executive floor start", "0700000b.bin", std::nullopt, 0, -1, {{75, 1}}},
+    {"night-roof-door", "Roof door, files retrieved", "0700000b.bin", Vec3{-11.5f, 47.88f, 6.9f}, 0, -1,
+        {{75, 1}, {76, 1}, {77, 1}, {6, 1}}},
+    {"night-roof", "Rooftop after the cutscene", "0700000b.bin", Vec3{-0.42f, 58.14f, 27.08f}, 0, -1,
+        {{75, 1}, {76, 1}, {77, 1}, {6, 1}}, {0x060004fa}},
+};
+
 std::span<const Checkpoint> mission_checkpoints(std::uint32_t mission_base) {
     switch (mission_base) {
+    case 0x07000009: return kNightShiftCheckpoints;
     case 0x07000001: return kDoubleCrossCheckpoints;
     case 0x07000005: return kExchangeCheckpoints;
     case 0x07000011: return kPhoenixFireCheckpoints;
@@ -218,7 +231,7 @@ std::span<const Checkpoint> mission_checkpoints(std::uint32_t mission_base) {
 }
 
 const Checkpoint* find_checkpoint(std::string_view key) {
-    for (const auto base : {0x07000001u, 0x07000005u, 0x07000011u, 0x07000014u}) {
+    for (const auto base : {0x07000001u, 0x07000005u, 0x07000009u, 0x07000011u, 0x07000014u}) {
         for (const auto& checkpoint : mission_checkpoints(base))
             if (checkpoint.key == key) return &checkpoint;
     }
