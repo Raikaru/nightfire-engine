@@ -382,7 +382,13 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
             script_ents.push_back(se);
         }
     }
-    objects_->update_script_entities(script_ents);
+    // A script object is a new copy of its model, posed from the script player alone. Posing the
+    // template placement instead put a second drawn copy and its boxes wherever the template is
+    // parked: in the middle of the rig on 0700001b (which knocked Bond about), and 20 away from the
+    // real outside lift and beside the vent grate on 0700000b.
+    const bool hide_templates = (level_id_ == kSpaceStation || level_id_ == 0x0700000b) &&
+                                SpObjects::sp_generic_script_players(level_id_);
+    objects_->update_script_entities(script_ents, hide_templates);
     update_escape_copter(world, weapon_events, timing);
     update_moving_geometry(world);
     update_script_models(world, weapon_events);
@@ -715,6 +721,11 @@ void MissionSystem::update_space_station(const WeaponEvents& events, FrameTiming
     for (std::size_t index = 0; index < space_missiles_.size(); ++index) {
         auto& missile = space_missiles_[index];
         if (missile.deploy == 0 || missile.state == State::Resolved) continue;
+        if (SpObjects::sp_generic_script_players(level_id_)) {
+            missile.delay -= missile.state == State::Idle && channel(missile.start) ? timing.rec() : 0.0f;
+            update_space_missile(index);
+            continue;
+        }
         const auto& origin = level_.placements()[missile.placement].transform;
         if (missile.state == State::Idle) {
             if (!channel(missile.start)) continue;
@@ -756,13 +767,49 @@ void MissionSystem::update_space_station(const WeaponEvents& events, FrameTiming
     }
 }
 
+void MissionSystem::update_space_missile(std::size_t index) {
+    // SpaceMissile_Update (0x1aa118). State 0 waits for the start channel and then for the delay;
+    // state 1 runs the deploy script until it holds (event 3 on its last frame); state 2 reads the
+    // channel numbered by the bay (1 to 8), which the bay's coupling script turns on at its frame 682
+    // once its three holds have been shot through, and plays the divert script if it is on, the
+    // launch script if not; state 3 runs that to its end and writes the result channel.
+    using State = SpaceMissile::State;
+    auto& missile = space_missiles_[index];
+    const auto& origin = level_.placements()[missile.placement].transform;
+    if (missile.state == State::Idle) {
+        // Create_SpaceMissile (0x1a9ef0) loads the deploy script, plays it and updates it once, and
+        // state 0 never updates it again: the bay and its missile stand at the script's first frame
+        // until the start channel and the delay let it run (tick() leaves an idle bay's script out).
+        if (!missile.flight) missile.flight = play_script(missile.deploy, false, origin, false, 1.0f, true);
+        if ((missile.start != 0 && !channel(missile.start)) || missile.delay >= 0) return;
+        missile.state = State::Deploying;
+        return;
+    }
+    if (missile.state == State::Deploying) {
+        if (missile.flight && !missile.flight->paused()) return;
+        missile.diverted = channel(std::uint16_t(index + 1));
+        if (missile.flight) missile.flight->stop();
+        missile.flight = play_script(missile.diverted ? missile.divert : missile.launch, false, origin);
+        missile.state = State::Resolving;
+        return;
+    }
+    if (missile.flight && missile.flight->time() < missile.flight->duration()) return;
+    missile.state = State::Resolved;
+    if (missile.diverted) {
+        set_channel(missile.disabled_result, 1);
+    } else {
+        set_channel(missile.launch_result, 1);
+        fail_mission(0x0200005a);  // kept from the old path: the port's own fail on a launch
+    }
+}
+
 std::array<std::uint8_t, 10> MissionSystem::space_lamps() const {
     std::array<std::uint8_t, 10> lamps{};
     for (std::size_t index = 0; index < space_missiles_.size(); ++index) {
         const auto& missile = space_missiles_[index];
         if (missile.state == SpaceMissile::State::Deploying) lamps[index] = 1;
         if (missile.state == SpaceMissile::State::Resolving || missile.state == SpaceMissile::State::Resolved)
-            lamps[index] = missile.hits == kSpaceCouplingHits ? 2 : 3;
+            lamps[index] = missile.hits == kSpaceCouplingHits || missile.diverted ? 2 : 3;
     }
     return lamps;
 }
@@ -833,7 +880,10 @@ void MissionSystem::update_script_models(World& world, const WeaponEvents& event
         const bool shuttle_lift = level_id_ == 0x07000016 && script->id() == kShuttleBayLift;
         for (const auto& entity : script->entities()) {
             SpaceMissile* coupling = nullptr;
-            if (level_id_ == kSpaceStation && entity.hash == kSpaceCouplingCollider) {
+            // On the generic path the coupling's hit mesh is an ordinary script solid (still not drawn).
+            const bool hit_mesh = level_id_ == kSpaceStation && entity.hash == kSpaceCouplingCollider &&
+                                  SpObjects::sp_generic_script_players(level_id_);
+            if (level_id_ == kSpaceStation && entity.hash == kSpaceCouplingCollider && !hit_mesh) {
                 auto found = std::ranges::find_if(space_missiles_, [&](const SpaceMissile& m) {
                     return m.mechanism == script.get() && m.state == SpaceMissile::State::Deploying;
                 });
@@ -951,7 +1001,7 @@ void MissionSystem::update_script_models(World& world, const WeaponEvents& event
             }
             // The key track's opacity (obj+262 in the original). The port has no blended draw for
             // these, so an object is left out only while it is fully transparent.
-            if (!coupling && entity.alpha != 0)
+            if (!coupling && !hit_mesh && entity.alpha != 0)
                 script_models_.push_back({ref->chunk, rendered_model, 0, entity.transform});
             if (level_id_ == kSpaceStation && (entity.hash == 0x020007f9 || entity.hash == 0x0200098b) &&
                 std::ranges::any_of(space_missiles_, [&](const SpaceMissile& missile) {
@@ -1075,6 +1125,12 @@ void MissionSystem::update_script_player(SpObjects::ScriptPlayerAnchor& a, World
     // SP_Update (0x1dbda8). State 8 is the port's stand-in for the SP_LoadScript call that
     // SP_CreateScriptPlayer makes itself; state 5 is the removed object.
     if (a.state == 5) return;
+    // The enable channel (+50) is tested before anything else, Script_Update included, so a player
+    // whose channel is off is frozen: its script does not advance and nothing triggers it. The load
+    // SP_CreateScriptPlayer makes for every mode but 1 comes before any of that, and SP_LoadScript
+    // ends with one Script_Update, so such a player stands at its first frame with its objects made:
+    // the missiles on their launchers on 0700001b. Mode 1 loads from SP_Update (state 7), after the
+    // test, and so makes nothing until its channel comes on.
     if (a.state == 8) {
         load_script_player(a);
         // Switch_Create with a starting value of 1: clear the first hold and update until the script
@@ -1337,7 +1393,15 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
         }
     }
     const float frames = timing.mul();  // 60 Hz frames this tick (2.0 at 30 Hz)
+    // Scripts of generic players whose enable channel is off stand still (see update_script_player).
+    std::vector<const CutscenePlayer*> frozen;
+    for (const auto& a : objects_->script_players())
+        if (a.generic && a.state != 5 && a.enable_channel != 0 && !channels_.on(a.enable_channel) && a.info[a.index])
+            frozen.push_back(a.info[a.index]);
+    for (const auto& missile : space_missiles_)
+        if (missile.state == SpaceMissile::State::Idle && missile.flight) frozen.push_back(missile.flight);
     for (auto& p : players_) {
+        if (std::ranges::find(frozen, p.get()) != frozen.end()) continue;
         // Channel 98 hands the game to the end-mission page (see below), so scenes stop where they
         // stand: the fall scene keeps its camera and its hold on Bond. [INFERENCE: the original
         // leaves the level on the update after channel 98; nothing was read that runs scripts on.]
@@ -1372,8 +1436,9 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
         } else if (p->playing()) {
             p->tick(frames);
         }
-        if (auto handoff = p->take_handoff(); handoff && player_disabled_)
+        if (auto handoff = p->take_handoff(); handoff && player_disabled_) {
             player_handoff_ = handoff;
+        }
     }
     // A scene can set the next anchor's channel on its last frame. Start the
     // follow-up before committing a gameplay handoff or releasing the NPCs.

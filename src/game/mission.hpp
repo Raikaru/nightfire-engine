@@ -221,6 +221,7 @@ private:
     void update_vision(World& world, float frames);
     void drop_drone_weapon(drone::Drone& drone);
     void update_escape_copter(World& world, const WeaponEvents& events, FrameTiming timing);
+    void update_space_missile(std::size_t index);  // SpaceMissile_Update (0x1aa118), generic path
     void update_space_station(const WeaponEvents& events, FrameTiming timing);
 
     Level& level_;
@@ -281,6 +282,7 @@ private:
         CutscenePlayer* mechanism = nullptr;
         std::optional<std::size_t> target;
         std::size_t hits = 0;
+        bool diverted = false;  // generic path: the bay's own channel was on when the deploy script held
     };
     std::array<SpaceMissile, 8> space_missiles_{};
     struct SpaceLaserOverload {

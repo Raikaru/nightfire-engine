@@ -601,7 +601,7 @@ switch script (holds at 0 and 6), is in every bin but placed only on `09`, `0a` 
 | `0700000a` | 5 + 9 | 10 | 20 | generic path on; the old path stopped the laser console at frame 31 and kept the Q-Worm players back by rule |
 | `07000012` | 4 | 11 | 5 | generic path on; the old path posed `06000530` and could never start it |
 | `0700000b` | 10 + 1 | 12 + 2 timed | 8 | generic path on; the old path used a "mode 1 waits for its channel" rule and never looped `06000048` |
-| `0700001b` | 74 | 43 + 3 timed | 54 on 37 players | couplings taken out of the list and run by the missile code (`tick_to_hold`, three hits); `06000818`, `060007fd`, `06000928`, `06000a31` staging |
+| `0700001b` | 74 | 43 + 3 timed | 54 on 37 players | generic path on, couplings and missiles included; the old path ran the couplings from the missile code and staged `06000818`, `060007fd`, `06000928`, `06000a31` |
 
 ### First map: `07000002`
 
@@ -1273,9 +1273,110 @@ The lift doors at the `0700000a` start (placements 524 and 525, mode 1, five key
 open from the first update and are solid until they do. Checked with a temporary hook (since
 removed) and by all 20 mission maps giving the same idle movement trace as before. Not seen in play.
 
+### Last map: `0700001b` (played once; second round of fixes not yet played)
+
+All 74 placed script players are on the generic path, the eight couplings included, and the missiles
+follow the original's own routine. With this every mission map is on the generic path. Switched on
+after the user described the old path's state on this map (missiles invisible until launch, objects
+flying into the player) and said differences were acceptable.
+
+Enable channels. This is the only map that uses param 9. `SP_Update` tests the enable channel (+50)
+before anything else, `Script_Update` included, so a player whose channel is off is frozen. On the
+generic path such a player's script does not tick. `SP_CreateScriptPlayer` loads every mode but 1
+itself, before any channel test, and `SP_LoadScript` ends with one `Script_Update`, so such a player
+stands at its first frame with its objects made; mode 1 loads from `SP_Update` (state 7), after the
+test. The port first deferred both, which was wrong for modes 8 and 64. No other map has a player
+with an enable channel and a mode other than 1.
+
+Missiles. `SpaceMissile_Update` (0x1aa118), class 57 with params 0 deploy script, 1 launch script,
+2 divert script, 3 delay in seconds, 4 bay number, 5 launch result channel, 6 disabled result
+channel, 7 start channel:
+
+- `Create_SpaceMissile` (0x1a9ef0) loads the deploy script, plays it and updates it once. The
+  placement itself has no model: the bay, its hatch and the missile `020007e5` are objects of the
+  deploy script, opaque from its first key, so this is what puts the missiles on their launchers
+  from the start. (It also loads the scripts of params 8 to 11, updated in states 1 to 3; not ported.)
+- State 0 waits for the start channel (19 = 193 and 194, a placed AND) and then for the delay, and
+  does not update the deploy script.
+- State 1 runs the deploy script until it holds. `0600092a` (3300 frames) turns channel 181 on at
+  frame 10, which enables the bay's waiting-missile loop (`06000a2b`/`2c`/`2d`); channel 31 at frame
+  359, which enables the bay's coupling and its exposure loop (`0600090x`); channel 171 at 3240; and
+  holds at 3299.
+- State 2 reads the channel numbered by the bay (1 to 8). On: the divert script. Off: the launch
+  script.
+- State 3 runs that script out and writes the result channel.
+
+A coupling (`060007e2` to `060007ea`, mode 1, damage 20, enable 31 to 38) plays to frame 650 and
+holds; 20 points of bullet damage on its objects release each of its holds at 650, 665 and 680; at
+682 it turns the bay's channel on. So the port's own hit counting, the weapon test (50 or 51 only)
+and `tick_to_hold` are not used on this path; `MissionSystem::update_space_missile` is the new
+routine. Kept from the old path: `fail_mission` on a launch, and not drawing the coupling's hit mesh
+`02000a41`.
+
+Timing against the old path: the opening scene `0600085c` turns channel 190 on at frame 790 and 191
+at 1999, and `060009a4` and `06000928` wait for 191. The old path started `060009a4` at once, so
+channels 24, 28 and 115 came on at update 1200, during the opening; now they come on at 3199. The
+sixteen `06000832` (mode 1, damage 20, hold at 0) now wait to be shot instead of all playing at the
+start.
+
+Checked headlessly with channels 193 and 194 preset, 5200 updates. Left alone, bay five (delay 0)
+deploys at update 1, turns 185 on at 10 and 35 on at 359, its coupling runs to 650 and holds, the
+deploy script holds at 1800, the launch script plays and channel 199 and "Mission Fail" follow at
+3000. With a temporary hook (since removed) feeding the held coupling 20 damage every 20 updates, it
+steps through 650, 665 and 680, turns channel 5 on at update 1061, and the missile takes the divert
+script and turns channel 25 on at 3510. 9000 updates idle run without a crash or a fail. The other 19
+mission maps give unchanged movement traces.
+
+After the user's first replay (missiles still appeared only at launch, objects still hit Bond; the
+three-stage couplings worked), two causes were found and fixed:
+
+- The deploy scripts were only loaded when a bay started (see `Create_SpaceMissile` above).
+  `update_space_missile` now loads each at the first update and `tick()` leaves an idle bay's script
+  out.
+- `SpObjects::update_script_entities` is the old box layer: for every script object whose model is
+  also a map placement it poses that placement at placement transform x key pose, draws it there and
+  adds bounding boxes of its collision leaves as movers. On this map those placements are templates
+  parked at the origin (and at -0.4, -26.3, 0), while the key poses are relative to each script
+  player, so the layer drew a second copy of every scripted object in the middle of the rig and put
+  its boxes there, the passing shuttle's thirty included. That is what knocked Bond about, and it
+  also caused the 3.3 drop at update 1999 noted before. On this map's generic path the call is now
+  `hide_only`: the templates are hidden and nothing is posed; each script object is already drawn and
+  collided with its real mesh by `update_script_models`. The other maps still use the layer.
+  `Script_CreateEntity` (0x1d8968) confirms the rule: it makes a new object
+  (`control_create_object`), gives it the model by hash (`hashtable_set_object_to_entity_gfx`, which
+  only calls `Control_SetGList`) and never reads the template's position; `Script_Interp` poses it
+  from the script. So the layer is wrong wherever a template is parked away from the origin. The
+  switch is `hide_templates` and applies to placements flagged 0x2000 without 0x8000.
+- Same fix on `0700000b` (user's question about the extra lift and vent grates). The layer drew the
+  outside lift (`02000367` and its attached `02000421`, template at 14.4, 0, 15.3; the mesh itself
+  sits at local z 23 to 27) about 20 from the real car, a second vent grate `020006d9` 0.6 from the
+  real one (template 250) and one at the map origin (template 248), and `02000a8b` 10 below its
+  script copy. With the layer off for templates a player put on the car top by a temporary hook
+  (removed) is carried from y 16 to 53. Not seen in a picture. Still doubled the same way, not
+  changed: `0700000a` (`020005e1`/`e0` 1.2 apart, `02000750` 4 apart) and `07000009`
+  (`020005ea`/`ed` 2.5 apart).
+
+What the "debris" was on the old path: the sixteen `06000832` objects are the solar panels under the
+start point (6.4 by 7, drifting 45 away along their normal over 595 frames); the old path played all
+sixteen at the start. `060007fc` flies the shuttle `02000823` (41 by 23 by 59) in a straight line
+over the rig, its mesh no lower than y 29 above the start point at update 2160 and y 4 at 2400 near
+x 52 to 99, z -75 to -22. That pass is in the data and is left as it is.
+
+Checked headlessly after these: all eight deploy scripts load at the first update; 9000 updates idle
+with channels 193 and 194 preset give no position jump at all (the old path moved the idle player
+15 along z from update 2155; the first generic version dropped him 3.3 at 2000); bay five still
+launches (channel 199 and "Mission Fail" at 3000) and, with the temporary coupling hook (removed),
+still diverts (channel 5 at 1041, 25 at 3510). Smoke test passes. Not seen: the missiles on their
+launchers in a picture (the two frames taken from the app show the start view, which has no bay in
+it).
+
+Not looked at: the guards that do not leave their rooms and the doors that vanish when shut, which
+the user also reported on this map; neither is a script player. The box layer's draw override could
+be related to the doors and was not checked.
+
 ### Proposed order for the rest
 
-1. `0700001b`, the last map: 74 players, couplings run by the missile code.
+1. Replay `0700001b`, then delete the old path's special cases map by map.
 2. Momentary Touch triggers on the other maps, one at a time (`touch_triggers_momentary`).
 3. Class 226 operated by a shot, with replay and the stop time, for the objects listed above.
 

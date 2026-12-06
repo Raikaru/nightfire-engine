@@ -265,7 +265,8 @@ public:
     };
     // Publish movers (+ draw overrides / hides) for script entities whose model hash matches
     // a placement with collision. Called after tick(), before the movers are read.
-    void update_script_entities(const std::vector<ScriptEntity>& ents);
+    // `hide_templates`: a matching placement that is a script template is hidden and not posed.
+    void update_script_entities(const std::vector<ScriptEntity>& ents, bool hide_templates = false);
     struct Rotor {  // `rotor_init` (113): spins for the renderer
         std::size_t placement = 0;
         float angle = 0;

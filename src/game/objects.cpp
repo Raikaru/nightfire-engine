@@ -144,6 +144,7 @@ bool SpObjects::sp_generic_script_players(std::uint32_t level) {
     case 0x0700000a:  // Night Shift, executive floor (played and confirmed)
     case 0x0700000b:  // Night Shift, rooftop (played and confirmed)
     case 0x07000009:  // Night Shift, first section (played and confirmed)
+    case 0x0700001b:  // Equinox, the space station
         return true;
     default:
         return false;
@@ -630,7 +631,9 @@ void SpObjects::build() {
         }
         case 217: {  // SP_CreateScriptPlayer: hash = p0, mode = p2, trigger = p6
             // The missile controller owns the coupling's three staged hit reactions.
-            if (level_id_ == 0x0700001b && uparam(s, 7) == 20 &&
+            // (Old path only. On the generic path a coupling is an ordinary player: enabled by its
+            // bay's exposure channel, three holds each released by 20 points of damage.)
+            if (level_id_ == 0x0700001b && !sp_generic_script_players(level_id_) && uparam(s, 7) == 20 &&
                 uparam(s, 9) >= 31 && uparam(s, 9) <= 38) break;
             ScriptPlayerAnchor sp;
             sp.placement = i;
@@ -978,7 +981,7 @@ void SpObjects::door_pose(DoorObject& d, std::array<float, 16>& out) const {
     out = m;
 }
 
-void SpObjects::update_script_entities(const std::vector<ScriptEntity>& ents) {
+void SpObjects::update_script_entities(const std::vector<ScriptEntity>& ents, bool hide_templates) {
     // Script-driven solids (`SP_SetPosRot`): an entity pose whose model hash matches a
     // placement drives that placement's collision like a mover (`Door_Interp` poses do for
     // doors). Key poses are offsets composed with the placement transform.
@@ -1003,6 +1006,15 @@ void SpObjects::update_script_entities(const std::vector<ScriptEntity>& ents) {
                 }
             if (seen) continue;
             published.push_back(i);
+            // A placement flagged as a script template (0x2000 without 0x8000) is only the source of
+            // the model: Script_CreateEntity (0x1d8968) makes a new object, gives it the model by
+            // hash (Control_SetGList) and poses it from the script alone, never from the template's
+            // own position. The script draws and collides that copy where it plays
+            // (MissionSystem::update_script_models), so nothing is posed here.
+            if (hide_templates && (map->statics[p.instance].flags & 0xa000) == 0x2000) {
+                hides_.push_back(i);
+                continue;
+            }
             // Model-space solid leaves, parsed once (BVH leaves with non-pass-through
             // tris; `Collide_Filter` skips 0xC0 material the same way).
             auto sit = script_solids_.find(i);
