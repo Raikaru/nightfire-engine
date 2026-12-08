@@ -14,7 +14,8 @@
   - Fixed (2026-12-08, confirmed in play, with the silencer visible and guards hearing by each sound's own range): changing fire mode now plays the mode's own switch animation (the silencer going on or off, with its sounds), and the silenced PP7 and P2K now sound silenced to the player. The guards already heard a different, quieter effect. See `docs/status.md`, "Fire mode switch".
 - [x] Quitting a mission should return you to the missions menu, not to the start screen.
   - Fixed (2026-12-08, confirmed in play): Quit on the pause menu or the mission-failed page, on foot and driving, now opens the mission list.
-- [ ] Reload sounds for some guns (i.e. the shotgun) not playing
+- [x] Reload sounds for some guns (i.e. the shotgun) not playing
+  - Fixed (2026-12-08, confirmed in play): a player's own weapon handling sounds (reload, clip, shell, chamber) are 3D effects, and with no position given they were played at the map's origin, so they faded with distance from it; the shell sound is low priority and was dropped first. They now play at the player. See `docs/status.md`.
 
 ## The Exchange
 - [ ] Lighting of the truck at the beginning of the mission still looks wrong
@@ -25,8 +26,8 @@
   - Fixed (2026-12-08, confirmed in play): the original sends the sneaking music event on every update Bond is on a wire or shuffling along a ledge; the port never sent it. Now it does, for both.
 
 ## Double Cross
-- [ ] For cutscenes, enemies do not have any guns in their hands
-  - A fix landed in commit `b356796` (NPCs hold their guns during scripted scenes). Not marked done: no replay of this mission's cutscenes has confirmed it.
+- [x] For cutscenes, enemies do not have any guns in their hands
+  - A fix landed in commit `b356796` (NPCs hold their guns during scripted scenes). Confirmed in play on Double Cross (2026-12-08).
 - [x] Glass break behavior is inconsistent. Some of it just doesn't break (but you can walk through it) and sometimes it just vanishes
   - Fixed: commits `ac61a0b`, `c2c7e98`. Glass and props are solid until broken, break on a hit to their own shape, and leave shards or debris. Played.
 - [x] Some of the models are turned 90 degrees in the second part of the mission (garden area). Notably a bridge that crosses a water way.

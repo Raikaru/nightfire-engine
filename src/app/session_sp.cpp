@@ -657,7 +657,11 @@ struct SpSession::Impl {
             }
             if (e.exclude == 0 || (e.listener >= 0 && e.listener != 0)) continue;
             audio::PlayOptions o;
+            // A player's own weapon sounds come from his weapon's animation script, which plays them
+            // at the gun (AnimProcessScriptCmds 0x1c2104, Sound_Play3D). Many are 3D effects: with no
+            // position they were placed at the map's origin and faded out with distance from it.
             if (e.positional) o.position = e.position;
+            else if (owner) o.position = owner->pos;
             audio->play_sfx(std::uint32_t(e.id), o);
         }
         weapons->events().sounds.clear();

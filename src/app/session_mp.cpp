@@ -314,7 +314,9 @@ struct MpSession::Impl {
         for (const SoundEvent& e : session->weapons().events().sounds) {
             if (e.exclude == 0 || (e.listener >= 0 && e.listener != 0)) continue;
             audio::PlayOptions o;
+            // A player's own weapon sounds play at his gun (see the same loop in session_sp.cpp).
             if (e.positional) o.position = e.position;
+            else if (const Player* owner = e.listener >= 0 ? world->player(e.listener) : nullptr) o.position = owner->pos;
             audio->play_sfx(std::uint32_t(e.id), o);
         }
         session->weapons().events().sounds.clear();

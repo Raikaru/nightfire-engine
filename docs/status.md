@@ -1634,6 +1634,18 @@ wall's end you are standing at lets go). Idle traces on all 21 maps unchanged; s
 Not checked: in play; the second ledge (#299, same channel 113) and the wires, which use the same
 path. Also added: the F7 overlay shows Bond's position, yaw and substate.
 
+### Weapon handling sounds played at the map origin (confirmed in play 2026-12-08)
+
+Reported again with detail: emptying the shotgun, each shell going in is silent while the rack is
+heard. The weapon system does send 477 per shell and 480 at the end (see the next section). Both are
+3D effects (tracking 2, radii 2 to 30), as are most reload and clip sounds. The app passed a
+position only for events flagged positional, and `AudioSystem` puts a sound with none at 0,0,0. So
+these were heard at full volume near the map's origin and faded to nothing 30 away from it, and the
+start test for positional effects (level x priority against voices in use) drops a priority 30
+effect (477) before a priority 40 one (480). `AnimProcessScriptCmds` (0x1c2104) plays these with
+`Sound_Play3D` at the owner's gun. The on-foot and multiplayer loops now give a player's own weapon
+sounds his position. Not checked: by ear. `nfgame` and the driving loop were not looked at.
+
 ### Reload sounds and ledge controls: looked at, not reproduced (2026-12-08)
 
 Reload sounds (`bug-track.md`, "shotgun"): reload sounds are sound commands (op 1) in each weapon's
