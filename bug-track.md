@@ -21,6 +21,11 @@
 - [x] Enemies appear above the ground and drop, most visibly after the second hallway cutscene on Double Cross's first section
   - Fixed (2026-12-08, confirmed in play): an NPC's authored position is its body centre, about 1.1 above the floor; the port took it for the feet and added the body height again. They now appear within 5 cm of where they rest. See `docs/status.md`.
 
+- [x] Rain and wind sound the same indoors as outdoors, and rooms have no reverb
+  - Fixed (2026-12-08, confirmed in play): the app never told the audio which room the listener is in. It now passes the room's reverb amount and enclosed flag, as the original does; enclosed halves outdoor-flagged effects (rain, wind) and the room's reverb comes on.
+- [x] Bullet marks float off the surface
+  - Fixed (2026-12-08, confirmed in play): they were placed 5 cm off the wall; now on it, with a depth offset when drawn.
+
 ## The Exchange
 - [x] Lighting of the truck at the beginning of the mission still looks wrong
   - Closed (2026-12-08) as how the model is: the wood, grille and stripes are textured and the painted panels use plain colour-ramp textures. One known difference left alone: lights are picked with a fixed 3 m radius where the original uses the object's own size. See `docs/status.md`.

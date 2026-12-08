@@ -157,6 +157,12 @@ struct LightZone {
     Vec3 lo, hi;                               // cel bounding box (model box through the placement)
     std::array<std::uint8_t, 3> ambient{}, ambient_off{};
     std::uint8_t channel = 0;
+    // parseentity_fixup_entity (0x1d0390): param 3 sets cel flag 0x10000000 (enclosed), and a room
+    // (class 0xC047) keeps param 9 at cel+152, its reverb amount. A water area (0xC023) has the
+    // underwater marker there instead.
+    bool enclosed = false;
+    bool water = false;
+    std::int16_t reverb = 0;
     std::size_t chunk = SIZE_MAX, instance = SIZE_MAX;
 };
 

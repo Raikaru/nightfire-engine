@@ -679,6 +679,9 @@ CharacterBank::CharacterBank(std::vector<std::uint8_t> world_bin, std::vector<st
             if (z.ambient == std::array<std::uint8_t, 3>{0, 0, 0}) z.ambient = {60, 60, 60};   // parseentity_fixup_entity default
             z.ambient_off = {byte(6), byte(7), byte(8)};
             z.channel = st.object_class() == 0xC047 ? std::uint8_t(st.param(5) & 31) : 0;
+            z.enclosed = st.param(3) != 0;
+            z.water = st.object_class() == 0xC023;
+            z.reverb = z.water ? std::int16_t(0) : std::int16_t(st.param(9) & 0xffff);
             z.chunk = c;
             z.instance = s;
             zones_.push_back(z);

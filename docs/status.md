@@ -1634,6 +1634,28 @@ wall's end you are standing at lets go). Idle traces on all 21 maps unchanged; s
 Not checked: in play; the second ledge (#299, same channel 113) and the wires, which use the same
 path. Also added: the F7 overlay shows Bond's position, yaw and substate.
 
+## Engine improvements, from 2026-12-08
+
+Planned with the user: (1) two parity fixes first, below; (2) sound occlusion: a low-pass and level
+drop for sounds with no clear line to the listener, scaled by rooms apart, as an optional setting;
+(3) per-material bullet impact effects (sparks, splinters, dust), also optional.
+
+### Room environment for audio, and bullet marks on the surface (confirmed in play 2026-12-08)
+
+- `SpSession` called `set_environment(0, false)` except under water, so the audio never had a room.
+  `Sound_UpdateListeners` (0x1dd4b8) takes the listener's cel: `SFXSetEnvironment(cel+152, indoors)`
+  with indoors = cel flag 0x10000000 or a room value of 20 or more. `parseentity_fixup_entity`
+  (0x1d0390) sets that flag from room param 3 and stores param 9 at cel+152 for class 0xC047 (a
+  water area 0xC023 gets the underwater marker). `LightZone` now carries `enclosed`, `water` and
+  `reverb`, and the app passes them. Effect: outdoor-flagged effects are halved indoors (on
+  `07000002` the bank flags 11, including both rain loops 134/135 and the wind loops 41/42), and
+  the reverb return follows the room (kitchen 15, dining room 10, security corridor 80).
+- Bullet decals stood 0.05 off the surface; now 0.003 with `glPolygonOffset(-2, -4)` while drawn.
+
+Checked: builds, smoke test passes, the outdoor flags and room params read as above. Not checked:
+by ear or eye (an `nfgame --shot` after a scripted teleport still shows the start room, so no
+capture of a decal was made). Multiplayer's session was not given the room environment.
+
 ### NPCs appeared a body-height above the floor (confirmed in play 2026-12-08)
 
 Reported on `07000001`: the guards who come in after the second hallway cutscene appear in the air

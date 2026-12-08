@@ -65,7 +65,9 @@ void WeaponEffects::consume(const WeaponEvents& events) {
         }
         const SurfaceEffect& s = table_.surface(i.surface);
         Decal d;
-        d.pos = i.point + i.normal * 0.05f;   // off the wall past depth precision (LEQUAL-tested at draw)
+        // On the surface. A polygon offset at draw keeps it clear of the wall's own depth; the 5 cm it
+        // used to stand off made it visibly float when seen from the side.
+        d.pos = i.point + i.normal * 0.003f;
         d.normal = i.normal;
         d.gfx = s.decal_gfx;
         if (!sprites_ || !sprites_->find(s.decal_gfx)) d.size = 0.14f;   // flat fallback quad is smaller
@@ -544,6 +546,8 @@ void WeaponEffects::draw(const Camera& cam, float aspect, CharacterRenderer& cha
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
     quads_.set_additive(false);
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(-2.0f, -4.0f);
     for (const Decal& d : decals_) {
         Vec3 t = cross(d.normal, std::fabs(d.normal[1]) > 0.9f ? r : Vec3{0, 1, 0});
         t = t * (1.0f / std::max(length(t), 1e-4f));
@@ -553,6 +557,7 @@ void WeaponEffects::draw(const Camera& cam, float aspect, CharacterRenderer& cha
         if (const unsigned tex = upload(d.gfx)) quads_.draw(vp, d.pos, t, b, d.size, d.size, {1, 1, 1, 0.9f * fade}, tex);
         else quads_.draw(vp, d.pos, t, b, d.size, d.size, {0.04f, 0.04f, 0.04f, 0.7f * fade}, quads_.soft_dot());
     }
+    glDisable(GL_POLYGON_OFFSET_FILL);
     for (const Puff& p : puffs_) {
         if (p.additive) continue;
         const float age = p.previous_age + (p.age - p.previous_age) * interpolation;

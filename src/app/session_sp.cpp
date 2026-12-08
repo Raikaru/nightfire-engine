@@ -609,7 +609,16 @@ struct SpSession::Impl {
         }
         audio->set_listener(listener);
         const bool under_water = listener.position[1] < p.water_level();
-        audio->set_environment(under_water ? audio::AudioSystem::kUnderwaterRoom : 0, false);
+        // Sound_UpdateListeners (0x1dd4b8): the listener's cel gives the room value (its reverb
+        // amount) and whether it is enclosed (the cel's flag, or a room value of 20 or more). Enclosed
+        // halves every effect marked as an outdoor one, which is what quietens the rain indoors.
+        int room = 0;
+        bool indoors = false;
+        if (const LightZone* cel = bank->find_cel(listener.position)) {
+            room = cel->reverb;
+            indoors = cel->enclosed || room >= 20;
+        }
+        audio->set_environment(under_water ? audio::AudioSystem::kUnderwaterRoom : room, indoors);
     }
 
     void play_footstep(const Vec3& pos) {
