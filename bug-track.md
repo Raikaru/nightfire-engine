@@ -1,7 +1,8 @@
 # Bugtracker
 
 ## General
-- [ ] Enemy and hostage chatter is inconsistent between missions or even areas of the same mission (i.e. works early in The Exchange but doesn't work at all for Yakuza in missions like Double Cross, Phoenix Fire etc)
+- [x] Enemy and hostage chatter is inconsistent between missions or even areas of the same mission (i.e. works early in The Exchange but doesn't work at all for Yakuza in missions like Double Cross, Phoenix Fire etc)
+  - Fixed (2026-12-08, confirmed in play on Double Cross and Phoenix Fire): the port only let NPCs speak on The Exchange's four maps. The original has no such limit; who speaks is decided by character class, and the level only picks the voice set. Speech now follows the original's talk routines. See `docs/status.md`, "NPC chatter".
 - [ ] Some guns (i.e. the sniper rifle) still look untextured
 - [x] If you lose window focus or you go between a keyboard/loading screen and FPS mission, you have to click your mouse once for the window to recapture focus and this fires the weapon, costing you stealth.
   - Fixed (2026-12-08, confirmed in play): a mouse button that is down when the mouse is captured or the window regains focus is ignored until released, and an on-foot mission captures the mouse itself when it starts or its pause menu closes. See `docs/status.md`.

@@ -52,6 +52,7 @@ constexpr int kCallDefaults = -1;
 struct DroneSpeech {
     std::uint32_t effect = 0;
     std::uint32_t cooldown = 0;       // 60 Hz frames
+    std::uint32_t anim = 0;           // +4: facial anim script; such a line is never played as a plain sound
 };
 
 class SpTables {

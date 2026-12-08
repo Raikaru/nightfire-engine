@@ -1560,6 +1560,45 @@ Not ported: a placed gun also considers NPCs and helicopters as targets (the fla
 were not identified); the smoke and the death emitter; the scramble by weapons 74 and 76 (state 5);
 manning the gun (state 7).
 
+### NPC chatter (confirmed in play 2026-12-08 on Double Cross and Phoenix Fire)
+
+Reported: chatter works early in The Exchange and not at all for the Yakuza on Double Cross,
+Phoenix Fire and others.
+
+Cause: `SpSystem::speak` returned at once unless the level was `07000005` to `08`. Nothing in the
+original does that. Decoded by a subagent from `NDrone2_PatrolTalk` 0x13e988, `AttackTalk` 0x13eac0,
+`HitTalkExtra` 0x13ed38, `PainTalk` 0x13eeb8, `DeathTalk` 0x13eff8, `SeenPlayerTalk` 0x13f1d0,
+`CivilianScaredTalk` 0x13f900, `HeardNoiseTalk` 0x149920 and `NDrone2_SpeechSFX` 0x141b00 (the
+port's existing class 2 attack lines matched the decode, which was the spot check):
+
+- Who speaks is the character class (Drone+0xd8). The level id only picks a voice set or adds a
+  level's own lines; no level turns speech off.
+- `NDrone2_SpeechSFX`: silent for the first 30 ticks, one cooldown per line shared by all NPCs
+  (`Drone_SfxInfo`, 346 rows of 32 bytes: effect, facial script, last tick, cooldown), a line with
+  a facial script is never played as a plain sound, and a talking NPC is only cut off by pain and
+  death lines.
+- Four more routines (injured, run for cover, two under-cover ones) can never be heard: they only
+  run when a multiplayer flag is set, and `SpeechSFX` refuses when it is.
+
+Ported in `SpSystem::speak` / `speak_line`: patrol (class 3, lines 179 to 183), attack (classes 1,
+2, 3, 5 to 7 with their level sets), seen-player (per level), heard-noise (class 1, line 38),
+scared civilians (72, and 159 to 161 on Night Shift and Phoenix Fire), pain with the class 16
+extra lines, death. Fixed on the way: pain lines for classes 7 to 10 and death lines for 8 and 10
+were missing, class 14 had a pain line the original does not have, and class 17's attack lines on
+`07000007` were played although they have facial scripts and so are silent in the original.
+
+Checked in the app with an idle player for 5000 frames: on `07000001` a class 1 guard says lines 51
+and 53 as he attacks; on `07000011` a class 1 guard says 163 and a civilian 159; every one returned
+a live sound handle. Headless `nfgame` has no sound hook, so its runs are unchanged; smoke test
+passes.
+
+Not checked: how any of it sounds. Not ported: facial scripts (so lines that have one stay
+silent); the second voice set on `07000014` to `16` (bit 0 of the word at Drone+0x108; the first
+set is always used); the power station lines on `0700000c/0d` (0x13e770), the sight lines of
+classes 5 and 6 there (0x13f420, 0x13f550) and the class 12 conversation on `07000008`
+(0x13f688), none of which has a caller in the port; heard-noise's test that no NPC had sight on
+the previous update.
+
 ### Quitting a mission goes to the mission list (confirmed in play 2026-12-08)
 
 The pause menu's Quit (and the mission-failed page's) returned `QuitToMenu`, which the front end

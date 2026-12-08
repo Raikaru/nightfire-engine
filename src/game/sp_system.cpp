@@ -107,79 +107,178 @@ void SpSystem::alert_near_spotlight(const Vec3& pos) {
     }
 }
 
-void SpSystem::speak_line(Drone& d, int line) {
+void SpSystem::speak_line(Drone& d, int line, bool interrupt) {
+    // NDrone2_SpeechSFX (0x141b00) and NDrone2_PlaySFX (0x141848): nothing for the first 30 ticks,
+    // each line has one cooldown shared by every NPC, a line with a facial script is never played
+    // as a plain sound, and a talking NPC is only cut off when the caller interrupts.
+    // [Not ported: the facial scripts themselves, so lines that have one stay silent.]
     if (!on_sfx || line <= 0 || line >= kDroneSpeechCount || d.now() < d.seconds(0.5f)) return;
     const auto index = std::size_t(line);
     const DroneSpeech& cue = tables_.speech[index];
-    if (cue.effect == 0 || d.now() < next_speech_[index]) return;
-    int& handle = sx(d).speech_handle;
-    if (handle != 0 && sfx_finished && !sfx_finished(handle)) return;
-    handle = on_sfx(d, int(cue.effect));
-    if (handle != 0) next_speech_[index] = d.now() + d.seconds(float(cue.cooldown) / 60.0f);
+    if (cue.effect == 0 || cue.anim != 0 || d.now() < next_speech_[index]) return;
+    SpExt& x = sx(d);
+    if (!interrupt && talking(d)) return;
+    x.last_sfx_tick = d.now();
+    x.speech_handle = on_sfx(d, int(cue.effect));
+    x.speech_effect = x.speech_handle != 0 ? cue.effect : 0;
+    if (x.speech_handle != 0) next_speech_[index] = d.now() + d.seconds(float(cue.cooldown) / 60.0f);
+}
+
+bool SpSystem::talking(Drone& d) {
+    SpExt& x = sx(d);
+    if (x.speech_handle == 0) return false;
+    if (sfx_finished && !sfx_finished(x.speech_handle)) return true;
+    x.speech_handle = 0;
+    x.speech_effect = 0;
+    return false;
 }
 
 void SpSystem::speak(Drone& d, Speech kind) {
-    if (!on_sfx || config_.level_id < 0x07000005 || config_.level_id > 0x07000008) return;
-    if (!d.alive() && kind != Speech::Death) return;
+    // The NDrone2_*Talk routines (0x13e988 to 0x13f900, 0x149920). None of them has a level that
+    // switches chatter off: the level id only picks a voice set or adds a level's own lines. Who
+    // speaks is decided by the character class (Drone+0xd8).
+    // [Not ported: the second voice set picked by bit 0 of the word at Drone+0x108 on 07000014 to
+    // 16 (the first set is always used); the power station lines (0x13e770), the sight lines of
+    // classes 5 and 6 on 0700000c/0d (0x13f420, 0x13f550) and the class 12 conversation on
+    // 07000008 (0x13f688), which have no caller here.]
+    if (!on_sfx) return;
+    const std::uint32_t level = config_.level_id;
+    const auto in = [&](std::initializer_list<std::uint32_t> levels) {
+        return std::find(levels.begin(), levels.end(), level) != levels.end();
+    };
+    const auto rnd = [&](int n) { return int(drones_.rand_int(n)); };
+    const int cls = d.char_class;
+    const bool countdown = in({0x07000014, 0x07000015, 0x07000016});
+    const bool station = in({0x0700000c, 0x0700000d});
+    const auto same_playing = [&](int line) {
+        return talking(d) && tables_.speech[std::size_t(line)].effect == sx(d).speech_effect;
+    };
     int line = 0;
     switch (kind) {
-    case Speech::Patrol:
-        if (d.char_class != 3 || d.now() < next_patrol_speech_) return;
-        if (drones_.rand_int(2) != 0) {
+    case Speech::Patrol:  // NDrone2_PatrolTalk 0x13e988: one timer for all NPCs
+        if (!d.alive() || talking(d) || d.now() < next_patrol_speech_) return;
+        if (rnd(2) != 0) {
             next_patrol_speech_ = d.now() + d.seconds(5.0f);
             return;
         }
+        if (cls != 3) return;
         next_patrol_speech_ = d.now() + d.seconds(10.0f);
-        line = 0xb3 + int(drones_.rand_int(5));
-        break;
-    case Speech::Attack:
-        if (d.char_class == 3 && !(d.sight_flags & drone::sight::kFirstSighted))
-            line = 0xac + int(drones_.rand_int(7));
-        else if (d.char_class == 2 && drones_.rand_int(3) == 0)
-            line = 0x37 + int(drones_.rand_int(9));
-        else if (d.char_class == 0x11 && config_.level_id == 0x07000007 && drones_.rand_int(3) == 0)
-            line = 0x93 + int(drones_.rand_int(2));
-        break;
-    case Speech::SeenPlayer:
-        if (d.char_class != 0x10 && drones_.rand_int(3) == 0)
-            line = d.char_class == 2 ? 0x49 + int(drones_.rand_int(6)) : 0x21;
-        break;
-    case Speech::HeardNoise:
-        if (d.char_class == 1) line = 0x26;
-        break;
-    case Speech::CivilianScared:
-        if (sx(d).cfg.flag15) line = 0x48;
-        break;
-    case Speech::Pain:
-        switch (d.char_class) {
-        case 1: line = 0x12; break;
-        case 2: line = 0x13; break;
-        case 3: line = 0x11; break;
-        case 0xc: line = 0x1b; break;
-        case 0xe: line = 0x10; break;
-        case 0x10: line = 0x16; break;
-        case 0x12: case 0x13: line = 0x1c; break;
-        case 0x14: line = 0x10; break;
-        default: line = sx(d).cfg.flag15 ? 0x17 : 0x0f; break;
+        speak_line(d, 179 + rnd(5), false);
+        return;
+    case Speech::Attack: {  // NDrone2_AttackTalk 0x13eac0
+        if (!d.alive() || talking(d)) return;
+        int roll = 0;
+        switch (cls) {
+        case 1:
+            if (in({0x0700000b, 0x07000011, 0x07000013})) line = 163 + rnd(8);
+            else {
+                roll = 2;
+                line = 51 + rnd(4);
+            }
+            break;
+        case 2:
+            roll = 3;
+            line = 55 + rnd(9);
+            break;
+        case 3:
+            if (d.sight_flags & drone::sight::kFirstSighted) return;
+            line = 172 + rnd(7);
+            break;
+        case 5:
+        case 6:
+            if (station && d.lost_frames > d.seconds(3.0f) && d.lost_frames < d.seconds(4.0f)) line = 211 + rnd(3);
+            break;
+        case 7:
+            if (countdown) line = 283 + rnd(7);
+            break;
+        case 17:  // lines 147 and 148 have facial scripts, so the original plays nothing here either
+            if (level == 0x07000007) {
+                roll = 3;
+                line = 147 + rnd(2);
+            }
+            break;
+        default:
+            return;
         }
-        break;
-    case Speech::Death:
-        switch (d.char_class) {
+        if (line == 0 || (roll != 0 && rnd(roll) != 0)) return;
+        speak_line(d, line, false);
+        return;
+    }
+    case Speech::SeenPlayer:  // NDrone2_SeenPlayerTalk 0x13f1d0
+        if (!d.alive() || talking(d) || rnd(3) != 0 || cls == 16) return;
+        if (level >= 0x07000005 && level <= 0x07000008) line = cls == 2 ? 73 + rnd(6) : 33;
+        else if (in({0x07000009, 0x0700000a})) line = 195 + rnd(9);
+        else if (in({0x07000012, 0x0700004a})) line = 172 + rnd(7);
+        else if (countdown) {
+            if (rnd(2) == 0) line = 269 + rnd(2);
+            else line = (level == 0x07000014 ? 243 : level == 0x07000015 ? 247 : 251) + rnd(2);
+        }
+        speak_line(d, line, false);
+        return;
+    case Speech::HeardNoise:  // DroneFunc_HeardNoiseTalk 0x149920
+        // [Not ported: it also needs no NPC to have had sight of Bond on the previous update.]
+        if (!d.alive() || talking(d) || cls != 1) return;
+        speak_line(d, 38, false);
+        return;
+    case Speech::CivilianScared:  // NDrone2_CivilianScaredTalk 0x13f900
+        if (!d.alive() || talking(d) || !sx(d).cfg.flag15) return;
+        if (in({0x07000009, 0x0700000a, 0x0700000b, 0x07000011, 0x07000012, 0x07000013, 0x0700004a}))
+            speak_line(d, 159 + rnd(3), false);
+        speak_line(d, 72, false);  // tried as well; it only plays if the line above did not start
+        return;
+    case Speech::Pain:  // NDrone2_PainTalk 0x13eeb8: cuts off whatever the NPC was saying
+        switch (cls) {
+        case 1: line = 18; break;
+        case 2: line = 19; break;
+        case 3: line = 17; break;
+        case 7: line = 20; break;
+        case 8: case 10: line = 24; break;
+        case 9: line = 21; break;
+        case 12: line = 27; break;
+        case 16:
+            // NDrone2_HitTalkExtra 0x13ed38: a longer line instead, unless it spoke in the last
+            // three seconds and a one-in-five roll comes up.
+            if (d.alive() && !talking(d) &&
+                !(d.now() < sx(d).last_sfx_tick + d.seconds(3.0f) && rnd(5) == 0)) {
+                speak_line(d, 236 + rnd(7), false);
+                return;
+            }
+            line = 22;
+            break;
+        case 18: case 19: line = 28; break;
+        case 20: line = 16; break;
+        default: line = sx(d).cfg.flag15 ? 23 : 15; break;
+        }
+        if (same_playing(line)) return;
+        speak_line(d, line, true);
+        return;
+    case Speech::Death:  // NDrone2_DeathTalk 0x13eff8
+        switch (cls) {
         case 1: line = 4; break;
         case 2: line = 5; break;
         case 3: line = 3; break;
-        case 0xc: line = 0xd; break;
-        case 0x10: line = 8; break;
-        case 0x12: case 0x13: line = 0xe; break;
-        case 0x14: line = 2; break;
+        case 8: case 10: line = 10; break;
+        case 12: line = 13; break;
+        case 16: line = 8; break;
+        case 18: case 19: line = 14; break;
+        case 20: line = 2; break;
+        case 5:
+        case 6:
+            line = 1;
+            if (station) {
+                if (same_playing(205) || same_playing(210)) return;
+                line = rnd(2) ? 205 : 210;
+            }
+            break;
         default: line = sx(d).cfg.flag15 ? 9 : 1; break;
         }
-        break;
+        if (same_playing(line)) return;
+        speak_line(d, line, true);
+        return;
     case Speech::Surrender:
     case Speech::Other:
-        break;
+        return;
     }
-    speak_line(d, line);
 }
 
 void SpSystem::set_cover(std::unique_ptr<CoverSystem> c) { cover_ = std::move(c); }

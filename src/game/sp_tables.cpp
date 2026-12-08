@@ -107,7 +107,8 @@ SpTables SpTables::load(const nf::Elf32& elf) {
         const nf::Bytes rows = elf.at(table->value, kDroneSpeechCount * 0x20);
         for (std::size_t i = 0; i < t.speech.size(); ++i) {
             const std::size_t offset = i * 0x20;
-            t.speech[i] = {nf::load<std::uint32_t>(rows, offset), nf::load<std::uint32_t>(rows, offset + 0x0c)};
+            t.speech[i] = {nf::load<std::uint32_t>(rows, offset), nf::load<std::uint32_t>(rows, offset + 0x0c),
+                           nf::load<std::uint32_t>(rows, offset + 4)};
         }
     }
     const auto set_prop = elf.symbol("behaviour_util_setProperty__FiPUiUi");

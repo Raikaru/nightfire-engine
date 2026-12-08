@@ -92,6 +92,8 @@ struct SpExt : drone::DroneExt {
     int door_partner = -1;                 // Drone+0x2bc: door-guard partner drone id, -1 none
     int near_drone = -1;                   // Drone+0x2b8: armed enemy drone found by NDrone2_NearArmedDrone
     int speech_handle = 0;                // Drone+0x4d0: active voice
+    std::uint32_t speech_effect = 0;      // the effect that handle is playing
+    std::uint32_t last_sfx_tick = 0;      // Drone+0x4d4: tick of the last line tried
     int cover_node = -1;                   // claimed cover node index into SpLevel::cover_nodes (-1 none)
     struct AiGoal {                        // AIPoint_tag (Drone+0x6f0): the fixed position goal a state walks to
         bool set = false;                  //   +0x04 valid
@@ -191,7 +193,8 @@ public:
     int attackers_this_frame() const { return attackers_now_; }
     bool combat_music_active() const { return music_active_; }
     void speak(Drone& d, Speech kind);
-    void speak_line(Drone& d, int line);
+    bool talking(Drone& d);  // the TALKING test every talk routine starts with
+    void speak_line(Drone& d, int line, bool interrupt = false);
     std::function<void()> on_combat_music;              // Music_Event(2, 5): the arena/audio hook
     bool alarm_raised = false;            // NPCGlobals+0x1c76 (level 0x7000007 alarm: drones widen their sight)
     // Hooks of the civilian / mission layer (sp_civilian_util.hpp); all optional, null = the effect is not presented.
