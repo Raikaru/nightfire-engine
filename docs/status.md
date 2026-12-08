@@ -1273,7 +1273,7 @@ The lift doors at the `0700000a` start (placements 524 and 525, mode 1, five key
 open from the first update and are solid until they do. Checked with a temporary hook (since
 removed) and by all 20 mission maps giving the same idle movement trace as before. Not seen in play.
 
-### Last map: `0700001b` (played once; second round of fixes not yet played)
+### Last map: `0700001b` (both rounds played and confirmed)
 
 All 74 placed script players are on the generic path, the eight couplings included, and the missiles
 follow the original's own routine. With this every mission map is on the generic path. Switched on
@@ -1375,6 +1375,42 @@ it).
 Not looked at: the guards that do not leave their rooms and the doors that vanish when shut, which
 the user also reported on this map; neither is a script player. The box layer's draw override could
 be related to the doors and was not checked.
+
+### `0700001b`: the guards and their doors (played and confirmed 2026-12-07)
+
+The user's two remaining reports on this map, after the script work was confirmed by replay.
+
+Doors vanishing when shut: not reproduced any more. The two door sets are `06000818` (mode 8, hold at
+frame 0, channels 28 and 24). On the generic path with the template layer off they open at update
+3199, close by 3800 and stay drawn at frame 0 with all eight objects opaque. The old path staged
+them by hand and the layer posed their templates; one of those was the cause. Checked by probe, not
+in a picture.
+
+Guards never leaving their rooms: the astronauts (drone type 29) had no flight in the port. Only
+Drake had hand-written states; the others hovered, then tried to walk a ground route, which fails
+here. Ported from the original:
+
+- `NDrone2_DSTATE_AstronautLaunch` (0x16dd28): flight on, the mission path assigned and flown,
+  then CombatMove; with no path CombatMove at once. The waypoints are flown at a steady 6.9 as was
+  already done for Drake (inference: the port has no flying mission-route follower).
+- `NDrone2_DSTATE_AstronautCombat` (0x174458) and `CombatMove` (0x174550) with
+  `DroneMove_AstronautCombat` (0x154618) and `DroneMove_AstronautAnim` (0x155ea0): face the
+  opponent, fire while he is seen; after a pause of 2 to 7 seconds pick a point 10 to 20 from him in
+  a random direction, accept it only inside an AI box of kind 3, and thrust toward it at 2 for at
+  most five seconds or until within 3.
+- `NDrone2_Move` (0x14eff8) adds the unit direction to the destination times the thrust, not the
+  raw offset. `Drone_CollisionHandler` (0x140968) damps the flight velocity by 0.98 an update while
+  flag 0x40 is set; the port had 0.9, which capped a thrust of 2 at about 0.3 a second.
+- Inferences, marked in the code: the hover and thruster poses count as weapon raised, and the
+  ready-to-fire cone ignores height for them (the port turns an astronaut in yaw only). Without both
+  they never fired.
+
+Not ported: the three conditions under which the original leaves the facing alone, the hit and death
+moves (a knock of 5 and clearing flag 0x40), and Drake, who keeps the port's own states.
+
+Checked headlessly, idle player: the first two astronauts leave the hub at update 3199, fly their
+path and then move around the player at about 1.5 a second, 10 to 20 away; the player goes from 100
+to 54 health by update 6500. The missile test still launches and the smoke test passes.
 
 ### Proposed order for the rest
 

@@ -107,7 +107,10 @@ bool weapon_raised(const Drone& d) {
     const int s = d.anim.cur_state;
     return d.anim.cur_type == 4 || (s >= kAimBackoff && s <= kCrouchCover) || s == kCStand || s == kShoot ||
            s == k180Aim || s == k90AimLeft || s == k90AimRight || s == kzNinjaAimStand || s == kCCrouch ||
-           s == kAbseilHang || s == kAbseilSlide;
+           s == kAbseilHang || s == kAbseilSlide ||
+           // [INFERENCE: the astronauts fire from their hover and thruster poses, which are the only
+           // ones their combat states play, so those poses must carry the bit.]
+           (s >= kAstro_Hover && s <= kAstro_MoveRight);
 }
 
 // ---- targetting / hit chance ----------------------------------------------------------------------------------------
@@ -267,6 +270,10 @@ bool ready2fire(Drone& d) {
     Vec3 to = d.opp_pos - origin;
     // The rope pose aims down toward Bond rather than along the root's horizontal forward vector.
     if (d.anim.cur_state == kAbseilHang || d.anim.cur_state == kAbseilSlide) to[1] = 0.0f;
+    // An astronaut is usually well above or below Bond and the port turns it in yaw only, so the
+    // height would keep it outside the cone for good. [INFERENCE: how the original aims it in pitch
+    // was not read.]
+    if (d.anim.cur_state >= kAstro_Hover && d.anim.cur_state <= kAstro_MoveRight) to[1] = 0.0f;
     const float len = length(to);
     if (len < 1e-4f) return true;
     to = to * (1.0f / len);

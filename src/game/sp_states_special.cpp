@@ -778,29 +778,80 @@ struct DrakeFlight : SlotBase {
     std::size_t next_point = 0;
 };
 
+// DroneMove_AstronautCombat (0x154618), for every astronaut but Drake. The body faces the opponent
+// and fires while it is seen. When the pause after the last pick has run out, a point 10 to 20 from
+// the opponent in a random direction is tried: if it lies in an AI box of kind 3 it becomes the
+// flight destination, the next pause is 2 to 7 seconds and the drone goes to CombatMove. Otherwise,
+// once within 3 of the destination, it goes back to Combat (thrust off; it keeps drifting).
+struct AstronautMove : SlotBase {
+    std::int64_t picked = 0, pause = 0;  // Drone+3288, +3292
+};
+
+void astronaut_combat_move(Drone& d) {
+    if (!d.opponent.valid()) return;
+    // [INFERENCE: the original leaves the facing alone under three conditions on words that were
+    // not identified (+1268 bit 0x08000000, the opponent's +1844 bit 2, +1392 bits 0x380).]
+    const Vec3 to_opponent = d.opp_pos - d.pos;
+    d.mv.dest_angle = std::atan2(to_opponent[0], to_opponent[2]);
+    d.fire_requested = (d.sight_flags & sight::kSeen) != 0 && !d.fire_lock;
+    auto& move = sx(d).slot<AstronautMove>();
+    if (move.picked + move.pause < d.now()) {
+        Vec3 offset{d.sys->frand(2.0f) - 1.0f, d.sys->frand(2.0f) - 1.0f, d.sys->frand(2.0f) - 1.0f};
+        offset = normalised(offset) * (d.sys->frand(10.0f) + 10.0f);
+        const Vec3 point = d.opp_pos + offset;
+        if (!sp_of(d).level().in_volume(point, 3)) return;
+        d.mv.fly = true;
+        d.mv.dest = point;
+        move.picked = d.now();
+        move.pause = d.seconds(2.0f) + std::int64_t(d.sys->rand_int(std::uint32_t(d.seconds(5.0f))));
+        d.set_state(kStAstronautCombatMove);
+    } else if (length(d.mv.dest - d.pos) < 3.0f) {
+        d.set_state(kStAstronautCombat);
+    }
+}
+
+void astronaut_move_anim(Drone& d) {
+    // DroneMove_AstronautAnim (0x155ea0): the thruster pose by where the destination lies off the nose.
+    const Vec3 delta = d.mv.dest - d.pos;
+    const float off = angle_diff(d.yaw, std::atan2(delta[0], delta[2]));
+    const float size = std::fabs(off);
+    anim_call(d, 0, size < 0.7853982f ? kAstro_MoveForward : size > 2.3561945f ? kAstro_MoveBack :
+                    off > 0.0f ? kAstro_MoveLeft : kAstro_MoveRight);
+}
+
 int state_astronaut_launch(Drone& d, const Msg& m) {
-    if (d.skin_hash == kDrakeSpacesuit) {
+    // NDrone2_DSTATE_AstronautLaunch (0x16dd28) is one routine for every astronaut: flight on, the
+    // mission path assigned, thrust 6.9 along it (NDrone2_UpdateMissionRoute), then CombatMove; with
+    // no path, CombatMove at once. [INFERENCE: the port has no flying mission-route follower, so
+    // the waypoints are flown at a steady 6.9 as was already done for Drake.] Drake keeps the
+    // port's own combat state at the end of his path.
+    {
+        const bool drake = d.skin_hash == kDrakeSpacesuit;
         auto& flight = sx(d).slot<DrakeFlight>();
         if (m.id == kMsgEnter) {
             flight = DrakeFlight{};
             d.mv.disabled = true;  // use the flight integrator and skip gravity
+            d.flags |= flag::kAware | flag::kAlertableByDroneSight;
+            if (!drake) sx(d).slot<AstronautMove>() = AstronautMove{};
             if (assign_ai_path(d, pathflag::kMission)) {
                 const auto& route = d.nav->mission_route();
                 const auto& path = d.sys->nav()->paths()[std::size_t(route.path)];
                 for (const auto node : route.nodes) flight.exit_route.push_back(path.nodes[node].pos);
+            } else if (!drake) {
+                d.set_state(kStAstronautCombatMove);
+                return 1;
             }
             anim_call(d, 0, kAstro_MoveForward);
             return 1;
         }
         if (m.id == kMsgTick) {
-            // Follow the authored waypoints in three dimensions. The ordinary
-            // astronaut fallback uses ground navigation and skips elevation.
+            // Follow the authored waypoints in three dimensions.
             if (flight.next_point < flight.exit_route.size() &&
                 length(flight.exit_route[flight.next_point] - d.nav_pos()) < .4f)
                 ++flight.next_point;
             if (flight.next_point == flight.exit_route.size()) {
                 d.fly_velocity = {};
-                d.set_state(kStAstronautCombat);
+                d.set_state(drake ? kStAstronautCombat : kStAstronautCombatMove);
             } else {
                 const Vec3 delta = flight.exit_route[flight.next_point] - d.nav_pos();
                 const float dist = length(delta);
@@ -812,13 +863,6 @@ int state_astronaut_launch(Drone& d, const Msg& m) {
         if (m.id == kMsgNone) return 1;
         return skel_impact(d, m, 0);
     }
-    if (m.id == kMsgNone) return 1;
-    if (m.id == kMsgEnter) {
-        anim_call(d, 0, kAstro_Hover, 0, kStAstronautCombat);
-        return 1;
-    }
-    if (m.id == kMsgTick) return 1;
-    return 1;
 }
 
 int state_astronaut_hit(Drone& d, const Msg& m) {
@@ -845,8 +889,14 @@ int state_astronaut_combat(Drone& d, const Msg& m) {
     case kMsgNone:
         return 1;
     case kMsgEnter:
+        // NDrone2_DSTATE_AstronautCombat (0x174458): thrust and steering off, hover pose.
         anim_call(d, 0, kAstro_Hover);
-        d.flags |= flag::kAware;
+        d.flags |= flag::kAware | flag::kAlertableByDroneSight;
+        if (d.skin_hash != kDrakeSpacesuit) {
+            d.mv.disabled = true;
+            d.mv.fly = false;
+            d.mv.fly_speed = 0.0f;
+        }
         return 1;
     case kMsgTick:
         if (d.skin_hash == kDrakeSpacesuit) {
@@ -866,13 +916,8 @@ int state_astronaut_combat(Drone& d, const Msg& m) {
                 weap::fire_weapon(d);
             return 1;
         }
-        if (!d.opponent.valid()) return 1;
-        set_angle_to_obj(d, d.opponent, 0.0f);
-        if (d.opp_dist > 8.0f) d.set_state(kStAstronautCombatMove);
-        else {
-            d.fire_requested = !d.fire_lock;
-            anim_call(d, 0, kShoot);
-        }
+        if (const auto& notify = d.sys->callbacks().seen_and_attacking; notify && d.fire_requested) notify(d);
+        if (d.opponent.valid()) astronaut_combat_move(d);
         return 1;
     default:
         if (d.skin_hash == kDrakeSpacesuit) return skel_impact(d, m, 0);
@@ -881,20 +926,32 @@ int state_astronaut_combat(Drone& d, const Msg& m) {
 }
 
 int state_astronaut_combat_move(Drone& d, const Msg& m) {
-    if (m.id == kMsgNone) return 1;
-    if (m.id == kMsgEnter) d.flags |= flag::kAware;
-    if (m.id == kMsgEnter || m.id == kMsgTick) {
+    // NDrone2_DSTATE_AstronautCombatMove (0x174550): thrust 2 toward the picked point, for at most
+    // five seconds (timer 1), then Combat.
+    switch (m.id) {
+    case kMsgNone:
+        return 1;
+    case kMsgEnter:
+        d.mv.disabled = true;
+        d.mv.fly_speed = 2.0f;
+        d.flags |= flag::kAware | flag::kAlertableByDroneSight;
+        d.timer1 = {d.now() + d.seconds(5.0f), 0};
+        return 1;
+    case kMsgTick:
+        if (const auto& notify = d.sys->callbacks().seen_and_attacking; notify && d.fire_requested) notify(d);
         if (!d.opponent.valid()) {
             d.set_state(kStAstronautCombat);
             return 1;
         }
-        set_angle_to_obj(d, d.opponent, 0.0f);
-        move_to_object(d, d.opponent, 6.0f);
-        anim_call(d, 0, kAstro_MoveForward);
-        if (d.mv.route_status == RouteStatus::Arrived) d.set_state(kStAstronautCombat);
+        astronaut_combat_move(d);
+        if (d.state() == kStAstronautCombatMove) astronaut_move_anim(d);
         return 1;
+    case kMsgTimer1:
+        d.set_state(kStAstronautCombat);
+        return 1;
+    default:
+        return skel_impact(d, m, kStAstronautHit);
     }
-    return skeleton(d, m);
 }
 
 int state_space_drake(Drone& d, const Msg& m) {

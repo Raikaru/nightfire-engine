@@ -488,7 +488,8 @@ void move_step(Drone& d) {
         d.yaw = wrap_pi(d.yaw + err * k);
     } else if (d.mv.fly) {
         // Scripted flight (abseil / astronaut): accelerate toward the destination, face it.
-        d.fly_velocity += (d.mv.dest - d.pos) * (rec * d.mv.fly_speed);
+        // NDrone2_Move (0x14eff8): the unit direction to the destination times REC_FRAME_RATE * +0x50.
+        d.fly_velocity += normalised(d.mv.dest - d.pos) * (rec * d.mv.fly_speed);
         const float err = angle_diff(d.yaw, d.mv.dest_angle);
         d.yaw = wrap_pi(d.yaw + err * std::min(1.0f, 0.1f * 60.0f / d.rate()));
     }
@@ -575,7 +576,10 @@ void collision_step(Drone& d) {
         // Drone_CollisionHandler flight path: no gravity; the flight / knock velocity moves the body.
         d.fall_velocity = {};
         d.pos = d.pos + d.fly_velocity * timing.rec();
-        if (d.flags & 0x40) d.fly_velocity = d.fly_velocity * 0.9f;
+        // Drone_CollisionHandler (0x140968): times 0.98 an update while flag 0x40 is set. The port
+        // had 0.9, which held an astronaut's thrust of 2 to about 0.3 a second. Scaled by the frame
+        // multiplier so a 30 Hz update damps as two 60 Hz ones would.
+        if (d.flags & 0x40) d.fly_velocity = d.fly_velocity * std::pow(0.98f, timing.FRAME_RATE_MUL);
     }
 
     // NDrone2_Collision applies the AI-boundary push before Collide_Update builds the capsule hit list.
