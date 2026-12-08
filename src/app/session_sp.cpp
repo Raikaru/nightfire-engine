@@ -1320,7 +1320,7 @@ struct SpSession::Impl {
             SpDebugOverlay::draw_marker_legend(ui, text, user_config.sp_debug_collision);
         }
         if (user_config.sp_debug_mission)
-            SpDebugOverlay::draw_mission(ui, text, ctx.assets.strings, level_id, mission_sys);
+            SpDebugOverlay::draw_mission(ui, text, ctx.assets.strings, level_id, mission_sys, world->player(0));
         ui.end();
         glDisable(GL_BLEND);
         glEnable(GL_DEPTH_TEST);

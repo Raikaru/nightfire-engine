@@ -1560,6 +1560,47 @@ Not ported: a placed gun also considers NPCs and helicopters as targets (the fla
 were not identified); the smoke and the death emitter; the scramble by weapons 74 and 76 (state 5);
 manning the gun (state 7).
 
+### Ledge blocker stays solid while hugging the wall (confirmed in play at both ledges, 2026-12-08)
+
+Reported on `07000005` at the window ledge ('Wall Hug Window', #35): after pressing Action to hug
+the wall at its +z end (Bond at -34.4, 37.0, -26.2, read off the new F7 line), one direction plays
+the shuffle with no progress and the other drops him out of the mode.
+
+Cause: #325 'WallHug_Blocker2_Windows' is a class 0x3b object hidden by channel 113, the ledge's own
+channel (its p3). `Player_Creep` stores 1 in that channel every update and 0 on letting go. The port
+wrote it into `ObjectWorld`'s copy only, and `MissionSystem` copies its own table over that copy
+every update, so the mission never saw it and the blocker stayed in the collision set. Bond's
+capsule hit it (material 64, normal +z) and was pushed 0.12 back each update, more than a shuffle
+step moves him. In the middle of the ledge the push was sideways and went unnoticed.
+
+Fix: `ObjectWorld::write_channel` records the player's writes (ledges and wires) and
+`MissionSystem::tick` takes them into its table and the NPC side's copy, whose set bits are
+otherwise re-imported as sticky.
+
+Checked with a temporary hook (removed) that mounted the ledge at that spot: with the stick one
+way Bond now shuffles the 10 units to the far end, steps off there and channel 113 goes back to 0;
+the other way he steps off at once at the near end, as `Player_Creep` has it (pushing away from the
+wall's end you are standing at lets go). Idle traces on all 21 maps unchanged; smoke test passes.
+
+Not checked: in play; the second ledge (#299, same channel 113) and the wires, which use the same
+path. Also added: the F7 overlay shows Bond's position, yaw and substate.
+
+### Reload sounds and ledge controls: looked at, not reproduced (2026-12-08)
+
+Reload sounds (`bug-track.md`, "shotgun"): reload sounds are sound commands (op 1) in each weapon's
+reload scripts, fired by `WeaponSystem::advance_anim`. Headless on `07000012` with a scripted
+shotgun emptied of its eight shells: sound 477 fires for each shell loaded and 480 at the end, and
+the app's audio returns live handles for 477, 478 and 480 on that level. Each level's bank only
+holds the scripts and effects of the weapons placed on it (477 is in the banks of Double Cross,
+Phoenix Fire and multiplayer only). So nothing wrong was found; which level and gun it happens on
+is needed. The scripted `reload` button press did not start a reload in `nfgame`, for the PP7
+either; only the automatic reload on an empty clip was exercised.
+
+Ledge shuffle (`bug-track.md`, The Exchange): `Player::creep_update` was compared with
+`Player_Creep` (0x1969d0) branch by branch: the strafe action, 0.5 dead zone, end-of-wall dismount,
+no reversing until the shuffle stops, the six scripts and the 1.5 speed all match. What is wrong
+in play has to be described before anything can be changed.
+
 ### Tightrope and ledge music (confirmed in play 2026-12-08)
 
 `Player_Wire` (0x197658) and `Player_Creep` (0x1969d0) each call `Music_Event(13, 1)` at the top of

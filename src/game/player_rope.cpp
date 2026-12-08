@@ -157,7 +157,7 @@ void Player::update_grapple(const ActionInput& input, const CollisionWorld& worl
 // ---- Player: wire and zip line ---------------------------------------------------------------------------------
 
 void Player::wire_channel(bool on) {
-    if (object_world_ && rope_.wire && rope_.wire->channel != 0) object_world_->set_channel(rope_.wire->channel, on);
+    if (object_world_ && rope_.wire && rope_.wire->channel != 0) object_world_->write_channel(rope_.wire->channel, on);
 }
 
 void Player::release_rope(std::uint8_t lockout) {

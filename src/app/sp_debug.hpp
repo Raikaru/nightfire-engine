@@ -10,6 +10,7 @@
 
 namespace nf {
 class MissionSystem;
+class Player;
 class StringTable;
 namespace drone { class DroneSystem; }
 namespace ui { class Renderer; class TextRenderer; }
@@ -51,7 +52,7 @@ public:
     void draw_marker_labels(ui::Renderer& ui, ui::TextRenderer& text);
     static void draw_marker_legend(ui::Renderer& ui, ui::TextRenderer& text, bool below_collision_legend);
     static void draw_mission(ui::Renderer& ui, ui::TextRenderer& text, const StringTable& strings,
-                             std::uint32_t level, const MissionSystem* mission);
+                             std::uint32_t level, const MissionSystem* mission, const Player* player = nullptr);
     static void draw_collision_legend(ui::Renderer& ui, ui::TextRenderer& text);
 
 private:

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "game/collision_world.hpp"
@@ -62,6 +63,14 @@ public:
     void set_channel(unsigned id, bool on) {
         if (id < kChannels) switch_channels_[id] = on ? 1 : 0;
     }
+    // A write by the player's own code (Player_Creep and Player_Wire store straight into
+    // switch_channels). It is kept as well, in order, so the mission can take it into its own table,
+    // which is copied back over this one every update.
+    void write_channel(unsigned id, bool on) {
+        set_channel(id, on);
+        if (id < kChannels) player_writes_.emplace_back(id, on);
+    }
+    std::vector<std::pair<unsigned, bool>> take_player_writes() { return std::exchange(player_writes_, {}); }
 
     const std::vector<LadderObject>& ladders() const { return ladders_; }
     const std::vector<CreepWallObject>& creep_walls() const { return creep_walls_; }
@@ -76,6 +85,7 @@ private:
     std::vector<CreepWallObject> creep_walls_;
     std::vector<IconZone> icons_;
     std::array<std::uint8_t, kChannels> switch_channels_{};
+    std::vector<std::pair<unsigned, bool>> player_writes_;
     std::vector<Mover> movers_;
 };
 

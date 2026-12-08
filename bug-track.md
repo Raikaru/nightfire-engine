@@ -16,8 +16,9 @@
 
 ## The Exchange
 - [ ] Lighting of the truck at the beginning of the mission still looks wrong
-- [ ] There's a bypass on the side of the first bridge where a cutscene plays and Bond wall-hugs his way across. Controls are broken for that interaction
-- [ ] Same with the wall hug interaction along the castle side wall
+- [x] There's a bypass on the side of the first bridge where a cutscene plays and Bond wall-hugs his way across. Controls are broken for that interaction
+- [x] Same with the wall hug interaction along the castle side wall
+  - Fixed (2026-12-08, confirmed in play at both ledges): each ledge has an invisible blocker that its own switch channel turns off while Bond hugs the wall. Bond's write to that channel never reached the mission, so the blocker stayed solid and pushed him back at the window end. The write now goes through (same for wires). See `docs/status.md`, "Ledge blocker".
 - [x] The tightrope in that section doesn't play the suspense music 
   - Fixed (2026-12-08, confirmed in play): the original sends the sneaking music event on every update Bond is on a wire or shuffling along a ledge; the port never sent it. Now it does, for both.
 

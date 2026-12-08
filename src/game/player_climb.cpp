@@ -226,7 +226,7 @@ void Player::activate_creep_wall(const ActionInput& input, const CollisionWorld&
 // is within reach lets go.
 void Player::creep_update(const ActionInput& input) {
     const CreepWallObject& wall = *creep_wall_;
-    if (object_world_ && wall.channel() != 0) object_world_->set_channel(wall.channel(), true);
+    if (object_world_ && wall.channel() != 0) object_world_->write_channel(wall.channel(), true);
 
     const CreepLine line = creep_line(wall);
     const Vec3 on_line = closest_point_on_segment(line.a, line.b, pos);
@@ -247,7 +247,7 @@ void Player::creep_update(const ActionInput& input) {
     if ((near_end == 1 && want == 2) || (near_end == 2 && want == 1)) {
         yaw += nearer == 1 ? -kHalfPi : kHalfPi;
         velocity[2] += kCreepDismountStep;
-        if (object_world_ && wall.channel() != 0) object_world_->set_channel(wall.channel(), false);
+        if (object_world_ && wall.channel() != 0) object_world_->write_channel(wall.channel(), false);
         leave_climb(kCreepLockout);
         return;
     }

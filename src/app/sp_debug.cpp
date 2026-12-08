@@ -1,5 +1,7 @@
 #include "app/sp_debug.hpp"
 
+#include "game/player.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
@@ -281,12 +283,18 @@ void SpDebugOverlay::draw_collision_legend(ui::Renderer& ui, ui::TextRenderer& t
 }
 
 void SpDebugOverlay::draw_mission(ui::Renderer& ui, ui::TextRenderer& text, const StringTable& strings,
-                                  std::uint32_t level, const MissionSystem* mission) {
+                                  std::uint32_t level, const MissionSystem* mission, const Player* player) {
     std::vector<std::string> rows;
     char info[96];
     std::snprintf(info, sizeof(info), "Map %08X   %s", level,
                   mission ? state_name(mission->state()) : "No mission state");
     rows.emplace_back(info);
+    if (player) {
+        // Where Bond is and what he is doing, so a report of a stuck spot can be located.
+        std::snprintf(info, sizeof(info), "Bond %.1f, %.1f, %.1f   yaw %.0f   state %d", player->pos[0], player->pos[1],
+                      player->pos[2], player->yaw * 57.29578f, int(player->substate));
+        rows.emplace_back(info);
+    }
     if (mission) {
         if (const auto* scene = mission->skippable_cutscene()) {
             std::snprintf(info, sizeof(info), "Cutscene %08X   %.1f s", scene->id(), scene->time() / 60.0f);

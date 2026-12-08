@@ -1220,6 +1220,12 @@ void MissionSystem::apply_script_locks(World& world) {
 
 void MissionSystem::tick(World& world, FrameTiming timing) {
     ++frame_;
+    // Player_Creep and Player_Wire write their object's channel themselves (1 while Bond is on it,
+    // 0 as he lets go); the blocker that keeps a walking Bond off a ledge reads it.
+    for (const auto& [id, on] : world.objects().take_player_writes()) {
+        channels_.set(int(id), on);
+        if (sp_) sp_->channels.set(int(id), on);  // or the NPC side's copy would bring a cleared one back
+    }
     objects_->update_mounted_gun(world, weapons_, timing, state_ == State::Playing && !player_disabled_);
     stats_.frames++;
     // Import drone-side writes (spawner completion, deaths, mission states) before evaluating.
