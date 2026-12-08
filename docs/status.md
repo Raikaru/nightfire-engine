@@ -1560,6 +1560,17 @@ Not ported: a placed gun also considers NPCs and helicopters as targets (the fla
 were not identified); the smoke and the death emitter; the scramble by weapons 74 and 76 (state 5);
 manning the gun (state 7).
 
+### The click that recaptures the mouse fired the weapon (confirmed in play 2026-12-08)
+
+`LocalPad` read the mouse buttons from `SDL_GetMouseState` as soon as it was captured, so the press
+that captured it was also a fire press. Now a button that is down at capture, or when the window
+regains focus, is ignored until it has been released (`LocalPad::ignore_held_mouse_buttons`); that
+covers every loop that uses `LocalPad`. The on-foot mission loop (`SpSession::run_interactive`) also
+captures the mouse itself when it starts and when its pause menu closes, if the window has focus, so
+no click is needed after a menu or loading screen. Not checked: none of it, a headless run has no
+mouse. The multiplayer and `nfgame` loops still wait for a click to capture; the driving loop has its
+own mouse handling and was not touched.
+
 ### Double Cross garden guards firing before they can see Bond (`07000002`, no longer reproduces)
 
 The user replayed three times on 2026-12-08 and could not reproduce it either. Which earlier change

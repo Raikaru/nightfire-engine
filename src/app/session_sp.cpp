@@ -1613,6 +1613,15 @@ SpResult SpSession::run_interactive() {
     float previous_yaw = initial_player.view_yaw();
     float previous_pitch = initial_player.view_pitch();
     bool running = true, captured = false;
+    // Coming from a menu or a loading screen the window already has the keyboard, so the mouse is
+    // taken at once instead of waiting for a click. LocalPad ignores a button that is down as it is
+    // taken, so neither that click nor the one that brings the window back fires the weapon.
+    const auto capture_if_focused = [&] {
+        if (captured || !(SDL_GetWindowFlags(s.window.sdl()) & SDL_WINDOW_INPUT_FOCUS)) return;
+        captured = SDL_SetWindowRelativeMouseMode(s.window.sdl(), true);
+        s.pad.set_captured(captured);
+    };
+    capture_if_focused();
     double accumulator = 0;
     Uint64 last = SDL_GetTicksNS();
     const double kStep = s.timing.REC_FRAME_RATE;
@@ -1631,6 +1640,7 @@ SpResult SpSession::run_interactive() {
                 s.user_config.sp_debug_markers = !s.user_config.sp_debug_markers;
             else if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_F10)
                 s.debug_kill(false);
+            else if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) s.pad.ignore_held_mouse_buttons();
             else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && !captured) {
                 captured = SDL_SetWindowRelativeMouseMode(s.window.sdl(), true);
                 s.pad.set_captured(captured);
@@ -1642,6 +1652,8 @@ SpResult SpSession::run_interactive() {
                 if (auto r = s.run_menu(std::nullopt)) {
                     done = *r;
                     finished = true;
+                } else {
+                    capture_if_focused();
                 }
                 const Player& resumed_player = *s.world->player(0);
                 previous_eye = resumed_player.shaken_eye();

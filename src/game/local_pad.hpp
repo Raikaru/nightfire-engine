@@ -38,9 +38,13 @@ public:
         }
     }
     void set_captured(bool c) {
+        if (c && !captured_) ignore_held_mouse_buttons();
         captured_ = c;
         if (!c) mouse_dx_ = mouse_dy_ = 0;
     }
+    // The click that captures the mouse or brings the window back is not a game input: any mouse
+    // button down now is ignored until it has been let go.
+    void ignore_held_mouse_buttons() { ignored_buttons_ = ~SDL_MouseButtonFlags(0); }
     void set_mouse_sensitivity(int percent) { mouse_scale_ = std::clamp(percent, 50, 400) / 100.0f; }
     bool has_gamepad() const { return pad_ != nullptr; }
     // The devices of this player (for the prompt glyphs, InputDevices::assign).
@@ -66,7 +70,9 @@ public:
                           k[SDL_SCANCODE_D] || (wire_shimmy && right));
             if (!wire_shimmy) raw.lx = axis(left, right);
             raw.ry = axis(k[SDL_SCANCODE_PAGEUP], k[SDL_SCANCODE_PAGEDOWN]);
-            const SDL_MouseButtonFlags mouse = captured_ ? SDL_GetMouseState(nullptr, nullptr) : 0;
+            const SDL_MouseButtonFlags held = SDL_GetMouseState(nullptr, nullptr);
+            ignored_buttons_ &= held;
+            const SDL_MouseButtonFlags mouse = captured_ ? held & ~ignored_buttons_ : 0;
             raw.buttons |= bindings.keyboard_buttons(InputContext::OnFoot, k, mouse, wheel_);
             wheel_ = 0;
         }
@@ -100,6 +106,7 @@ private:
     bool keyboard_;
     SDL_Gamepad* pad_;
     bool captured_ = false;
+    SDL_MouseButtonFlags ignored_buttons_ = 0;
     float mouse_scale_ = 1.0f;
     float mouse_dx_ = 0, mouse_dy_ = 0;
     int wheel_ = 0;

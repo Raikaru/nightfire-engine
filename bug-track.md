@@ -3,7 +3,8 @@
 ## General
 - [ ] Enemy and hostage chatter is inconsistent between missions or even areas of the same mission (i.e. works early in The Exchange but doesn't work at all for Yakuza in missions like Double Cross, Phoenix Fire etc)
 - [ ] Some guns (i.e. the sniper rifle) still look untextured
-- [ ] If you lose window focus or you go between a keyboard/loading screen and FPS mission, you have to click your mouse once for the window to recapture focus and this fires the weapon, costing you stealth.
+- [x] If you lose window focus or you go between a keyboard/loading screen and FPS mission, you have to click your mouse once for the window to recapture focus and this fires the weapon, costing you stealth.
+  - Fixed (2026-12-08, confirmed in play): a mouse button that is down when the mouse is captured or the window regains focus is ignored until released, and an on-foot mission captures the mouse itself when it starts or its pause menu closes. See `docs/status.md`.
 - [ ] Loading screen: text shadow is the same color as the text
 - [x] Bond's left hand in First Person seems to not be implemented (for reload anims, the watch gadget, etc)
   - Fixed (uncommitted at the time of writing): the left arm was animated correctly but the renderer deliberately hid every arm except the one holding the weapon. Verified with screenshots of the PP7 reload and the watch, then confirmed in play (2026-12-03).
