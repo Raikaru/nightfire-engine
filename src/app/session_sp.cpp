@@ -399,6 +399,14 @@ struct SpSession::Impl {
         drones->set_weapons(weapons);
         weapons->set_drone_system(drones);   // idle-fidget threat gate (any_visible_threat)
         drones->callbacks().player_alive = [this](int slot) { return weapons->alive(slot); };
+        // Logged so a report of a guard seeing Bond where he should not can be traced to a place.
+        drones->callbacks().on_first_seen = [this](drone::Drone& d) {
+            const Player* bond = world->player(0);
+            const Vec3 at = bond ? bond->pos : Vec3{};
+            std::printf("drone %d at %.1f,%.1f,%.1f: first sight of the player at %.1f,%.1f,%.1f (%.1f away, tick %u)\n",
+                        d.id, d.pos[0], d.pos[1], d.pos[2], at[0], at[1], at[2], length(d.pos - at), d.now());
+            std::fflush(stdout);
+        };
         sp::SpConfig spcfg;
         spcfg.level_id = level_id;
         spcfg.difficulty = launch.difficulty;

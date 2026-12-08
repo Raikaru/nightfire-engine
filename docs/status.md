@@ -1560,6 +1560,22 @@ Not ported: a placed gun also considers NPCs and helicopters as targets (the fla
 were not identified); the smoke and the death emitter; the scramble by weapons 74 and 76 (state 5);
 manning the gun (state 7).
 
+### Double Cross garden guards firing before they can see Bond (`07000002`, no longer reproduces)
+
+The user replayed three times on 2026-12-08 and could not reproduce it either. Which earlier change
+fixed it is not known.
+
+
+Headless, with Bond placed at twenty points through the bathhouse entrance and its corridor
+(placements #16 and #17, x -36 to -30, z 3 to 13, y 6.9) for 1500 updates each, and idle at the
+start for 12000: no guard sights him and nothing is fired. Guard sight tests the level collision and
+the moving meshes with the original's flags (`0xa27`), which looked in order. So it needs a state
+the headless run does not reach (guards already alerted, a door open, a particular spot).
+
+Added to the app (not `nfgame`, which already had a shorter line): every first sighting prints
+`drone N at x,y,z: first sight of the player at x,y,z (d away, tick t)` to the terminal. A replay
+of the bug then says which guard, from where, and where Bond was.
+
 ### Ceiling guns on `0700000a/0b` (played and confirmed 2026-12-08)
 
 The same class with p0 = 1 (`update_ceiling_guns` in `mission_security.cpp`), now on the same

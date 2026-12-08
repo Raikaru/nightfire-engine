@@ -24,8 +24,9 @@
   - Fixed: commits `ac61a0b`, `c2c7e98`. Glass and props are solid until broken, break on a hit to their own shape, and leave shards or debris. Played.
 - [x] Some of the models are turned 90 degrees in the second part of the mission (garden area). Notably a bridge that crosses a water way.
   - Fixed: commit `068f0ca`. Placements were rotated from the wrong field of the level data. Confirmed in play on Night Shift and The Exchange; the garden bridge was only checked with screenshots and the guards' path data, not replayed.
-- [ ] A sniper and some enemies in the garden area begin to shoot at you before you ever are visible to them (i.e. while you're still in the bathhouse)
+- [x] A sniper and some enemies in the garden area begin to shoot at you before you ever are visible to them (i.e. while you're still in the bathhouse)
   - Still happens after the rotation fix `068f0ca` (retested 2026-12-03), so the rotated AI visibility volumes were not the cause.
+  - No longer happens (2026-12-08): three replays could not reproduce it, and neither could headless runs from the bathhouse entrance. Which earlier change fixed it is not known. The app now prints each guard's first sighting with both positions to the terminal, for use if it comes back.
 - [ ] Map geometry: hole in the floor near the kitchen (collision still fine, player doesn't fall through)
   - Still present after the rotation fix `068f0ca` (retested 2026-12-03), so it is not a rotated floor piece.
 
