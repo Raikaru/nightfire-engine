@@ -277,6 +277,7 @@ struct SpSession::Impl {
     FrameTiming timing;
     AppConfig& user_config;   // controller style / Y-inversion edited in the pause menu persist here
     audio::AudioSystem* menu_audio;
+    bool occlusion_on = false;  // the audio system has the occlusion query (user_config.sound_occlusion)
     const CutscenePlayer* skip_prompt_scene = nullptr;
     float skip_prompt_time = 0;
     bool previous_action = false, swallow_action = false;
@@ -594,8 +595,41 @@ struct SpSession::Impl {
         return true;
     }
 
+    // How blocked the path of a sound to the listener is, 0 (clear) to 1 (not in the original; see
+    // AudioSystem::set_occlusion_query). Four rays leave the listener: to the source, to a point above
+    // it and to one either side, each stopped short of the source so the thing making the sound
+    // (a door, a machine in a wall) does not block itself. A source in plain sight is clear. Otherwise
+    // a blocked ray counts by how many pieces of the level it crosses, a closed door being one, and
+    // the rays are averaged, so a sound round the edge of a doorway is only partly muffled.
+    float sound_occlusion(const Vec3& from, const Vec3& source) const {
+        const Vec3 d = source - from;
+        const float dist = length(d);
+        if (dist < 1.5f) return 0.0f;
+        const Vec3 dir = d * (1.0f / dist);
+        Vec3 side = cross(Vec3{0, 1, 0}, dir);
+        const float side_len = length(side);
+        side = side_len > 0.01f ? side * (1.0f / side_len) : Vec3{1, 0, 0};
+        const Vec3 targets[] = {source, source + Vec3{0, 1.0f, 0}, source + side * 1.2f, source - side * 1.2f};
+        const CollisionWorld* moving = world->objects().moving_meshes();
+        float total = 0.0f;
+        for (const Vec3& target : targets) {
+            const Vec3 to = target - normalised(target - from) * 0.75f;
+            std::size_t walls = world->collision().ray_hits(from, to, pick::kIgnoreGhost).size();
+            if (moving && moving->ray(from, to, pick::kIgnoreGhost)) ++walls;
+            if (walls == 0 && &target == &targets[0]) return 0.0f;  // in plain sight
+            total += walls == 0 ? 0.0f : walls == 1 ? 0.5f : walls == 2 ? 0.85f : 1.0f;
+        }
+        // Something in the way inside one room (a crate, a parapet, a pillar) only takes the edge off.
+        const int room = world->rooms().find(from, world->collision());
+        const bool same_room = room != RoomMap::kNone && room == world->rooms().find(source, world->collision());
+        return std::min(total / float(std::size(targets)), same_room ? 0.3f : 1.0f);
+    }
+
     void update_listener() {
         const Player& p = *world->player(0);
+        if (std::exchange(occlusion_on, user_config.sound_occlusion) != user_config.sound_occlusion)
+            audio->set_occlusion_query(occlusion_on ? audio::AudioSystem::OcclusionQuery(
+                [this](const Vec3& from, const Vec3& source) { return sound_occlusion(from, source); }) : nullptr);
         audio::Listener listener;
         if (auto camera = mission_sys ? mission_sys->script_camera() : std::nullopt) {
             listener.position = camera->eye;

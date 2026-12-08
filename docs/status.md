@@ -1656,6 +1656,31 @@ Checked: builds, smoke test passes, the outdoor flags and room params read as ab
 by ear or eye (an `nfgame --shot` after a scripted teleport still shows the start room, so no
 capture of a decal was made). Multiplayer's session was not given the room environment.
 
+### Sound occlusion (not in the original; confirmed in play 2026-12-08)
+
+Setting `sound_occlusion` (Settings > Audio > Sound Occlusion, default on; off is the original mix
+bit for bit, checked by rendering one effect both ways with `nfplay --wav`). On-foot missions only.
+
+- `AudioSystem::set_occlusion_query`: with a query set, every Positional/Front effect carries an
+  occlusion 0..1, asked at start and every 4 updates, eased 1/15 per update. It scales the voice
+  gain to `1 - 0.5 m` and sets a two-stage one-pole low-pass per voice whose corner runs from
+  8 kHz to 600 Hz (the bank samples are mostly 11-12 kHz, so a higher start does nothing).
+  Measured on `SFX_CHR_GENERIC_GUARD_DIE`: m = 0.5 is -4.7 dB overall, m = 1 is -17.6 dB.
+- Effects flagged outdoor get m >= 0.75 x how far the indoor halving has eased in, so rain and wind
+  dull as well as halve indoors.
+- A map emitter heard from inside its inner radius is never occluded: on `07000002` the rain (135)
+  and wind (41) are single emitters with radii 87..97, the ambience of the whole courtyard.
+- `SpSession::sound_occlusion` is the query: four rays from the listener (source, 1 above, 1.2 either
+  side), each stopped 0.75 short of the source. Direct ray clear = 0. A blocked ray scores by the
+  number of placements it crosses (`ray_hits` gives one hit per placement; a closed door from
+  `moving_meshes()` adds one): 1 = 0.5 (0.6 was a touch too much by ear), 2 = 0.85, 3+ = 1; the four are averaged. Listener and
+  source in the same room (`RoomMap::find`) caps it at 0.3: at the start of `07000005` the truck
+  below the parapet read 0.66-0.79 before the cap, which is wrong in open air.
+
+Checked: builds, smoke test, the spectra above, values logged at the start of `07000002`/`07000005`.
+Not checked: by ear; the cost of the rays (no stutter seen in 1500-frame runs, not timed); guards
+behind walls in play. Multiplayer and driving sessions do not set the query.
+
 ### NPCs appeared a body-height above the floor (confirmed in play 2026-12-08)
 
 Reported on `07000001`: the guards who come in after the second hallway cutscene appear in the air
