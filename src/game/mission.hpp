@@ -293,19 +293,19 @@ private:
         std::uint16_t wake_channel = 0;
         std::uint16_t stop_channel = 0;
         std::array<std::unique_ptr<CutscenePlayer>, 2> tracks;
-        enum class State { Hidden, Deploying, Scanning, Tracking, Retracting };
+        // GT_Update states 0, 1, 4, 2 and 3.
+        enum class State { Hidden, Deploying, Tracking, Returning, Retracting };
         State state = State::Hidden;
         float pose_frame = 0;
-        float scan_frames = 0;
-        float lost_frames = 0;
-        float shot_cooldown = 0;
+        float timer = 0;       // GUNTURRET+220, seconds
+        float fire_timer = 0;  // +224, seconds
         float muzzle_flash = 0;
-        Vec3 aim{};
+        Vec3 aim{}, home{};
     };
     std::vector<CeilingGun> ceiling_guns_;
     bool ceiling_guns_loaded_ = false;
     struct RoninGun {
-        enum class State { Deploying, Active, Realigning, Folding, Folded, Collected };
+        enum class State { Deploying, Active, Realigning, Folding, Folded, Collected, Dead };
         Mat4 pose{};
         std::optional<std::size_t> authored_placement;
         std::size_t collision_handle = 0;
@@ -315,9 +315,10 @@ private:
         float frames = 0;
         float yaw = 0;
         float pitch = 0;
-        float cooldown = 0;
+        float fire_timer = 0;  // GUNTURRET+224, seconds; only runs while there is a target
         float flash = 0;
-        int shots_left = 200;
+        int shots_left = 200;  // +240
+        float health = 100;    // +204
     };
     std::unique_ptr<RoninVisuals> ronin_visuals_;
     std::vector<RoninGun> ronins_;

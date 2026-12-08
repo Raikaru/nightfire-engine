@@ -19,6 +19,7 @@
 
 ## Double Cross
 - [ ] For cutscenes, enemies do not have any guns in their hands
+  - A fix landed in commit `b356796` (NPCs hold their guns during scripted scenes). Not marked done: no replay of this mission's cutscenes has confirmed it.
 - [x] Glass break behavior is inconsistent. Some of it just doesn't break (but you can walk through it) and sometimes it just vanishes
   - Fixed: commits `ac61a0b`, `c2c7e98`. Glass and props are solid until broken, break on a hit to their own shape, and leave shards or debris. Played.
 - [x] Some of the models are turned 90 degrees in the second part of the mission (garden area). Notably a bridge that crosses a water way.
@@ -29,6 +30,7 @@
   - Still present after the rotation fix `068f0ca` (retested 2026-12-03), so it is not a rotated floor piece.
 
 ## Phoenix Fire
-- [ ] The ronin turrets aim perfectly at you even when you're behind a wall, and the moment you expose yourself they begin to fire. in the real game there is a spin up period for them.
+- [x] The ronin turrets aim perfectly at you even when you're behind a wall, and the moment you expose yourself they begin to fire. in the real game there is a spin up period for them.
+  - Changed (2026-12-08, confirmed in play: aim, walls and shooting one dead): the original's turret code has no spin-up, but its aim eases onto the target and it fires along the barrel as it points, so the first rounds miss. The port now does the same instead of holding fire and then hitting exactly. See `docs/status.md`, "Ronin turrets".
 
 

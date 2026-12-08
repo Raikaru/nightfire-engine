@@ -1514,6 +1514,78 @@ p7, and the end test's extra key of travel (`keys - 1 < int(time)`), which delay
 
 Nothing left on this list.
 
+## Older bug list (`bug-track.md`), from 2026-12-08
+
+### Ronin turrets on `07000012` (played and confirmed 2026-12-08: aim, walls, shooting one dead)
+
+Reported: the turrets aim perfectly at Bond even behind a wall and fire the moment he is exposed; the
+real game has a spin-up.
+
+Read: `GT_Update` (0x180498), `GT_Track` (0x17f9c8), `GT_Create` (0x17ffa0) and the small routines
+after 0x181408, decoded by a subagent and spot-checked at 0x1809dc to 0x180bb0. One object class
+(39, GUNTURRET) is both the Ronin case (p0 = 0; three placed on `07000012`) and the ceiling guns on
+`0700000a/0b` (p0 = 1). The port has two separate hand-written versions, `mission_ronin.cpp` and
+`update_ceiling_guns` in `mission_security.cpp`.
+
+What the original does while active (state 4):
+
+- Target: the nearest candidate within 50 (squared 2500) that is in the front half-space of the
+  case's deploy direction and has a clear line from the muzzle. A gun keeps its current target if it
+  is still first or second on the list.
+- Aim: each update the orientation slerps towards the target by 4 x the frame time. There is no
+  rate cap and no test that the gun is lined up.
+- Fire: a timer runs only while there is a target; past 0.1 s it fires one round along the barrel as
+  it points at that moment, sound 266. There is no spin-up, warm-up or second sight test. The timer is
+  not cleared when the target is lost.
+- With no target the gun stays as it points.
+- 200 rounds and 100 health. Out of either, it goes to state 6 for good: smoke for ten seconds, and
+  in single player the wreck stays.
+- Action on an active Ronin folds it (states 2 and 3) and it becomes a pickup of weapon 82.
+
+So there is no spin-up as such. What the report describes is most likely the lag: the original starts
+firing at once but the first rounds go where the barrel still points.
+
+The port differed: it turned at a fixed 0.064 rad per update, held fire until within 0.08 rad, then
+fired exactly at the target; after 200 rounds it folded itself up into a pickup; it could not be
+damaged. Changed to the original's: eased aim (yaw and pitch separately, the port's own
+simplification of the slerp), fire along the barrel every 0.1 s while a target exists, state 6 on
+empty or on 100 damage to its case, alert music every update with a target.
+
+Checked with a temporary hook (removed) that stood Bond 6 in front and 2 to the side of gun #654: the
+aim closes on 0.32 rad over about a second, a round goes every 7 updates, the first two miss and
+Bond's health then falls about 2.5 a round. Idle traces on all 21 maps unchanged; smoke test passes.
+
+Not checked: anything in play; a wall between Bond and a gun; shooting a gun to death.
+Not ported: a placed gun also considers NPCs and helicopters as targets (the flags that filter them
+were not identified); the smoke and the death emitter; the scramble by weapons 74 and 76 (state 5);
+manning the gun (state 7).
+
+### Ceiling guns on `0700000a/0b` (played and confirmed 2026-12-08)
+
+The same class with p0 = 1 (`update_ceiling_guns` in `mission_security.cpp`), now on the same
+`GT_Update` states. What changed from the port's own version:
+
+- Coming out (state 0): needs its on channel on (p4, if it has one), its off channel off (p5, if it
+  has one) and a target in sight. The port came out on the channel alone.
+- The three-second sweep after deploying is gone; nothing like it is in the original.
+- Active (state 4): eased aim and a round every 0.1 s along the barrel while Bond is in sight, as
+  for the Ronin; sound 1255. The port held fire until lined up. A target in sight is fired on
+  whatever the channels say.
+- With no target it stays as it points while the on channel is on and the off channel is not;
+  otherwise after 0.5 s it eases home for 1.2 s (state 2) and stows (state 3).
+- Target test: within 50, below the gun (front half-space of the mount's down axis), clear line
+  from the muzzle. The port's test was a fixed height margin.
+
+Kept from the port: the script frames used for the deploy and stow poses (120, 150, 179), and the
+blend of the aim direction standing in for the slerp.
+
+Checked with a temporary hook (removed) that put Bond under gun 0 on `0700000a` with its on channel
+held: hidden, deploying, firing until Bond is dead, then with the channel off half a second's wait,
+1.2 s home and stowed. Idle traces on all 21 maps unchanged; smoke test passes.
+
+Not checked: anything in play. Not ported: its 100 health (the port gives these guns no collision
+to shoot), state 6, and the scramble.
+
 
 ## Suspected live bugs hidden by workarounds (from the audit, not confirmed in play)
 

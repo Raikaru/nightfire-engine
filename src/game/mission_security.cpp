@@ -11,9 +11,6 @@ namespace {
 constexpr float kDeployStart = 120;
 constexpr float kOpenPose = 150;
 constexpr float kRetractedPose = 179;
-constexpr float kScanFrames = 3 * FrameTiming::kReferenceHz;
-constexpr float kLostSightFrames = .5f * FrameTiming::kReferenceHz;
-constexpr float kShotInterval = .1f * FrameTiming::kReferenceHz;
 constexpr float kSightRangeSquared = 2500.0f;
 // GT_Update passes &weapon_data[96] to Bullet_init.
 constexpr int kCeilingGunWeapon = 96;
@@ -82,7 +79,7 @@ void MissionSystem::update_ceiling_guns(World& world, float frames) {
                 player->tick(0);
             }
             if (!gun.tracks[0] || !gun.tracks[1]) continue;
-            gun.aim = normalised(Vec3{p.transform[8], 0, p.transform[10]});
+            gun.aim = gun.home = normalised(Vec3{p.transform[8], 0, p.transform[10]});
             ceiling_guns_.push_back(std::move(gun));
         }
     }
@@ -94,65 +91,78 @@ void MissionSystem::update_ceiling_guns(World& world, float frames) {
         const auto& origin = placements[gun.placement].transform;
         const Vec3 pivot{origin[12], origin[13], origin[14]};
         const Vec3 muzzle_base = pivot - Vec3{0, .12f, 0};
-        const bool armed = state_ == State::Playing && !channels_.on(gun.stop_channel);
-        const bool tripped = armed && channels_.on(gun.wake_channel);
+        // GT_Update (0x180498) and GT_Track (0x17f9c8) for a level turret (mode 1). Its only
+        // target is Bond: within 50, below the gun (the front half-space of the mount's down axis)
+        // and with a clear line from the muzzle.
+        const Vec3 down = normalised(Vec3{-origin[4], -origin[5], -origin[6]});
         const Vec3 target = bond ? bond->eye() : muzzle_base;
         const Vec3 delta = target - muzzle_base;
-        const bool sees_bond = gun.state == GunState::Tracking && armed &&
+        const bool sees_bond = state_ == State::Playing &&
             bond && bond->alive() && bond->enabled() &&
-            dot(delta, delta) < kSightRangeSquared && delta[1] < .25f &&
+            dot(delta, delta) < kSightRangeSquared && dot(normalised(delta), down) >= .01f &&
             world.collision().line_of_sight(muzzle_base, target, pick::kIgnoreGhost) &&
             (!moving_geometry_ || moving_geometry_->line_of_sight(muzzle_base, target, pick::kIgnoreGhost)) &&
             (!world.objects().scenery() ||
              world.objects().scenery()->line_of_sight(muzzle_base, target, pick::kIgnoreGhost));
+        const bool wake_on = gun.wake_channel != 0 && channels_.on(gun.wake_channel);
+        const bool stop_on = gun.stop_channel != 0 && channels_.on(gun.stop_channel);
+        const float seconds = frames / FrameTiming::kReferenceHz;
+        // Quat_Slerp_Acc with dt * 4, as a blend of the aim direction.
+        const float ease = 1.0f - std::pow(1.0f - 4.0f / FrameTiming::kReferenceHz, frames);
 
         float pose = gun.pose_frame;
-        if (gun.state == GunState::Hidden && tripped) {
-            gun.state = GunState::Deploying;
-            gun.scan_frames = gun.lost_frames = gun.shot_cooldown = 0;
-            pose = kDeployStart;
-        }
         gun.muzzle_flash = std::max(0.0f, gun.muzzle_flash - frames);
         switch (gun.state) {
         case GunState::Hidden:
+            // State 0: it comes out when its on channel is on (if it has one), its off channel is
+            // off (if it has one) and it can see a target.
+            if ((gun.wake_channel == 0 || wake_on) && !stop_on && sees_bond) {
+                gun.state = GunState::Deploying;
+                gun.timer = 0;
+                gun.aim = gun.home;
+                pose = kDeployStart;
+            }
             break;
-        case GunState::Deploying:
+        case GunState::Deploying:  // state 1: until the scripts reach their hold
             pose = std::min(kOpenPose, pose + frames);
-            if (pose >= kOpenPose) gun.state = GunState::Scanning;
+            if (pose >= kOpenPose) gun.state = GunState::Tracking;
             break;
-        case GunState::Scanning: {
-            gun.scan_frames += frames;
-            const float yaw = .85f * std::sin(gun.scan_frames * .05f);
-            gun.aim = normalised(Vec3{origin[8] * std::cos(yaw) + origin[0] * std::sin(yaw),
-                                     -.22f, origin[10] * std::cos(yaw) + origin[2] * std::sin(yaw)});
-            if (!armed) gun.state = GunState::Retracting;
-            else if (gun.scan_frames >= kScanFrames) gun.state = GunState::Tracking;
-            break;
-        }
-        case GunState::Tracking:
+        case GunState::Tracking:  // state 4
             if (sees_bond) {
-                gun.lost_frames = 0;
-                const Vec3 direction = normalised(delta);
-                const float turn = std::min(1.0f, frames * .065f);
-                gun.aim = normalised(gun.aim * (1 - turn) + direction * turn);
-                gun.shot_cooldown -= frames;
-                if (gun.shot_cooldown <= 0 && dot(gun.aim, direction) > .99f) {
+                gun.timer = 0;
+                music(2, 1);
+                gun.aim = normalised(gun.aim * (1 - ease) + normalised(delta) * ease);
+                // One round every tenth of a second along the barrel as it points now; no wait to
+                // line up. The timer only runs while there is a target and is not cleared without one.
+                gun.fire_timer += seconds;
+                if (gun.fire_timer > .1f) {
+                    gun.fire_timer = 0;
                     WeaponSystem::Shooter shot;
                     shot.origin = muzzle_base;
                     shot.direction = gun.aim;
                     shot.owner_aiming = true;
                     weapons_.fire(shot, kCeilingGunWeapon, kCeilingGunShotSound);
-                    gun.shot_cooldown = kShotInterval;
                     gun.muzzle_flash = 2;
                 }
-                music(2, 1);  // GT_Update: combat cue while it has a target
-            } else {
-                gun.lost_frames += frames;
-                if (!armed || (!tripped && gun.lost_frames >= kLostSightFrames))
-                    gun.state = GunState::Retracting;
+            } else if (!wake_on || stop_on) {
+                // No target: the gun stays as it points. While its on channel is on and its off
+                // channel is not, it stays out; otherwise half a second later it turns home.
+                gun.timer += seconds;
+                if (gun.timer > .5f) {
+                    gun.state = GunState::Returning;
+                    gun.timer = 0;
+                }
             }
             break;
-        case GunState::Retracting:
+        case GunState::Returning:  // state 2: 1.2 s easing back to the rest direction
+            gun.aim = normalised(gun.aim * (1 - ease) + gun.home * ease);
+            gun.timer += seconds;
+            if (gun.timer > 1.2f) {
+                gun.state = GunState::Retracting;
+                gun.timer = 0;
+            }
+            break;
+        case GunState::Retracting:  // state 3: until the scripts reach their next hold
             pose = std::min(kRetractedPose, pose + frames);
             if (pose >= kRetractedPose) {
                 gun.state = GunState::Hidden;
@@ -184,7 +194,7 @@ void MissionSystem::update_ceiling_guns(World& world, float frames) {
                     matrix[12] = muzzle[0];
                     matrix[13] = muzzle[1];
                     matrix[14] = muzzle[2];
-                } else if (gun.state == GunState::Scanning || gun.state == GunState::Tracking) {
+                } else if (gun.state == GunState::Tracking || gun.state == GunState::Returning) {
                     if (part.hash == 0x020005a6)  // gun pivot
                         matrix = aim_gun_part(matrix, normalised(Vec3{gun.aim[0], 0, gun.aim[2]}));
                     if (part.hash == 0x020005a8 || part.hash == 0x020005a9)

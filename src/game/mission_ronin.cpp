@@ -14,7 +14,6 @@ namespace {
 constexpr int kRoninGadget = 82;
 constexpr int kRoninBullet = 96;
 constexpr int kRoninShot = 0x10a;
-constexpr float kShotInterval = 6.0f;
 constexpr float kAnimationFrames = 100.0f;
 constexpr float kRealignFrames = 72.0f;
 constexpr float kSightRangeSquared = 2500.0f;
@@ -129,6 +128,21 @@ void MissionSystem::update_ronins(World& world, const WeaponEvents& events, floa
         const Vec3 forward = facing(gun.pose);
         const Vec3 right{forward[2], 0, -forward[0]};
         float openness = 1.0f;
+        if (playing && gun.collision_ready && gun.state != State::Folded && gun.state != State::Dead) {
+            // GT_Update 0x18052c: damage taken by the gun's parts comes off its 100 health. Below
+            // zero, or out of its 200 rounds, it goes to state 6 for good: in single player the
+            // wreck just stays. [Not ported: the smoke it gives off for ten seconds, and the two
+            // weapons (ids 74 and 76) that scramble it for three seconds instead.]
+            for (const ImpactEvent& impact : events.impacts) {
+                if (impact.on_body || impact.placement != gun.collision_handle || impact.weapon < 0 ||
+                    impact.weapon >= WeaponTable::kWeaponCount) continue;
+                gun.health -= weapons_.table().weapon(impact.weapon).damage;
+            }
+            if (gun.health < 0 || gun.shots_left == 0) {
+                gun.state = State::Dead;
+                gun.flash = 0;
+            }
+        }
         if (playing) {
             switch (gun.state) {
             case State::Deploying:
@@ -137,9 +151,14 @@ void MissionSystem::update_ronins(World& world, const WeaponEvents& events, floa
                 if (openness >= 1) gun.state = State::Active;
                 break;
             case State::Active: {
-                gun.cooldown -= frames;
+                // GT_Update state 4 (0x1809dc) and GT_Track (0x17f9c8).
                 gun.flash = std::max(0.0f, gun.flash - frames);
                 const Vec3 muzzle = ronin_visuals_->muzzle(gun.pose, gun.yaw, gun.pitch);
+                // The nearest candidate within 50 that is in front of the case and has a clear line
+                // from the muzzle. [Not ported: a placed gun also considers NPCs and helicopters,
+                // filtered by flags that were not identified; here it only looks for Bond. The
+                // original looks at the target's +48 point and tests sight to its +128 point; one
+                // point just under the eye stands in for both.]
                 std::optional<Vec3> target;
                 float best_distance = kSightRangeSquared;
                 const auto consider = [&](const Vec3& point) {
@@ -158,27 +177,33 @@ void MissionSystem::update_ronins(World& world, const WeaponEvents& events, floa
                             consider(guard->pos);
                     }
                 }
+                // With no target the gun stays as it points and the fire timer keeps its value.
                 if (!target) break;
+                music(2, 1);
+                // The aim closes four times the frame time of the remaining angle each update
+                // (Quat_Slerp_Acc with dt * 4): quick at first, never quite there on a moving target.
+                // [The original slerps the whole orientation; yaw and pitch are eased separately here.]
                 const Vec3 delta = *target - muzzle;
                 const float yaw = std::atan2(dot(delta, right), dot(delta, forward));
                 const float pitch = std::atan2(delta[1], std::hypot(delta[0], delta[2]));
-                const float turn = .064f * frames;
-                gun.yaw += std::clamp(yaw - gun.yaw, -turn, turn);
-                gun.pitch += std::clamp(pitch - gun.pitch, -turn, turn);
-                if (gun.cooldown > 0 || std::abs(yaw - gun.yaw) > .08f || std::abs(pitch - gun.pitch) > .08f) break;
-                WeaponSystem::Shooter shot;
-                shot.id = gun.owner;
-                shot.origin = ronin_visuals_->muzzle(gun.pose, gun.yaw, gun.pitch);
-                shot.direction = normalised(*target - shot.origin);
-                shot.owner_aiming = true;
-                if (!clear_sentry_ray(world, shot.origin, *target, gun.collision_handle)) break;
-                weapons_.fire(shot, kRoninBullet, kRoninShot);
-                gun.cooldown = kShotInterval;
-                gun.flash = 2;
-                if (gun.owner < 0) music(2, 1);
-                if (--gun.shots_left == 0) {
-                    gun.state = State::Realigning;
-                    gun.frames = kRealignFrames;
+                const float ease = 1.0f - std::pow(1.0f - 4.0f / FrameTiming::kReferenceHz, frames);
+                gun.yaw += (yaw - gun.yaw) * ease;
+                gun.pitch += (pitch - gun.pitch) * ease;
+                // It fires every tenth of a second for as long as it has a target, along the barrel
+                // as it points now: there is no wait to line up and no second sight test.
+                gun.fire_timer += frames / FrameTiming::kReferenceHz;
+                if (gun.fire_timer > .1f) {
+                    gun.fire_timer = 0;
+                    if (gun.shots_left > 0) --gun.shots_left;
+                    WeaponSystem::Shooter shot;
+                    shot.id = gun.owner;
+                    shot.origin = ronin_visuals_->muzzle(gun.pose, gun.yaw, gun.pitch);
+                    const float cp = std::cos(gun.pitch);
+                    shot.direction = normalised(forward * (std::cos(gun.yaw) * cp) + right * (std::sin(gun.yaw) * cp) +
+                                                Vec3{0, std::sin(gun.pitch), 0});
+                    shot.owner_aiming = true;
+                    weapons_.fire(shot, kRoninBullet, kRoninShot);
+                    gun.flash = 2;
                 }
                 break;
             }
@@ -216,6 +241,7 @@ void MissionSystem::update_ronins(World& world, const WeaponEvents& events, floa
                 break;
             }
             case State::Collected:
+            case State::Dead:
                 break;
             }
         } else if (gun.state == State::Folded) {
