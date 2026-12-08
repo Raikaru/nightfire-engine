@@ -644,9 +644,16 @@ struct SpSession::Impl {
         update_laser_sound(true, 1307, mounted_laser_sound);
         for (const SoundEvent& e : weapons->events().sounds) {
             if (e.id == int(watch_laser_sfx)) continue; // owned by beam activity, not its animation cue
-            if (e.positional) {
-                if (const auto* def = archive->sfx_defaults(std::uint32_t(e.id)); def && def->alertness > 0.0f)
-                    drones->emit_noise(e.position, def->alertness, e.exclude);
+            // Sound_Alertness (0x1ddc48) hears every sound that has an alertness and does not loop, at
+            // the sound's own position and radii. A player's own gun sound comes from his weapon's
+            // animation script and plays at the gun: that one carries the shot's noise (65 for the
+            // PP7, 0 for its silenced effect); the copy other players hear has none.
+            const Player* owner = !e.positional && e.listener >= 0 ? world->player(e.listener) : nullptr;
+            if (e.positional || owner) {
+                if (const auto* def = archive->sfx_defaults(std::uint32_t(e.id));
+                    def && def->alertness > 0.0f && !def->looping)
+                    drones->emit_noise(owner ? owner->pos : e.position, def->alertness, def->inner_radius,
+                                       def->outer_radius, e.exclude);
             }
             if (e.exclude == 0 || (e.listener >= 0 && e.listener != 0)) continue;
             audio::PlayOptions o;

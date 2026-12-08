@@ -376,17 +376,19 @@ std::uint32_t DroneSystem::rand_int(std::uint32_t n, const std::source_location&
 
 float DroneSystem::frand(float range, const std::source_location& loc) { return game_rng().frand(range, loc); }
 
-void DroneSystem::emit_noise(const Vec3& pos, float loudness, int source) {
-    // DroneFunc_HandleSoundAlerts 0x148a30 + Sound_Alertness: every drone that hears (behaviour 0x1f) within 50 m gets
-    // its alertness raised by the distance-attenuated loudness * 0.01, and (once per second unless louder than the last
-    // noise it reacted to) a message 0x14 with the noise position.
+void DroneSystem::emit_noise(const Vec3& pos, float loudness, float inner, float outer, int source) {
+    // DroneFunc_HandleSoundAlerts 0x148a30 + Sound_Alertness 0x1ddc48: every drone that hears (behaviour 0x1f) gets
+    // its alertness raised by the loudness at its position * 0.01, and (once per second unless louder than the last
+    // noise it reacted to) a message 0x14 with the noise position. A sound is at full loudness inside its inner
+    // radius, falls off in a straight line to nothing at its outer radius, and is not heard beyond that.
+    // [The original sums every sound still playing, each update; here each sound counts once, as it starts.]
     (void)source;
     for (auto& dp : drones_) {
         Drone& d = *dp;
         if (!d.alive() || !d.has_beh(beh::kHearsNoise) || (d.flags & flag::kDeaf) || (d.flags & flag::kActive) == 0) continue;
         const float dist = length(d.pos - pos);
-        if (dist > 50.0f) continue;
-        const float value = loudness * (1.0f - dist / 50.0f);
+        if (dist > outer) continue;
+        const float value = dist < inner || outer <= inner ? loudness : loudness * (outer - dist) / (outer - inner);
         if (value <= 0.0f) continue;
         d.noise_loudness = value;
         d.noise_delta = value * 0.01f;

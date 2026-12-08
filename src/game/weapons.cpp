@@ -380,7 +380,11 @@ void WeaponSystem::weapon_select(PlayerWeapons& p) {   // Player_WeaponSelect
             p.anim_state = WeaponAnim::ModeSwitch;
             p.weapon[table_.weapon(p.current).base].upgrade_off = std::int8_t(p.current - table_.weapon(p.current).base);
             const WeaponDef& now = table_.weapon(p.current);
-            play_script(p, now.anim_draw ? now.anim_draw : now.anim_idle, false);   // must terminate: ModeSwitch ends on stop
+            // Player_WeaponSelect (0x1a2cc0): the new mode's own switch script (def+200) at 1.3 speed,
+            // e.g. screwing the PP7's silencer on or off. [The fallbacks are the port's, for a
+            // mode without one: the state ends when the script stops, so it must be one that ends.]
+            if (now.anim_mode_switch) play_script(p, now.anim_mode_switch, false, 1.3f);
+            else play_script(p, now.anim_draw ? now.anim_draw : now.anim_idle, false);
             return;
         }
     }
@@ -443,6 +447,12 @@ void WeaponSystem::update_datum0(PlayerWeapons& p) {   // Player_WeaponFiring da
         } else return;   // the override does not run: leave every part alone
     } else return;
     if (gfx == 0) return;
+    // While the mode's switch script plays (the silencer being screwed on or off), datum 0 carries
+    // nothing (Player_WeaponFiring 0x1a5534 clears it in anim state 8) and the hand works the skin's
+    // own copy of the part, so that copy is left showing. [INFERENCE: where the original hides the
+    // skin's copy the rest of the time was not found, so neither was the exception for this state.]
+    if (p.anim_state == WeaponAnim::ModeSwitch && cur.anim_mode_switch != 0 && p.anim_script == cur.anim_mode_switch)
+        return;
     p.datum0_part = gfx;
     if (show && p.anim_state != WeaponAnim::ModeSwitch) p.datum0_entity = gfx;
 }
@@ -475,6 +485,19 @@ float WeaponSystem::script_frame(const PlayerWeapons& p) const {
     return p.anim && p.anim_script != 0 ? p.anim->frame() : 0.0f;
 }
 
+// AnimProcessScriptCmds (0x1c1ff8): a script's sound command names one effect, and the weapon in
+// the owner's hands (collbody+98) swaps it for the other fire mode's. The PP7 and P2K fire scripts
+// are shared by both modes, so this is what makes the silenced modes sound silenced.
+static int anim_sound_for_weapon(int id, int weapon) {
+    if (id == 1 && (weapon == 7 || weapon == 9)) return 2;        // P2K silenced
+    if (id == 1027 && (weapon == 3 || weapon == 5)) return 2;     // PP7 silenced
+    if (id == 250 && weapon == 20) return 507;
+    if (id == 262 && weapon >= 30 && weapon <= 35) return 644;    // sniper rifle unsilenced
+    if (id == 481 && weapon == 16) return 1538;
+    if (id == 4 && (weapon == 22 || weapon == 23)) return 1540;
+    return id;
+}
+
 // One logic frame of the anim object: FRAME_RATE_MUL script frames; script sound commands (op 1) fire when the
 // script passes their frame (AnimProcessScriptCmds).
 void WeaponSystem::advance_anim(int slot, PlayerWeapons& p, const World& world) {
@@ -497,7 +520,7 @@ void WeaponSystem::advance_anim(int slot, PlayerWeapons& p, const World& world) 
                 const float f = c.words[0];
                 if (f > before && f <= after) {
                     const Player* pl = world.player(slot);
-                    sound(c.words[1], pl ? pl->pos : Vec3{}, false, slot);
+                    sound(anim_sound_for_weapon(int(c.words[1]), p.current), pl ? pl->pos : Vec3{}, false, slot);
                 }
             }
         }

@@ -1560,6 +1560,46 @@ Not ported: a placed gun also considers NPCs and helicopters as targets (the fla
 were not identified); the smoke and the death emitter; the scramble by weapons 74 and 76 (state 5);
 manning the gun (state 7).
 
+### Fire mode switch: animation, silenced sound, guard hearing (confirmed in play 2026-12-08)
+
+Reported: the PP7's silencer does not screw on, and the silenced mode sounds the same.
+
+- Animation: `Player_WeaponSelect` (0x1a2cc0), for a new mode on the same gun model, plays the
+  script at weapon def +200 with `AnimScriptAddSpeed` at 1.3 and sets anim state 8. The port had
+  that field as `unk200` and played the draw script instead. It is now `anim_mode_switch`. For the
+  PP7 it is `06000828` going to silenced (five sounds 248, silencer on) and `06000829` coming back
+  (five sounds 249).
+- Sound: both modes share one fire script, whose sound command names `SFX_WEAPON_PP7_SHOT_01`
+  (1027). `AnimProcessScriptCmds` (0x1c1ff8) swaps a script's sound by the weapon in the owner's
+  hands: 1 to 2 for weapons 7 and 9, 1027 to 2 for 3 and 5, 250 to 507 for 20, 262 to 644 for 30
+  to 35, 481 to 1538 for 16, 4 to 1540 for 22 and 23. Ported as `anim_sound_for_weapon`.
+- What the guards hear was already different: the positional shot is the def's own `fire_sound`,
+  1068 for the PP7 and 1067 (`..._SILENCED_SHOT`, range 30 instead of 50) silenced.
+
+Checked headless on `07000005` with a scripted PP7: unsilenced shot 1068 + 1027; mode switch plays
+five 248s over about two seconds; silenced shot 1067 + 2; switching back plays five 249s; then 1068
++ 1027 again. Idle traces on all 21 maps unchanged; smoke test passes.
+
+First replay (2026-12-08): the animation and the silenced sound are right, but the silencer was
+invisible while the hand screwed it on, and the silenced shot alerted every guard. Two more fixes:
+
+- Silencer during the switch: `Player_WeaponFiring` (0x1a5534) clears datum 0 in anim state 8, and
+  the port also hid the skin's own copy of the part, so nothing was drawn. The skin's copy is now
+  left showing while the switch script plays ([INFERENCE]: where the original hides that copy the
+  rest of the time was not found). Seen in a headless capture at update 415: the silencer is in
+  the hand at the muzzle.
+- What guards hear: `Sound_Alertness` (0x1ddc48) gives each playing sound its alertness inside its
+  inner radius, falling in a straight line to zero at its outer radius, and nothing beyond; looping
+  sounds do not count. The port used a fixed 50 for every sound and only counted positional sounds.
+  So a bullet impact (effect 295: alertness 20, radii 2 to 15) was heard 50 away, and the gun's own
+  sound, which carries the shot's noise (1027: 65, radii 2 to 40; silenced effect 2: 0), was not
+  heard at all because it is played to its owner as a flat sound. Now each sound uses its own radii
+  and a player's own weapon sounds count at his position. [The original sums every sound still
+  playing each update; the port counts each once as it starts.]
+
+Confirmed in play after these two. Not checked: the other swaps in the table.
+Not ported: the random pitch `AnimProcessScriptCmds` gives these sounds (plus or minus 250).
+
 ### Loading screen text shadow (confirmed in play 2026-12-08)
 
 `TextRenderer::draw` lays the text out once per copy: shadow or outline, highlight, then the text.

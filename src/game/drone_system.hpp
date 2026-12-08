@@ -177,7 +177,8 @@ public:
 
     // World-level noise (Sound_Alertness): weapons/footsteps call this; drones within 50 m that hear (behaviour
     // 0x1f) get a kMsgSoundAlert with loudness-scaled alertness. `loudness` is the original 0..100 value.
-    void emit_noise(const Vec3& pos, float loudness, int source = -1);
+    // `inner` / `outer`: the sound's own radii (full loudness inside the first, none beyond the second).
+    void emit_noise(const Vec3& pos, float loudness, float inner, float outer, int source = -1);
 
     // Messages (Drone_SM_*): delayed queue is drained at the start of each tick.
     void post(Msg msg);                                  // routes / queues by deliver_at
