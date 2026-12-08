@@ -60,8 +60,6 @@ constexpr std::uint16_t kGeneratorConsole = 160;
 
 constexpr std::uint16_t kOfficeLaserTest = 0x37;
 constexpr std::uint16_t kExecutiveLaserTest = 0x3b;
-constexpr std::uint32_t kOfficeLaserConsoleScript = 0x06000667;
-constexpr std::uint32_t kExecutiveLaserConsoleScript = 0x06000664;
 constexpr float kLaserTestDuration = 4 * 60 * FrameTiming::kReferenceHz;
 constexpr float kLaserHandoverDelay = 8 * FrameTiming::kReferenceHz;
 
@@ -104,47 +102,6 @@ bool SpObjects::touch_triggers_momentary(std::uint32_t level) {
     }
     switch (level) {
     case 0x0700000b:  // Night Shift, executive floor and roof
-        return true;
-    default:
-        return false;
-    }
-}
-
-bool SpObjects::sp_generic_script_players(std::uint32_t level) {
-    // Development override, so a map can be tried before its entry is added below.
-    if (const char* list = std::getenv("NF_SP_GENERIC")) {
-        if (std::strcmp(list, "all") == 0) return true;
-        if (std::strcmp(list, "none") == 0) return false;
-        for (const char* at = list; *at;) {
-            char* end = nullptr;
-            if (std::strtoul(at, &end, 16) == level) return true;
-            if (end == at) break;
-            at = *end ? end + 1 : end;
-        }
-        return false;
-    }
-    switch (level) {
-    case 0x07000002:  // Double Cross, second section (played and confirmed)
-    case 0x07000003:  // Double Cross, third section (played and confirmed)
-    case 0x07000004:  // Double Cross, assassin fight (played and confirmed)
-    case 0x07000001:  // Double Cross, first section (played and confirmed)
-    case 0x07000005:  // The Exchange, first section (played and confirmed)
-    case 0x07000008:  // The Exchange, last section (played and confirmed)
-    case 0x07000007:  // The Exchange, third section (played and confirmed)
-    case 0x07000006:  // The Exchange, second section (played and confirmed)
-    case 0x07000011:  // Phoenix Fire, first section (played and confirmed)
-    case 0x0700000d:  // Island Infiltration, last section (played and confirmed)
-    case 0x07000013:  // Phoenix Fire, third section (played and confirmed)
-    case 0x0700004a:  // Phoenix Fire, lift shaft (played and confirmed)
-    case 0x07000012:  // Phoenix Fire, second section (played and confirmed)
-    case 0x0700000c:  // two looping players, no channels (played and confirmed)
-    case 0x07000015:  // no script players
-    case 0x07000014:  // Countdown, first section (played; switches confirmed)
-    case 0x07000016:  // Countdown, Omega sector (played and confirmed)
-    case 0x0700000a:  // Night Shift, executive floor (played and confirmed)
-    case 0x0700000b:  // Night Shift, rooftop (played and confirmed)
-    case 0x07000009:  // Night Shift, first section (played and confirmed)
-    case 0x0700001b:  // Equinox, the space station
         return true;
     default:
         return false;
@@ -313,40 +270,26 @@ void SpObjects::build() {
             if (sw.channel != 0) channels_.set(int(sw.channel), uparam16(s, 3) != 0);
             const auto script = uparam(s, 1);
             const bool has_script = (script >> 24) == 6 && (script & 0x00ffffff) != 0;
-            if (sp_generic_script_players(level_id_)) {
-                // Switch_Create (0x1adcc0). Its player comes from SP_Create (0x1dc7e0): the script in
-                // param 1, both modes 8, mask 4, never removed, and the switch as its linked object.
-                // [INFERENCE: the original deletes a switch whose player could not be made; the port
-                // keeps a switch without a script as a plain channel toggle.]
-                sw.generic = true;
-                sw.delay = uparam16(s, 2);
-                sw.initial = sw.state = uparam16(s, 3) != 0;
-                sw.one_shot = (uparam(s, 4) & 0xff) != 0;
-                if (has_script) {
-                    sw.anchor = script_players_.size();
-                    ScriptPlayerAnchor& anchor = script_players_.emplace_back();
-                    anchor.placement = i;
-                    anchor.generic = anchor.switch_owned = true;
-                    anchor.switch_starts_on = sw.initial;
-                    anchor.hash = script;
-                    anchor.hashes = {script, 0};
-                    anchor.modes = {8, 8};
-                    anchor.flags = 4;
-                    anchor.state = 8;
-                }
-                switches_.push_back(sw);
-                break;
-            }
-            switches_.push_back(sw);
+            // Switch_Create (0x1adcc0). Its player comes from SP_Create (0x1dc7e0): the script in
+            // param 1, both modes 8, mask 4, never removed, and the switch as its linked object.
+            // [INFERENCE: the original deletes a switch whose player could not be made; the port
+            // keeps a switch without a script as a plain channel toggle.]
+            sw.delay = uparam16(s, 2);
+            sw.initial = sw.state = uparam16(s, 3) != 0;
+            sw.one_shot = (uparam(s, 4) & 0xff) != 0;
             if (has_script) {
+                sw.anchor = script_players_.size();
                 ScriptPlayerAnchor& anchor = script_players_.emplace_back();
                 anchor.placement = i;
+                anchor.switch_owned = true;
+                anchor.switch_starts_on = sw.initial;
                 anchor.hash = script;
-                anchor.trigger_channel = sw.channel;
-                anchor.preload = true;
-                anchor.switch_visual = true;
-                anchor.laser_console = script == kOfficeLaserConsoleScript || script == kExecutiveLaserConsoleScript;
+                anchor.hashes = {script, 0};
+                anchor.modes = {8, 8};
+                anchor.flags = 4;
+                anchor.state = 8;
             }
+            switches_.push_back(sw);
             break;
         }
         case 226: {  // SS_Create (0x1a9c58): mode = p0, one play only = p1, operate mask = p2, value channel = p3
@@ -630,64 +573,25 @@ void SpObjects::build() {
             break;
         }
         case 217: {  // SP_CreateScriptPlayer: hash = p0, mode = p2, trigger = p6
-            // The missile controller owns the coupling's three staged hit reactions.
-            // (Old path only. On the generic path a coupling is an ordinary player: enabled by its
-            // bay's exposure channel, three holds each released by 20 points of damage.)
-            if (level_id_ == 0x0700001b && !sp_generic_script_players(level_id_) && uparam(s, 7) == 20 &&
-                uparam(s, 9) >= 31 && uparam(s, 9) <= 38) break;
+            // SP_CreateScriptPlayer (0x1db9a8), field for field.
             ScriptPlayerAnchor sp;
             sp.placement = i;
-            sp.hash = uparam(s, 0);
-            const auto mode = uparam(s, 2);
-            sp.garage_lift = level_id_ == 0x07000009 && (sp.hash == 0x0600007d || sp.hash == 0x0600007e);
-            sp.preload = mode == 0x40;
-            sp.trigger_channel = uparam16(s, 6);
+            // Only tells the Action picker to measure to the lift's buttons.
+            sp.garage_lift = level_id_ == 0x07000009 && (uparam(s, 0) == 0x0600007d || uparam(s, 0) == 0x0600007e);
             sp.flags = uparam16(s, 5);
-            // SP_LoadScript immediately starts an autonomous mode-8 anchor with the loop bit.
-            sp.repeat = mode == 8 && sp.flags == 0 && sp.trigger_channel == 0;
-            sp.auto_play = mode == 1 || sp.repeat;
-            if (level_id_ == 0x0700001b) {
-                if (sp.hash == 0x06000645 && uparam(s, 1) == 0x060008ce)
-                    sp.hash = uparam(s, 1);  // reflector breaks apart when the overload fires
-                if (sp.hash == 0x06000928) sp.auto_play = false;  // bay four's deployment track
-                if (sp.hash == 0x06000a31) {
-                    sp.auto_play = false;
-                    sp.trigger_channel = uparam16(s, 9);  // the next attack waits for the first wave
-                }
-            }
-            if (level_id_ == kOmegaSector) {
-                // These tracks are posed at load, then wait for the launch or lift cue.
-                if (sp.hash == 0x0600090a || sp.hash == 0x060009e9) {
-                    sp.auto_play = false;
-                    sp.preload = true;
-                }
-                // Mode 8 picks the alternate exhaust track for the actual launch burn.
-                if (sp.hash == 0x0600090c && uparam(s, 1) == 0x060008bc)
-                    sp.hash = uparam(s, 1);
-            }
             const auto scale = uparam(s, 10);
-            if (sp.repeat && scale != 0) sp.translation_scale = float(scale) * 0.01f;
-            // SP_Update state 1 writes the switch on Action. Param 4 controls
-            // what happens after playback, including whether the script can run again.
-            sp.latch_on_action = sp.preload && sp.trigger_channel != 0 && (sp.flags & 5) == 4;
-            if (sp_generic_script_players(level_id_)) {
-                // SP_CreateScriptPlayer (0x1db9a8) field for field; none of the per-level edits above apply.
-                sp.generic = true;
-                sp.hashes = {uparam(s, 0), uparam(s, 1)};
-                sp.hash = sp.hashes[0];
-                sp.modes = {uparam16(s, 2), uparam16(s, 3)};
-                sp.remove_after = (uparam(s, 4) & 0xff) != 0;
-                sp.trigger_channel = uparam16(s, 6);
-                sp.damage_threshold = float(uparam(s, 7));
-                sp.hit_filter = std::uint16_t(uparam(s, 8) & 0xff);
-                sp.enable_channel = uparam16(s, 9);
-                sp.translation_scale = scale != 0 ? float(scale) * 0.01f : 1.0f;
-                // garage_lift stays set: it only tells the Action picker to measure to the lift's buttons.
-                sp.auto_play = sp.preload = sp.repeat = sp.latch_on_action = false;
-                sp.state = sp.modes[0] == 1 ? 7 : sp.flags == 0 ? 6 : 0;
-                // Any other non-zero mode loads at creation; update_script_player does that from state 8.
-                if (sp.modes[0] != 1 && sp.modes[0] != 0) sp.state = 8;
-            }
+            sp.hashes = {uparam(s, 0), uparam(s, 1)};
+            sp.hash = sp.hashes[0];
+            sp.modes = {uparam16(s, 2), uparam16(s, 3)};
+            sp.remove_after = (uparam(s, 4) & 0xff) != 0;
+            sp.trigger_channel = uparam16(s, 6);
+            sp.damage_threshold = float(uparam(s, 7));
+            sp.hit_filter = std::uint16_t(uparam(s, 8) & 0xff);
+            sp.enable_channel = uparam16(s, 9);
+            sp.translation_scale = scale != 0 ? float(scale) * 0.01f : 1.0f;
+            sp.state = sp.modes[0] == 1 ? 7 : sp.flags == 0 ? 6 : 0;
+            // Any other non-zero mode loads at creation; update_script_player does that from state 8.
+            if (sp.modes[0] != 1 && sp.modes[0] != 0) sp.state = 8;
             script_players_.push_back(sp);
             break;
         }
@@ -732,14 +636,6 @@ void SpObjects::build() {
                     return dist2(center, transform_point(pose, {0, 1.54f, .19f})) < .45f * .45f;
                 })) door.auto_door = false;
         }
-    }
-    for (auto& anchor : script_players_) {
-        if (anchor.generic) continue;
-        // SP_CreateScriptPlayer mode 1 still waits for its switch when attached to a Q-Worm PC.
-        if (std::any_of(q_worm_computers_.begin(), q_worm_computers_.end(), [&](const QWormComputer& pc) {
-                return anchor.trigger_channel == pc.install_channel;
-            }))
-            anchor.auto_play = false;
     }
     // Breakable bounds for the damage tests.
     // Door spline tracks (`static_path_refs` by static index; swing otherwise).
@@ -1300,7 +1196,7 @@ bool SpObjects::use_switch(Switch& sw) {
     const StaticInstance* s = statics(sw.placement);
     const std::uint32_t cls = s ? s->object_class() : 0;
     if (cls == 41) {  // `Switch_Activate`: use toggles the channel (gated)
-        if (sw.generic) {
+        {
             // Switch_Activate (0x1b02a8): a spent one-shot, the player on channel 97, a switch whose
             // script has not caught up with the channel, and a script still moving all refuse.
             if (sw.one_shot && sw.moves != 0) return false;
@@ -1493,14 +1389,14 @@ bool SpObjects::activate_at(const Vec3& center, float radius, std::optional<Vec3
     }
     ScriptPlayerAnchor* best_script = nullptr;
     for (ScriptPlayerAnchor& script : script_players_) {
-        // SP_Activate (0x1dc338) has no state test: a generic player takes Action until it is removed.
-        if ((script.generic ? script.state == 5 : script.started) || script.action_requested ||
+        // SP_Activate (0x1dc338) has no state test: a player takes Action until it is removed.
+        if (script.state == 5 || script.action_requested ||
             (script.flags & 4) == 0) continue;
         // SP_Activate hands Action on a switch's player to Switch_Activate; the switch loop below does that.
         if (script.switch_owned) continue;
         if (script.garage_lift) {
-            // Old path: only a staged lift takes Action. Generic path: only a lift standing at a hold.
-            if (!script.staged || !(script.generic ? script.staged->paused() : script.staged->staged())) continue;
+            // Only a lift standing at a hold takes Action.
+            if (!script.staged || !script.staged->paused()) continue;
             for (const auto& part : script.staged->entities()) {
                 if (part.hash != 0x020006b2 && part.hash != 0x020006b3) continue;
                 const Vec3 button{part.transform[12], part.transform[13], part.transform[14]};
@@ -2432,7 +2328,7 @@ void SpObjects::tick_switches(const std::vector<Toucher>& touchers, const std::v
         const StaticInstance* s = statics(sw.placement);
         const std::uint32_t cls = s ? s->object_class() : 0;
         if (cls == 41) {  // Switch_Activate: use toggles the channel (gated)
-            if (sw.generic) update_switch(sw);
+            update_switch(sw);
             if (!use_near(sw.placement, 2.0f)) continue;
             use_switch(sw);
             continue;

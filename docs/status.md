@@ -18,9 +18,6 @@ Line numbers quoted from the audit are as of commit `1666b47` and will have drif
   spawner and pickup placements, live NPC state), F10 kills the aimed-at NPC.
 - `nightfire --mission <bin> --debug mission,collision,markers,kill=N --frames N --shot out.bmp` for
   headless runs. `--channel CH=VAL` presets a switch channel. `--difficulty 1|2|3` (1 is easiest).
-- `NF_SP_GENERIC=all|none|<hex level>[,<hex level>]` in the environment overrides the per-map table that
-  picks the generic script-player path (see "Script-player state machine"). `none` gives the old path
-  on every map; a level id tries a map before its entry is added.
 - `--lighting original` output of `07000014.bin` at 120 frames is compared byte-for-byte against a saved
   baseline after every change, to prove the classic render path is untouched.
 
@@ -50,7 +47,7 @@ Line numbers quoted from the audit are as of commit `1666b47` and will have drif
 | Weapon drops | Pickup starts at the gun matrix and falls under gravity until a floor ray (mask `0x50d`) hits. | `Pickup_CreateSimple` `0x18f348`, `Pickup_Update` `0x18e148` | Yes |
 | Drop weapon mapping | 106 and 110 drop as 51. Ids 1, 69, 71, 80, 81, 83 leave no pickup. | `Pickup_CreateSimple` | No |
 | Hold frames | Lift and coupling scripts stop at their own event-3 times: 531 (garage lift), 1611 (shaft lift), 548 (shuttle lift), 650/665/680 (couplings). | `Script_EventHandler` `0x1d94c0` | No |
-| Script players, generic path | On maps in `SpObjects::sp_generic_script_players` (`07000002` and `07000003` so far) every `SP_CreateScriptPlayer` object runs the original states, triggers, channel write-back and event-3 pause. | `SP_Update` `0x1dbda8`, `SP_LoadScript` `0x1dbc08`, `SP_Activate` `0x1dc338`, `SP_UnPause` `0x1dca58` | No |
+| Script players | On every mission map, every `SP_CreateScriptPlayer` object runs the original states, triggers, channel write-back and event-3 pause. | `SP_Update` `0x1dbda8`, `SP_LoadScript` `0x1dbc08`, `SP_Activate` `0x1dc338`, `SP_UnPause` `0x1dca58` | No |
 
 ## Placement rotation (2026-12-03)
 
@@ -504,9 +501,9 @@ Inferred or missing:
 ## Script-player state machine (2026-12-04, `07000002` played and confirmed)
 
 Audit item 6. The original runs every `SP_CreateScriptPlayer` object (class 217) through one state
-machine. The port had about twenty special cases instead. The state machine is now ported behind a
-per-map switch, `SpObjects::sp_generic_script_players(level)` in `src/game/objects.cpp`. A map is either
-all generic or all old; the old code is untouched and still the default.
+machine. The port had about twenty special cases instead. The state machine is now ported and runs on
+every mission map. It was brought in behind a per-map switch, which was deleted with the old code on
+2026-12-07 (see "Old script-player path deleted").
 
 ### Read from the shipped code
 
@@ -1412,11 +1409,34 @@ Checked headlessly, idle player: the first two astronauts leave the hub at updat
 path and then move around the player at about 1.5 a second, 10 to 20 away; the player goes from 100
 to 54 health by update 6500. The missile test still launches and the smoke test passes.
 
+### Old script-player path deleted (2026-12-07, not played since)
+
+Every mission map was on the generic path and nothing else builds `SpObjects` (multiplayer uses
+`ObjectWorld`; `07000024`, `07000025` and `07000046` have script players or switches but no mission
+row). So the per-map switch `sp_generic_script_players`, its `NF_SP_GENERIC` override and everything
+only reachable with it off are gone, about 320 lines net:
+
+- the old loader for classes 41 and 217, with its per-level hash and auto-play edits for `0700001b`
+  and Omega, and the Q-Worm auto-play exception;
+- the old half of `start_ready_scripts` (garage lift, laser console, `0700001b` doors and attack
+  wave, the executive-floor wait), which is now one call to `update_script_player` per player;
+- the hand-run holds in `tick` for the garage lift, the shaft lift, the shuttle lift and the
+  couplings;
+- the old missile controller in `update_space_station` and its coupling hit counting;
+- `CutscenePlayer::next_hold`, `first_hold` and `tick_to_hold`, which only those callers used.
+
+Earlier sections that mention the switch or `NF_SP_GENERIC=none` describe the code as it was then.
+
+Checked: 12000 idle updates on each of the 21 maps, plus `0700001b` with channel 31 on, give
+byte-identical traces and logs before and after; the disc smoke test passes. Not checked: anything
+in play. Left alone because it still runs on the generic path: every unguarded per-level branch
+(shaft charge, shuttle lift rider, gondola, Countdown hatch, laser tests, `script_origin`), and
+scripts started outside a script player, which still ignore event 3 (`generic_holds` off).
+
 ### Proposed order for the rest
 
-1. Replay `0700001b`, then delete the old path's special cases map by map.
-2. Momentary Touch triggers on the other maps, one at a time (`touch_triggers_momentary`).
-3. Class 226 operated by a shot, with replay and the stop time, for the objects listed above.
+1. Momentary Touch triggers on the other maps, one at a time (`touch_triggers_momentary`).
+2. Class 226 operated by a shot, with replay and the stop time, for the objects listed above.
 
 ## Suspected live bugs hidden by workarounds (from the audit, not confirmed in play)
 

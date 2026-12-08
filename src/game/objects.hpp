@@ -216,22 +216,14 @@ public:
     struct ScriptPlayerAnchor {  // `SP_CreateScriptPlayer` (217): cutscene hook
         std::size_t placement = 0;
         std::uint32_t hash = 0;
-        bool auto_play = false;
-        bool repeat = false;
         float translation_scale = 1.0f;
         std::uint16_t trigger_channel = 0;  // param 6: play on rising edge
-        bool preload = false;  // param 2: load and pose before the trigger
         std::uint16_t flags = 0;  // param 5: bit 4 enables the Action button
         bool action_requested = false;
         CutscenePlayer* staged = nullptr;
         bool started = false;
-        bool latch_on_action = false;  // One-shot ScriptPlayer writes its switch channel when used.
-        bool switch_visual = false;  // Switch_Create attaches a staged script to the wall switch.
-        bool laser_console = false;
         bool garage_lift = false;
         // SCRIPTPLAYER fields for the ported SP_Update state machine (MissionSystem::update_script_player).
-        // Only read when `generic` is set; see sp_generic_script_players().
-        bool generic = false;
         std::array<std::uint32_t, 2> hashes{};  // +28: params 0 and 1
         std::array<std::uint16_t, 2> modes{};   // +38: params 2 and 3 (1 play at once, 8 loop, other = pose and wait)
         bool remove_after = false;              // +53: param 4, the player goes away after the first play
@@ -249,10 +241,6 @@ public:
         bool shot = false;                      // SP_Hit bit 2 gathered this tick
         float hit_damage = 0;                   // SP_GetHitDamage gathered this tick
     };
-    // Per-map switch: true when a map's SP_CreateScriptPlayer objects run the ported SP_Update state
-    // machine (holds from script event 3 included) instead of the per-level staging in
-    // MissionSystem::start_ready_scripts. NF_SP_GENERIC=all|none|<hex level>[,..] overrides the table.
-    static bool sp_generic_script_players(std::uint32_t level);
     // Per-map switch: Touch triggers (class 235) are on only while touched, as in Trigger_Calc.
     static bool touch_triggers_momentary(std::uint32_t level);
     // One live script entity (`Script_CreateEntity`): model hash + interpolated key pose.
@@ -438,9 +426,7 @@ private:
         std::uint32_t label = 0;
         std::uint16_t sound = 0, disable = 0;  // Hint sound and disable channel
         bool fired = false;                  // one-shot latches (Hint/SoundTrigger)
-        // Switch_Create (0x1adcc0) fields for the ported Switch_Update / Switch_Activate. Only read
-        // when `generic` is set; see sp_generic_script_players().
-        bool generic = false;
+        // Switch_Create (0x1adcc0) fields for the ported Switch_Update / Switch_Activate.
         std::uint16_t delay = 0;             // +16: param 2, updates before the channel flips back
         bool initial = false;                // +22: param 3, the channel's starting value
         bool one_shot = false;               // +25: param 4
@@ -493,7 +479,7 @@ private:
     bool use_door(DoorObject& d, const Vec3& from);  // `Door_Activate` toggle/deny for one use edge
     void set_door_target(DoorObject& door, bool open, const Vec3& from);
     void smash(Breakable& b, WeaponSystem* weapons = nullptr);
-    void update_switch(Switch& sw);  // Switch_Update (0x1adea8), generic maps only
+    void update_switch(Switch& sw);  // Switch_Update (0x1adea8)
     bool use_switch(Switch& sw);   // switch toggle / lock-out set for one use edge
     void tick_switches(const std::vector<Toucher>& touchers, const std::vector<bool>& use_pressed);
     void tick_damage(const std::vector<Toucher>& touchers, const WeaponEvents& weapon_events, float dt_frames,

@@ -207,7 +207,7 @@ private:
     CutscenePlayer* play_script(std::uint32_t hash, bool stage = false, const Mat4& origin = identity(),
                                 bool repeat = false, float translation_scale = 1.0f, bool generic_holds = false);
     void start_ready_scripts(World& world);
-    // The original script-player state machine, for maps with SpObjects::sp_generic_script_players().
+    // The original script-player state machine.
     Mat4 script_origin(const SpObjects::ScriptPlayerAnchor& anchor) const;
     void load_script_player(SpObjects::ScriptPlayerAnchor& anchor);
     void update_script_player(SpObjects::ScriptPlayerAnchor& anchor, World& world);
@@ -221,8 +221,8 @@ private:
     void update_vision(World& world, float frames);
     void drop_drone_weapon(drone::Drone& drone);
     void update_escape_copter(World& world, const WeaponEvents& events, FrameTiming timing);
-    void update_space_missile(std::size_t index);  // SpaceMissile_Update (0x1aa118), generic path
-    void update_space_station(const WeaponEvents& events, FrameTiming timing);
+    void update_space_missile(std::size_t index);  // SpaceMissile_Update (0x1aa118)
+    void update_space_station(FrameTiming timing);
 
     Level& level_;
     std::uint32_t level_id_ = 0;
@@ -277,12 +277,9 @@ private:
         std::size_t placement = 0;
         float delay = 0;
         std::uint16_t start = 0, launch_result = 0, disabled_result = 0;
-        std::uint32_t deploy = 0, launch = 0, divert = 0, coupling = 0;
+        std::uint32_t deploy = 0, launch = 0, divert = 0;
         CutscenePlayer* flight = nullptr;
-        CutscenePlayer* mechanism = nullptr;
-        std::optional<std::size_t> target;
-        std::size_t hits = 0;
-        bool diverted = false;  // generic path: the bay's own channel was on when the deploy script held
+        bool diverted = false;  // the bay's own channel was on when the deploy script held
     };
     std::array<SpaceMissile, 8> space_missiles_{};
     struct SpaceLaserOverload {

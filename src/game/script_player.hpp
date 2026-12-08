@@ -79,14 +79,6 @@ public:
     void inherit_locks(bool player_locked, bool drones_locked);
     float time() const { return time_; }  // SCRIPTINFO+160, 60 Hz frames
     float duration() const { return end_time_; }
-    // Script event 3 with no argument holds the script (Script_EventHandler sets SCRIPTINFO+156) until
-    // SP_UnPause: a switch channel, Action, or enough hit damage on the script's object. This is the
-    // time of the next such hold after the current frame, or duration() when there is none. Holds in
-    // the first frame are the "wait to be started" form and are not reported.
-    float next_hold() const;
-    float first_hold() const { return holds_.empty() ? end_time_ : holds_.front(); }
-    // Advances by `frames` but not past the next hold; returns true (and pauses) on reaching it.
-    bool tick_to_hold(float frames);
 
     // Advances every stream by `frames` (60 Hz frames; one 30 Hz tick = 2.0).
     void tick(float frames);
@@ -101,7 +93,7 @@ public:
     // The original pause field (SCRIPTINFO+156). With generic holds on, every event 3 writes `arg0 - 1`
     // to it (Script_EventHandler 0x1d95b8): -1 holds until unpause(), a positive value counts down in
     // Script_Update (0x1da9c4). Nothing advances while it is non-zero. Off by default, in which case
-    // event 3 does nothing here and the caller stops the script with next_hold() / tick_to_hold().
+    // event 3 does nothing here.
     void set_generic_holds(bool on) { generic_holds_ = on; }
     bool paused() const { return pause_ != 0; }
     void unpause() { pause_ = 0; }
@@ -211,7 +203,6 @@ private:
     float translation_scale_ = 1.0f;
     bool playing_ = false;
     bool staged_ = false;
-    std::vector<float> holds_;   // sorted times of the argument-less event 3 commands after frame 1
     std::vector<float> all_holds_;  // sorted times of every event 3, for stopping exactly on one
     bool generic_holds_ = false;
     bool ignore_holds_ = false;  // SCRIPTINFO+2741 bit 0, set by Script_FFwd
