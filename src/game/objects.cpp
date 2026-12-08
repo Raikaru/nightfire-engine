@@ -275,14 +275,13 @@ void SpObjects::build() {
             // loops it, mode 64 waits until it is operated and then plays. It is operated by a
             // touch from a class in the mask (2 bullet, 8 player, 16 drone) or by the value channel
             // being on; Action (mask 4, SS_Activate 0x1a9ea8) starts it and turns the channel on.
-            // Ported here: mode 64 on its channel, mode 64 on Action, and mode 1. Not ported: mode 8,
-            // operation by touch (every placed one that uses it is shot, mask 2), p1 = 0 (replay)
-            // and the stop time in p5. Those objects stay still.
+            // In mode 1 it plays to the stop time in p5 and waits there (mode 64 again), or to the
+            // end, where it is finished (p1 set) or waits to be played again from the start.
+            // Not ported: mode 8 and operation by a player or drone touch (masks 8 and 16); nothing
+            // placed uses either. p7 was not read.
             const auto mode = uparam(s, 0);
             const auto mask = uparam(s, 2);
-            const bool by_channel = mode == 0x40 && uparam(s, 3) != 0;
-            const bool by_action = mode == 0x40 && (mask & 4) != 0;
-            if ((by_channel || by_action || mode == 1) && (mask & 0x1a) == 0) {
+            if (mode == 0x40 || mode == 1) {
                 DoorObject motion;
                 motion.placement = i;
                 motion.signal_driven = true;
@@ -291,6 +290,11 @@ void SpObjects::build() {
                 motion.open_sound = uparam16(s, 4);
                 motion.spline = uparam(s, 6) != 0;
                 motion.opening = mode == 1;  // plays from the first update
+                motion.ss_shot = (mask & 2) != 0;
+                motion.ss_writes_channel = (mask & 1) == 0 && motion.open_signal != 0;
+                motion.ss_replay = uparam(s, 1) == 0;
+                motion.ss_stop = float(uparam(s, 5));
+                motion.ss_solid = !level_.chunks()[p.chunk].chunk.models[p.model].collision.empty();
                 doors_.push_back(motion);
             }
             // The object never writes to a channel numbered by its mode. An earlier reading made
@@ -637,6 +641,30 @@ void SpObjects::build() {
                 d.swings_both_ways = ((level_id_ >= 0x07000009 && level_id_ <= 0x0700000b) || phoenix_upper) &&
                     !d.signal_driven && d.flags == 0 && d.path.size() == 3;
                 if (d.signal_driven) d.rate = 1.0f / (ref.aux == 0 ? 75.0f : float(ref.aux));
+                if (d.signal_driven && !d.laser_lock) {
+                    // Sixteen barrel supports on 07000006 and one object on 0700000d are placed
+                    // leaning one way while their first key, read as the door tracks are, leans the
+                    // other: the x and z parts of the rotation come out negated. The original leaves
+                    // an object as placed until it is operated and then puts it on its first key, so
+                    // the two should agree. [INFERENCE: such a track is read with x and z negated.
+                    // Which reading the original's evaluator uses was not read.]
+                    const auto& placed = level_.placements()[d.placement].transform;
+                    float off[2] = {0, 0};
+                    for (int flip = 0; flip < 2; ++flip) {
+                        auto q = d.path[0].quat;
+                        if (flip) { q[0] = -q[0]; q[2] = -q[2]; }
+                        const Mat4 m = quat_trans_to_mat({q[0], q[1], q[2], q[3]}, d.path[0].pos);
+                        for (std::size_t k = 0; k < 11; ++k)
+                            if (k % 4 != 3) off[flip] = std::max(off[flip], std::abs(m[k] - placed[k]));
+                    }
+                    d.path_flip = off[1] < .02f && off[0] >= .02f;
+                }
+                if (d.signal_driven && d.ss_stop > 0) {
+                    // SS_Create rounds the stop time down to a whole number of updates' travel.
+                    const float count = float(d.path.size() - 1);
+                    const float step = count / (ref.aux == 0 ? 75.0f : float(ref.aux));
+                    d.ss_stop_progress = step * float(int(d.ss_stop / step)) / count;
+                }
             }
         }
     }
@@ -832,7 +860,7 @@ void SpObjects::door_pose(DoorObject& d, std::array<float, 16>& out) const {
         for (int k = 0; k < 3; ++k) pos[std::size_t(k)] = a.pos[std::size_t(k)] * w0 + b.pos[std::size_t(k)] * f;
         q = slerp_acc(a.quat, b.quat, f);
     }
-    const float x = q[0], y = q[1], z = q[2], w = q[3];
+    const float x = d.path_flip ? -q[0] : q[0], y = q[1], z = d.path_flip ? -q[2] : q[2], w = q[3];
     Mat4 m = identity();
     m[0] = 1 - 2 * (y * y + z * z);
     m[1] = 2 * (x * y + z * w);
@@ -1634,6 +1662,7 @@ void SpObjects::set_link_byte(const std::array<float, 3>& pos, std::uint8_t valu
     DoorObject* best = nullptr;
     float best_d = 0;
     for (DoorObject& d : doors_) {
+        if (d.ss_shot) continue;  // a lamp or barrel that shares the list, not a door
         const auto pp = placement_pos(d.placement);
         const float dd = dist2(pp, pos);
         if (!best || dd < best_d) {
@@ -1829,13 +1858,46 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
                     sounds_.push_back({0x249, center, true});
                 }
             }
-            if (!d.opening && d.open_signal != 0 && channels_.on(d.open_signal)) {
+            // SS_Update (0x1a9948): operated by a bullet on the object (mask 2) or by its value
+            // channel being on; an operated object whose mask lacks bit 1 turns the channel on, which
+            // is how one shot barrel sets off the rest of its rack.
+            bool shot = false;
+            if (d.ss_shot && d.has_path) {
+                std::array<float, 3> lo{}, hi{};
+                object_bounds(d.placement, lo, hi);
+                for (const ImpactEvent& impact : weapon_events.impacts) {
+                    if (impact.on_body) continue;
+                    // [INFERENCE: the original takes the bullet from the object's own contact list.
+                    // Here a hit on the placement counts, or one within 10 cm of its box for the
+                    // objects that have no collision mesh of their own.]
+                    bool inside = impact.placement == d.placement;
+                    if (!inside && !d.ss_solid) {
+                        inside = true;
+                        for (std::size_t k = 0; k < 3; ++k)
+                            inside = inside && impact.point[k] >= lo[k] - .1f && impact.point[k] <= hi[k] + .1f;
+                    }
+                    shot = shot || inside;
+                }
+            }
+            if (shot && d.ss_writes_channel && !channels_.on(d.open_signal)) channels_.set(d.open_signal, true);
+            const bool operated = shot || (d.open_signal != 0 && channels_.on(d.open_signal));
+            if (!d.opening && operated && !d.laser_lock) {
+                if (std::exchange(d.ss_rewind, false)) d.progress = 0;
                 d.opening = true;
                 if (d.open_sound != 0 && d.open_sound != 0xffff) sounds_.push_back({d.open_sound, center, true});
             }
             if (d.opening) {
+                const float before = d.progress;
                 d.progress = std::min(1.0f, d.progress + d.rate * dt_frames);
                 d.lock_heat = std::max(0.0f, d.lock_heat - 2.0f * dt_frames);
+                if (d.ss_stop_progress > 0 && before < d.ss_stop_progress && d.progress >= d.ss_stop_progress) {
+                    // The stop time: it waits there, in mode 64, to be operated again.
+                    d.progress = d.ss_stop_progress;
+                    d.opening = false;
+                } else if (d.progress >= 1.0f && d.ss_replay && !d.laser_lock) {
+                    d.opening = false;
+                    d.ss_rewind = true;
+                }
             }
         } else if (d.rate > 0) {
             d.rattle_cooldown = std::max(0.0f, d.rattle_cooldown - dt_frames);

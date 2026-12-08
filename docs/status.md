@@ -1467,9 +1467,53 @@ Not checked: anything in play, and whether any consumer still relied on the latc
 idle player never reaches (gated triggers were only forced while their gate was open). Not changed:
 the three class 220 triggers of type 2 on `0700000c`, which the original also clears.
 
+### Class 226 operated by a shot (2026-12-08; lamps, scrolls and gong confirmed in play, barrel racks and pulleys not played)
+
+59 of the 95 placed class 226 objects did nothing: every one with mask 2 (a bullet operates it).
+They are the lamps, scrolls and pictures on `07000001` (16), `07000002` (10, plus the gong) and
+`07000003` (7), the two barrel racks on `07000006` (22) and three pulleys on `0700000c`.
+
+Read from `SS_Create` (0x1a9c58), `SS_Update` (0x1a9948) and the operate test at 0x1a9df8:
+
+- Operated means a contact of a class in the mask this update (bullet 2, player 8, drone 16) or the
+  value channel (p3) being on. An operated object whose mask lacks bit 1 turns its channel on.
+- Mode 64 waits; once operated it starts sound p4 and goes to mode 1, which plays the track at
+  (keys - 1) / duration per update (duration 75 when the path gives none).
+- At the end the time goes back to 0 and the mode to 0 if p1 is set (finished for good) or to 64 if
+  not (it can be operated again). Nothing is evaluated while waiting, so it rests on its last pose.
+- p5 is a stop time in keys, rounded down to whole updates of travel: on reaching it the object
+  waits in mode 64 and carries on from there when operated again. Every placed value (15 to 60) is
+  far past its track's last key (1 to 8), so no placed object ever stops there.
+
+Ported onto the existing motion objects (`DoorObject` with `signal_driven`): the bullet test, the
+channel write, replay and the stop time. So a shot lamp swings and can be shot again, the gong
+plays sound 584, and one shot barrel turns channel 14 or 43 on, which sets off the rest of its rack.
+
+Inferences, marked in the code:
+
+- The bullet is taken from the weapon system's impact on the object's moving collision mesh (all
+  59 have one), not from the object's own contact list.
+- Sixteen barrel supports on `07000006` and one already-ported object on `0700000d` (#112) are
+  placed leaning one way while their first key, read as door tracks are, leans the other (x and z
+  of the rotation negated). A track whose first key only matches the placement that way is now read
+  that way throughout. Which reading the original's evaluator uses was not read. One lock bolt on
+  `0700000c` (#182) and one object on `07000011` (#312) match only the plain reading; every other
+  tracked object matches both.
+
+Checked with a temporary hook (removed) that operated one object as a bullet would: lamp #29 on
+`07000001` plays for 75 updates and plays again 2000 updates later; the gong #293 on `07000002`
+plays with its sound; barrel #354 on `07000006` turns channel 14 on and all 13 objects of that rack
+play; pulley #351 on `0700000c` plays. All 59 rest exactly on their placed pose. Idle traces on all
+21 maps are unchanged and the smoke test passes.
+
+Not checked: a real bullet reaching any of them, how any of it looks, and the barrels' collision as
+they roll. Not ported: mode 8 and operation by a player or drone touch (nothing placed uses either),
+p7, and the end test's extra key of travel (`keys - 1 < int(time)`), which delays a replay slightly.
+
 ### Proposed order for the rest
 
-1. Class 226 operated by a shot, with replay and the stop time, for the objects listed above.
+Nothing left on this list.
+
 
 ## Suspected live bugs hidden by workarounds (from the audit, not confirmed in play)
 

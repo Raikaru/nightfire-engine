@@ -124,6 +124,14 @@ struct DoorObject {
     std::uint16_t open_sound = 0, close_sound = 0, locked_sound = 0;
     std::uint16_t open_signal = 0, cut_signal = 0; // signal-operated track / laser lock
     bool signal_driven = false, laser_lock = false, action_opens = false;
+    // SS_Create (0x1a9c58) fields beyond the value channel, for SS_Update (0x1a9948).
+    bool ss_shot = false;           // +30 & 2: a bullet touching the object operates it
+    bool ss_writes_channel = false; // +30 & 1 clear: being operated turns the value channel on
+    bool ss_replay = false;         // +36 == 0: back to waiting after a play instead of finished
+    bool ss_solid = false;          // has a collision mesh of its own for the bullet to hit
+    bool ss_rewind = false;         // the play ended; the next one starts from the first key
+    float ss_stop = 0;              // +8: param 5, where a play pauses until operated again (keys)
+    float ss_stop_progress = 0;     // the same as a fraction of the track, 0 = none
     float lock_heat = 0, cooling_delay = 0;
     float progress = 0;      // +80: 0 closed .. 1 open (`Door_Interp`)
     float rate = 0;          // +84: 1 / param 4 (or 1 / FRAME_RATE)
@@ -135,6 +143,7 @@ struct DoorObject {
     bool spline = false;     // framelist eval mode (`+112 & 1` from param 4: spline vs keyframe)
     std::uint16_t path_index = 0;  // spline path when !swing
     bool has_path = false;
+    bool path_flip = false;  // the track's rotations are read with x and z negated (see build())
     bool swings_both_ways = false;  // the middle key is closed, either end is open
     bool auto_door = false;  // opens on proximity (`obj+244 & 2`, data: p0 = 2)
     bool drone_only = false;  // shaft ambush doors respond to a guard on the landing
