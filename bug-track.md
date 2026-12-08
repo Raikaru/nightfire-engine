@@ -19,7 +19,8 @@
   - Fixed (2026-12-08, confirmed in play): a player's own weapon handling sounds (reload, clip, shell, chamber) are 3D effects, and with no position given they were played at the map's origin, so they faded with distance from it; the shell sound is low priority and was dropped first. They now play at the player. See `docs/status.md`.
 
 ## The Exchange
-- [ ] Lighting of the truck at the beginning of the mission still looks wrong
+- [x] Lighting of the truck at the beginning of the mission still looks wrong
+  - Closed (2026-12-08) as how the model is: the wood, grille and stripes are textured and the painted panels use plain colour-ramp textures. One known difference left alone: lights are picked with a fixed 3 m radius where the original uses the object's own size. See `docs/status.md`.
 - [x] There's a bypass on the side of the first bridge where a cutscene plays and Bond wall-hugs his way across. Controls are broken for that interaction
 - [x] Same with the wall hug interaction along the castle side wall
   - Fixed (2026-12-08, confirmed in play at both ledges): each ledge has an invisible blocker that its own switch channel turns off while Bond hugs the wall. Bond's write to that channel never reached the mission, so the blocker stayed solid and pushed him back at the window end. The write now goes through (same for wires). See `docs/status.md`, "Ledge blocker".

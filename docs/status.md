@@ -1634,6 +1634,17 @@ wall's end you are standing at lets go). Idle traces on all 21 maps unchanged; s
 Not checked: in play; the second ledge (#299, same channel 113) and the wires, which use the same
 path. Also added: the F7 overlay shows Bond's position, yaw and substate.
 
+### The Exchange truck "looks untextured": nothing found wrong (2026-12-08)
+
+The truck is a script actor, skin `05000005`, nine rigid parts, drawn by the character renderer. Its
+body (`020003be`, 39 boxes, none with the environment-map bit) uses 23 textures. The detailed ones
+(wood, grille, hazard stripes, wheels) show in a capture. The painted panels use small ramp textures
+(16x64 blue, 32x32 red) and near-white ones, so they come out as plain colour. It is lit with the
+cel's ambient (57, 70, 86) and the two closest lights from `lights_for(position, 3.0)`; the 3.0 is
+the port's fixed radius where `Lights_CalcClosestLights` (0x1cb2e0) takes the object's own sphere,
+which for a truck is larger. No reference footage of the original was at hand (the .mov in the
+project root is the port). Closed in `bug-track.md` at the user's call.
+
 ### Flat-looking sniper rifle (confirmed in play 2026-12-08)
 
 Reported on `07000005`: the rifle taken from the first guard (weapon 36, Winter Covert Sniper, skin
