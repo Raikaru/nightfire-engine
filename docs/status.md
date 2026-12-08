@@ -1634,6 +1634,26 @@ wall's end you are standing at lets go). Idle traces on all 21 maps unchanged; s
 Not checked: in play; the second ledge (#299, same channel 113) and the wires, which use the same
 path. Also added: the F7 overlay shows Bond's position, yaw and substate.
 
+### Do guards fire without aiming? Checked, nothing changed (2026-12-08)
+
+Asked after The Exchange: guards hit Bond with guns not pointed at him, and never seem to reload.
+
+- `DroneWeap_Ready2Fire` (0x178c48, `ready2fire`): an aim or fire animation with the weapon raised,
+  and the direction from the muzzle to the target within 0.349 rad (20 degrees; 0.524 for ninjas) of
+  the drone's facing. It always passes within 2 units, while a fire animation plays, or when the
+  drone is dying. The facing is horizontal, so height difference uses up the same 20 degrees.
+- `DroneWeap_FireWeapon` (0x178f68, `fire_weapon`): the round goes from the muzzle towards the
+  target point plus the accuracy offset, not along the barrel. No routine that pitches the gun or
+  the upper body was found by name, and the animation tables vary by previous state, not by pitch.
+- Reload: `Drone+0xbbc` counts rounds, each shot takes one, and at zero the Aim*Reload states play
+  the reload and refill. Clip sizes by weapon set: 64 for most Exchange guards (set 0x16), 5 for the
+  snipers (0x24), 8 or 12 for pistol sets, 10000 for one group.
+
+Measured with a temporary hook (removed) on `07000005`, Bond jumping every 90 updates between two
+spots near the gate guards: 39 shots from two guards, all with the facing within 20 degrees of Bond
+(30 within 10, 9 between 10 and 19), all in an aim animation. A capture shows the guard shouldering
+his rifle towards Bond. Not checked: guards well above or below Bond, snipers, other maps.
+
 ### The Exchange truck "looks untextured": nothing found wrong (2026-12-08)
 
 The truck is a script actor, skin `05000005`, nine rigid parts, drawn by the character renderer. Its
