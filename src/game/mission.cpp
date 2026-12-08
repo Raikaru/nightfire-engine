@@ -385,8 +385,10 @@ void MissionSystem::pre_tick(World& world, const std::vector<bool>& use, FrameTi
     // A script object is a new copy of its model, posed from the script player alone. Posing the
     // template placement instead put a second drawn copy and its boxes wherever the template is
     // parked: in the middle of the rig on 0700001b (which knocked Bond about), and 20 away from the
-    // real outside lift and beside the vent grate on 0700000b.
-    const bool hide_templates = (level_id_ == kSpaceStation || level_id_ == 0x0700000b) &&
+    // real outside lift and beside the vent grate on 0700000b, and a few metres from the start
+    // lift's doors and a hatch on 0700000a and from two objects on 07000009.
+    const bool hide_templates = (level_id_ == kSpaceStation || level_id_ == 0x07000009 ||
+                                 level_id_ == 0x0700000a || level_id_ == 0x0700000b) &&
                                 SpObjects::sp_generic_script_players(level_id_);
     objects_->update_script_entities(script_ents, hide_templates);
     update_escape_copter(world, weapon_events, timing);

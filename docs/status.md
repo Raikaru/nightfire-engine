@@ -1352,9 +1352,11 @@ three-stage couplings worked), two causes were found and fixed:
   sits at local z 23 to 27) about 20 from the real car, a second vent grate `020006d9` 0.6 from the
   real one (template 250) and one at the map origin (template 248), and `02000a8b` 10 below its
   script copy. With the layer off for templates a player put on the car top by a temporary hook
-  (removed) is carried from y 16 to 53. Not seen in a picture. Still doubled the same way, not
-  changed: `0700000a` (`020005e1`/`e0` 1.2 apart, `02000750` 4 apart) and `07000009`
-  (`020005ea`/`ed` 2.5 apart).
+  (removed) is carried from y 16 to 53. Not seen in a picture.
+- Then also on `0700000a` (`020005e1`/`e0`, the start lift's doors, layer copy 1.2 away; `02000750`,
+  layer copy about 4 away) and `07000009` (`020005ea`/`ed`, layer copy 2.5 away). Idle traces and
+  logs over 3000 updates are identical before and after on both; nothing else was checked there. The
+  maps outside Night Shift and the space station still use the layer for templates.
 
 What the "debris" was on the old path: the sixteen `06000832` objects are the solar panels under the
 start point (6.4 by 7, drifting 45 away along their normal over 595 frames); the old path played all
