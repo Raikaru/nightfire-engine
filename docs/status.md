@@ -1213,8 +1213,8 @@ a ring of Touch volumes at mid height that the outside lift carries Bond through
 channel 87 comes on at the end of the roof cutscene. With 120 latched from the ride, 121 came on the
 moment 87 did.
 
-Now behind a per-map switch, `SpObjects::touch_triggers_momentary` (override
-`NF_TOUCH_MOMENTARY=all|none`), on for `0700000b` only: class 235 outputs are cleared before the
+First put behind a per-map switch, `SpObjects::touch_triggers_momentary`, on for `0700000b` only
+(on every map since 2026-12-07, see "Touch triggers momentary on every map"): class 235 outputs are cleared before the
 touches are sampled, and they and the AND/OR outputs fed by them are kept out of the drone-side
 channel mirror so the clear holds. Checked headlessly with channel 120 preset and the cutscene run:
 with the switch off, channel 121 comes on one update after 87, the fall scene starts and channel 98
@@ -1433,10 +1433,43 @@ in play. Left alone because it still runs on the generic path: every unguarded p
 (shaft charge, shuttle lift rider, gondola, Countdown hatch, laser tests, `script_origin`), and
 scripts started outside a script player, which still ignore event 3 (`generic_holds` off).
 
+### Touch triggers momentary on every map (2026-12-07, played and confirmed)
+
+`Trigger_Calc` is not per level, so the per-map switch is gone: every class 235 trigger with an
+output channel is cleared each update and is on only while touched. The `NF_TOUCH_MOMENTARY` override was deleted after the user's replay. Countdown's
+hand-picked list of return plates (12, 15, 17, 18, 33, 42) is covered by the rule and removed.
+
+One real fault found on the way: the port ran all triggers in one loop in placement order, so a
+trigger placed before the Touch volume that feeds it read the channel just after the clear and
+never saw the touch. On `07000001` that is the exit to `07000002` (load point #18, touch volume
+#180, channel 16): with momentary on it never fired. `Trigger_Calc` updates the type-2 triggers in a
+pass of their own straight after the clear; the port now does the same.
+
+Checked with a temporary hook (removed) that held each Touch channel on for updates 200 to 400, old
+latching against momentary, on all 20 other maps (60 channels on 13 maps; `04`, `09`, `13`, `15`,
+`16`, `1b`, `4a` have none that write a channel):
+
+- `07000001` channel 16: the exit fires in both.
+- 55 channels differ only by the channel going off again at update 400.
+- `07000005` channel 114 (drone touch, mask 16): latched, channel 116 and sound 228 follow at
+  update 5413; momentary, they do not, because no drone is in the volume by then.
+- `07000007` 138, `0700000c` 36, `0700000d` 9: latched, music event 13 was sent every update for
+  the rest of the run; momentary, only while touched.
+- Idle runs without the hook: `07000005` channel 125 goes off at update 107 and `0700000d` channel 77
+  goes off and on (2, 801, 4302) where both used to stay on. Nothing else in those logs changes, and
+  the other 19 maps are byte-identical to before.
+
+Also added from the same routine: on `07000005`, channel 164 (the alarm OR) sets channel 111 and it
+stays set. No placed object reads 111 and what does was not found, so its effect is unknown; the
+idle run is unchanged. (`0700000b`'s 52 sets 45 was already there.)
+
+Not checked: anything in play, and whether any consumer still relied on the latch in a state the
+idle player never reaches (gated triggers were only forced while their gate was open). Not changed:
+the three class 220 triggers of type 2 on `0700000c`, which the original also clears.
+
 ### Proposed order for the rest
 
-1. Momentary Touch triggers on the other maps, one at a time (`touch_triggers_momentary`).
-2. Class 226 operated by a shot, with replay and the stop time, for the objects listed above.
+1. Class 226 operated by a shot, with replay and the stop time, for the objects listed above.
 
 ## Suspected live bugs hidden by workarounds (from the audit, not confirmed in play)
 

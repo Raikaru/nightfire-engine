@@ -241,8 +241,6 @@ public:
         bool shot = false;                      // SP_Hit bit 2 gathered this tick
         float hit_damage = 0;                   // SP_GetHitDamage gathered this tick
     };
-    // Per-map switch: Touch triggers (class 235) are on only while touched, as in Trigger_Calc.
-    static bool touch_triggers_momentary(std::uint32_t level);
     // One live script entity (`Script_CreateEntity`): model hash + interpolated key pose.
     // Entity hashes name models (`SP_SetPosRot` drives the object); poses are key offsets
     // composed with the placement transform.

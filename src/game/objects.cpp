@@ -45,7 +45,6 @@ float dist2(const std::array<float, 3>& a, const std::array<float, 3>& b) {
 constexpr std::uint32_t kCountdownBase = 0x07000014;
 constexpr std::uint16_t kControlCenterEntered = 8;
 constexpr std::uint16_t kRookScene = 9;
-constexpr std::array<std::uint16_t, 6> kCountdownReturnPlates{12, 15, 17, 18, 33, 42};
 constexpr std::uint16_t kRookDeployment = 74;
 constexpr std::uint16_t kRookApproach = 13;
 constexpr std::uint32_t kDeltaSector = 0x07000015;
@@ -92,20 +91,6 @@ const StaticInstance* SpObjects::statics(std::size_t placement) const {
 std::array<float, 3> SpObjects::placement_pos(std::size_t placement) const {
     const Placement& p = level_.placements()[placement];
     return {p.transform[12], p.transform[13], p.transform[14]};
-}
-
-bool SpObjects::touch_triggers_momentary(std::uint32_t level) {
-    // Development override, as for the script-player path: NF_TOUCH_MOMENTARY=all|none.
-    if (const char* mode = std::getenv("NF_TOUCH_MOMENTARY")) {
-        if (std::string_view(mode) == "all") return true;
-        if (std::string_view(mode) == "none") return false;
-    }
-    switch (level) {
-    case 0x0700000b:  // Night Shift, executive floor and roof
-        return true;
-    default:
-        return false;
-    }
 }
 
 void SpObjects::build() {
@@ -197,17 +182,10 @@ void SpObjects::build() {
                 t.type = 1;
                 t.gate_channel = kGeneratorPowerCut;
             }
-            if (level_id_ == kCountdownBase && t.type == 2 && (t.touch_mask & 8) &&
-                std::find(kCountdownReturnPlates.begin(), kCountdownReturnPlates.end(), t.out_channel) !=
-                    kCountdownReturnPlates.end()) {
-                t.momentary = true;
-                transient_channels_[t.out_channel] = true;
-            }
             // Trigger_Calc (0x1b1900) clears the output of every type-2 trigger each update before
             // Trigger_Update ORs the touches back in, so a Touch trigger (class 235) is on only while
-            // something is inside it; TouchOnce (class 234) is the latch. The port latched both. This
-            // is switched on per map, like the script-player path, so each can be replayed.
-            if (cls == 235 && t.type == 2 && touch_triggers_momentary(level_id_) && t.out_channel != 0 &&
+            // something is inside it; TouchOnce (class 234) is the latch.
+            if (cls == 235 && t.type == 2 && t.out_channel != 0 &&
                 t.out_channel < 256) {
                 t.momentary = true;
                 transient_channels_[t.out_channel] = true;
@@ -664,17 +642,15 @@ void SpObjects::build() {
     }
     // These outputs are driven by the object circuit. The drone-side channel
     // mirror must not latch a previous frame's trip or camera signal back on.
-    if (!laser_trips_.empty() || level_id_ == 0x07000014 || touch_triggers_momentary(level_id_)) {
-        for (const Sensor& sensor : sensors_)
-            if (sensor.alarm_channel < 256) transient_channels_[sensor.alarm_channel] = true;
-        for (const TriggerObject& mux : multiplex_) {
-            if ((mux.type == 3 || mux.type == 12) && mux.out_channel < 256 &&
-                std::any_of(std::begin(mux.inputs), std::end(mux.inputs), [&](int input) {
-                    return input != 0 && input < 256 && transient_channels_[std::size_t(input)];
-                })) transient_channels_[mux.out_channel] = true;
-        }
-        transient_channels_[0] = false;
+    for (const Sensor& sensor : sensors_)
+        if (sensor.alarm_channel < 256) transient_channels_[sensor.alarm_channel] = true;
+    for (const TriggerObject& mux : multiplex_) {
+        if ((mux.type == 3 || mux.type == 12) && mux.out_channel < 256 &&
+            std::any_of(std::begin(mux.inputs), std::end(mux.inputs), [&](int input) {
+                return input != 0 && input < 256 && transient_channels_[std::size_t(input)];
+            })) transient_channels_[mux.out_channel] = true;
     }
+    transient_channels_[0] = false;
     for (Searchlight& light : searchlights_) {
         float beam_distance = 9.0f, pool_distance = 9.0f;
         for (std::size_t i = 0; i < level_.placements().size(); ++i) {
@@ -1995,7 +1971,12 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
     for (const auto& trigger : triggers_)
         if (trigger.momentary) channels_.set(int(trigger.out_channel), false);
     // ---- touch triggers ----
+    // Trigger_Calc (0x1b1900) updates every type-2 trigger in one pass of its own, straight after
+    // clearing their outputs, so every other trigger reads the channels with all touches ORed in
+    // whatever the order of the objects (the exit on 07000001 is placed before its touch volume).
+    for (int pass = 0; pass < 2; ++pass)
     for (TriggerObject& t : triggers_) {
+        if ((t.type == 2) != (pass == 0)) continue;
         if (t.gate_channel != 0 && !channels_.on(int(t.gate_channel))) continue;
         if (channels_.on(t.disable_channel)) continue;
         const bool mesh_trigger = (t.type == 1 || t.type == 2) && trigger_meshes_[t.placement];
@@ -2142,6 +2123,8 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
     // Tower C's Trigger_Calc starts the roof scene once the two files
     // objectives are complete and Bond uses the west stairwell door.
     if (level_id_ == 0x0700000b && channels_.on(52)) channels_.set(45, true);
+    // The same routine's other level case: on The Exchange's first map channel 164 (the alarm) sets 111.
+    if (level_id_ == 0x07000005 && channels_.on(164)) channels_.set(111, true);
     tick_switches(touchers, use_pressed);
     for (MusicTrigger& trigger : music_triggers_) {
         if (trigger.retired) continue;
