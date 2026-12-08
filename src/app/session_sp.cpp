@@ -1455,7 +1455,8 @@ struct SpSession::Impl {
         const FrontendResult& r = menu.result();
         if (r.action == FrontendResult::Action::Resume) return std::nullopt;
         if (r.action == FrontendResult::Action::RestartMission) return SpResult{SpExit::Restart};
-        return SpResult{SpExit::QuitToMenu};
+        // "Quit" on the pause menu or the mission-failed page goes back to the mission list.
+        return SpResult{SpExit::MissionSelect};
     }
 
     std::optional<SpResult> continuation() const {

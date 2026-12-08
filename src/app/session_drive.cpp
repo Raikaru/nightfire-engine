@@ -3024,7 +3024,8 @@ struct DriveSessionApp::Impl {
         const FrontendResult& r = menu.result();
         if (r.action == FrontendResult::Action::Resume) return std::nullopt;
         if (r.action == FrontendResult::Action::RestartMission) return DriveResult{DriveExit::Restart};
-        return DriveResult{DriveExit::QuitToMenu};
+        // "Quit" on the pause menu goes back to the mission list.
+        return DriveResult{DriveExit::MissionSelect};
     }
 };
 

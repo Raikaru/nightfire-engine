@@ -9,7 +9,8 @@
 - [x] Bond's left hand in First Person seems to not be implemented (for reload anims, the watch gadget, etc)
   - Fixed (uncommitted at the time of writing): the left arm was animated correctly but the renderer deliberately hid every arm except the one holding the weapon. Verified with screenshots of the PP7 reload and the watch, then confirmed in play (2026-12-03).
 - [ ] Alt fire anims not complete (i.e. the Wolfram PP7 silencer screw-on animation)
-- [ ] Quitting a mission should return you to the missions menu, not to the start screen.
+- [x] Quitting a mission should return you to the missions menu, not to the start screen.
+  - Fixed (2026-12-08, confirmed in play): Quit on the pause menu or the mission-failed page, on foot and driving, now opens the mission list.
 - [ ] Reload sounds for some guns (i.e. the shotgun) not playing
 
 ## The Exchange

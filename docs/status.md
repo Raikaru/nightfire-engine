@@ -1560,6 +1560,14 @@ Not ported: a placed gun also considers NPCs and helicopters as targets (the fla
 were not identified); the smoke and the death emitter; the scramble by weapons 74 and 76 (state 5);
 manning the gun (state 7).
 
+### Quitting a mission goes to the mission list (confirmed in play 2026-12-08)
+
+The pause menu's Quit (and the mission-failed page's) returned `QuitToMenu`, which the front end
+shows as the start screen. `SpSession::run_menu` and the driving session's `run_menu` now return
+`MissionSelect`, the exit already used after the results screen. Closing the window is unchanged.
+A mission started with `--mission` from the command line now also lands on the mission list when
+quit. Not checked: needs a person at the menu.
+
 ### The click that recaptures the mouse fired the weapon (confirmed in play 2026-12-08)
 
 `LocalPad` read the mouse buttons from `SDL_GetMouseState` as soon as it was captured, so the press
