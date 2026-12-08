@@ -35,8 +35,9 @@
 - [x] A sniper and some enemies in the garden area begin to shoot at you before you ever are visible to them (i.e. while you're still in the bathhouse)
   - Still happens after the rotation fix `068f0ca` (retested 2026-12-03), so the rotated AI visibility volumes were not the cause.
   - No longer happens (2026-12-08): three replays could not reproduce it, and neither could headless runs from the bathhouse entrance. Which earlier change fixed it is not known. The app now prints each guard's first sighting with both positions to the terminal, for use if it comes back.
-- [ ] Map geometry: hole in the floor near the kitchen (collision still fine, player doesn't fall through)
+- [x] Map geometry: hole in the floor near the kitchen (collision still fine, player doesn't fall through)
   - Still present after the rotation fix `068f0ca` (retested 2026-12-03), so it is not a rotated floor piece.
+  - Fixed (2026-12-08, confirmed in play): it was not missing geometry. A floor shadow sheet for the corridor between the dining room and kitchen was drawn before its room, over the sky, and then stopped the floor being drawn under it. Rooms are now drawn before the pieces inside them.
 
 ## Phoenix Fire
 - [x] The ronin turrets aim perfectly at you even when you're behind a wall, and the moment you expose yourself they begin to fire. in the real game there is a spin up period for them.

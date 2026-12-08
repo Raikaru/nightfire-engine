@@ -441,6 +441,14 @@ void LevelRenderer::classify_placements() {
         else if (model.flags & kModelAlphaList) alpha_.push_back(item);
         else world_.push_back(item);
     }
+    // Rooms before the pieces that sit in them. A floor shadow such as 07000002's 'room_dining_shadow'
+    // is a nearly clear blended sheet that writes depth just above its floor; placed before its room
+    // in the map, it was drawn over the sky and then kept the floor from being drawn under it.
+    // [INFERENCE: the original's order within View_AddCels was not read; rooms are the statics with
+    // flag 0x4000 (classes 0x47 and 0x23).]
+    std::stable_partition(world_.begin(), world_.end(), [&](const Item& item) {
+        return (statics[item.placement->instance].flags & 0x4000) != 0;
+    });
     fit_key_direction();
     std::stable_sort(sky.begin(), sky.end(), [](const SkyEntry& a, const SkyEntry& b) { return a.item.slot < b.item.slot; });
     for (const auto& s : sky) (s.layer == 1 ? sky_behind_ : sky_front_).push_back(s.item);

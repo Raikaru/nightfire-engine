@@ -1634,6 +1634,22 @@ wall's end you are standing at lets go). Idle traces on all 21 maps unchanged; s
 Not checked: in play; the second ledge (#299, same channel 113) and the wires, which use the same
 path. Also added: the F7 overlay shows Bond's position, yaw and substate.
 
+### "Hole in the floor" by the Double Cross kitchen (confirmed in play 2026-12-08)
+
+At Bond -20.3, 6.5, -31.9 on `07000002` (read off F7) a blue rectangle shows in the red carpet of
+`room_corry_dining2` (#380). The floor is there (batches 3 and 10, texture 79, y 5.34). The blue is
+the sky showing through `room_dining_shadow` (#304): a blended floor-shadow sheet with vertex alpha
+around 4/128 that writes depth and lies just above the floor. `LevelRenderer` draws the world list
+in placement order with each batch's own state, #304 comes before #380, so the sheet was blended
+over the sky and its depth then rejected the floor. Hiding #304 with a temporary hook made the hole
+go away, which is what identified it.
+
+Fix: `classify_placements` moves rooms (statics with flag 0x4000, classes 0x47 and 0x23) ahead of
+the other world items, keeping the order otherwise ([INFERENCE]: the original's order inside
+`View_AddCels` was not read). A capture from the same spot shows the carpet with a faint shadow.
+Smoke test passes. Not checked: other maps by eye. `src/render/level_renderer.cpp` also carries
+another session's uncommitted texture-override change; only this hunk is mine.
+
 ### Weapon handling sounds played at the map origin (confirmed in play 2026-12-08)
 
 Reported again with detail: emptying the shotgun, each shell going in is silent while the rack is
