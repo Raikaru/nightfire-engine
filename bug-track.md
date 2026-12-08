@@ -18,7 +18,8 @@
 - [ ] Lighting of the truck at the beginning of the mission still looks wrong
 - [ ] There's a bypass on the side of the first bridge where a cutscene plays and Bond wall-hugs his way across. Controls are broken for that interaction
 - [ ] Same with the wall hug interaction along the castle side wall
-- [ ] The tightrope in that section doesn't play the suspense music 
+- [x] The tightrope in that section doesn't play the suspense music 
+  - Fixed (2026-12-08, confirmed in play): the original sends the sneaking music event on every update Bond is on a wire or shuffling along a ledge; the port never sent it. Now it does, for both.
 
 ## Double Cross
 - [ ] For cutscenes, enemies do not have any guns in their hands

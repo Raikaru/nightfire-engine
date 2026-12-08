@@ -1560,6 +1560,13 @@ Not ported: a placed gun also considers NPCs and helicopters as targets (the fla
 were not identified); the smoke and the death emitter; the scramble by weapons 74 and 76 (state 5);
 manning the gun (state 7).
 
+### Tightrope and ledge music (confirmed in play 2026-12-08)
+
+`Player_Wire` (0x197658) and `Player_Creep` (0x1969d0) each call `Music_Event(13, 1)` at the top of
+every update. The music director already had event 13 (`kSneaking`) in its level scripts and clears
+events each update, but nothing in the port sent it. `MissionSystem::tick` now sends it while Bond's
+substate is Wire or Creep. Not checked: a headless run has no one on a wire.
+
 ### NPC chatter (confirmed in play 2026-12-08 on Double Cross and Phoenix Fire)
 
 Reported: chatter works early in The Exchange and not at all for the Yakuza on Double Cross,

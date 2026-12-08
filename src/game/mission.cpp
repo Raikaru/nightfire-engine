@@ -1236,6 +1236,11 @@ void MissionSystem::tick(World& world, FrameTiming timing) {
         });
         if (pending_alarm) music(audio::music_event::kAlert, audio::music_event::kPendingGuardAlarm);
     }
+    // Player_Wire (0x197658) and Player_Creep (0x1969d0) send Music_Event(13, 1) on every update Bond
+    // hangs on a wire or shuffles along a ledge.
+    if (const Player* bond = world.player(0); bond && bond->alive() &&
+        (bond->substate == SubState::Wire || bond->substate == SubState::Creep))
+        music(audio::music_event::kSneaking, 1);
     // Mission_MonitorObjectives (0x182b58): channel 96 is the protected
     // civilian death signal, including Mayhew's authored death channel.
     if (channels_.on(sp::kProtectedCivilianDeathChannel)) fail_mission(0x04000034);
