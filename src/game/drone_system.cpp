@@ -258,7 +258,7 @@ Drone& DroneSystem::spawn(SpawnInfo info) {
     d->ext = std::move(info.ext);
     d->yaw = info.yaw;
     d->mv.dest_angle = info.yaw;   // no steering target yet: keep facing
-    d->pos = {info.feet[0], info.feet[1] + d->stand_height, info.feet[2]};
+    d->pos = {info.feet[0], info.feet[1] + (info.feet_is_origin ? 0.0f : d->stand_height), info.feet[2]};
     d->smi.cur = d->smi.prev = d->smi.next = d->smi.saved = kStateGlobal;
     d->smi.entry_time = now();
 

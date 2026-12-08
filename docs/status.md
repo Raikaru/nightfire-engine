@@ -1634,6 +1634,25 @@ wall's end you are standing at lets go). Idle traces on all 21 maps unchanged; s
 Not checked: in play; the second ledge (#299, same channel 113) and the wires, which use the same
 path. Also added: the F7 overlay shows Bond's position, yaw and substate.
 
+### NPCs appeared a body-height above the floor (confirmed in play 2026-12-08)
+
+Reported on `07000001`: the guards who come in after the second hallway cutscene appear in the air
+and drop. Measured with a temporary hook (removed): the four drones enabled at update 2120 stood at
+y 7.46 with the floor at 5.34, feet 1.08 up, and settled 0.7 to 1.5 lower about 28 updates later.
+`SpSystem::spawn_npc` passed the static's position as `SpawnInfo::feet` and `DroneSystem` added the
+stand height (1.03) to it. On the disc a placed NPC's position is about 1.1 above its floor (most of
+`05`, `09`, `11`, `14` sampled), which is where the drone's centre rests: it is the object position,
+not the feet. Every placed or spawner-made NPC therefore started 1.03 too high; ones that are
+simulated from the start had fallen before anyone looked, ones that are hidden until a cutscene ends
+fell in view. `SpawnInfo::feet_is_origin` now marks those, and they start at the authored height.
+[INFERENCE: the original's create routine was not read; the data's own heights are the evidence.]
+
+After: the same four appear with feet 0.05 above the floor and settle within one update, moving
+0.03 to 0.11. Sampled drops on `05`, `11` and `14` are all under 0.13. The idle-player runs differ
+on eight maps because guards start fighting about half a second sooner (on `07000001` the idle
+player is now killed inside the 12000 updates); none crashes and the smoke test passes. Not
+checked: in play; NPCs authored well above a floor, which still fall as far as the data puts them.
+
 ### Do guards fire without aiming? Checked, nothing changed (2026-12-08)
 
 Asked after The Exchange: guards hit Bond with guns not pointed at him, and never seem to reload.

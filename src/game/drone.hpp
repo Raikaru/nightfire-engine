@@ -146,6 +146,9 @@ struct DroneLook {
 // Everything needed to create a drone (DIVars: pos/rot + level_tag params, spec §1.2).
 struct SpawnInfo {
     Vec3 feet{};                     // spawn position on the floor
+    // `feet` is the object's own position (obj+0x30, the body centre), as authored for a placed NPC or
+    // a spawner template, not a point on the floor.
+    bool feet_is_origin = false;
     float yaw = 0;
     std::uint32_t skin_hash = 0;     // DIVars+0x34
     std::uint32_t script_id = 0x6000000;   // DIVars+0x38 (0x6000000 = none)

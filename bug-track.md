@@ -18,6 +18,9 @@
 - [x] Reload sounds for some guns (i.e. the shotgun) not playing
   - Fixed (2026-12-08, confirmed in play): a player's own weapon handling sounds (reload, clip, shell, chamber) are 3D effects, and with no position given they were played at the map's origin, so they faded with distance from it; the shell sound is low priority and was dropped first. They now play at the player. See `docs/status.md`.
 
+- [x] Enemies appear above the ground and drop, most visibly after the second hallway cutscene on Double Cross's first section
+  - Fixed (2026-12-08, confirmed in play): an NPC's authored position is its body centre, about 1.1 above the floor; the port took it for the feet and added the body height again. They now appear within 5 cm of where they rest. See `docs/status.md`.
+
 ## The Exchange
 - [x] Lighting of the truck at the beginning of the mission still looks wrong
   - Closed (2026-12-08) as how the model is: the wood, grille and stripes are textured and the painted panels use plain colour-ramp textures. One known difference left alone: lights are picked with a fixed 3 m radius where the original uses the object's own size. See `docs/status.md`.

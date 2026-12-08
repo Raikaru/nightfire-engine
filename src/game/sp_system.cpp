@@ -359,6 +359,10 @@ Drone* SpSystem::spawn_npc(const SpNpcSpec& spec, std::uint32_t static_index, co
 
     drone::SpawnInfo info;
     info.feet = feet ? *feet : spec.pos;
+    // An NPC's static carries the object position: on the disc it sits about 1.1 above the floor,
+    // which is where the drone's body centre rests (stand height 1.03). Taking it for the feet put
+    // every placed or spawned NPC a body-height too high, and it dropped the moment it was enabled.
+    info.feet_is_origin = feet == nullptr;
     info.yaw = spec.yaw;
     info.skin_hash = r.skin;
     info.script_id = r.script;
