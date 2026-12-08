@@ -1560,6 +1560,15 @@ Not ported: a placed gun also considers NPCs and helicopters as targets (the fla
 were not identified); the smoke and the death emitter; the scramble by weapons 74 and 76 (state 5);
 manning the gun (state 7).
 
+### Loading screen text shadow (confirmed in play 2026-12-08)
+
+`TextRenderer::draw` lays the text out once per copy: shadow or outline, highlight, then the text.
+The inline marker 0xBA switches to the two highlight colours inside `layout`, and it did so in every
+copy, so the shadow of a line such as the section loading screen's "Objective: ..." was drawn in the
+text's own colours one pixel off. The shadow, outline and highlight copies now ignore the marker's
+colour ([INFERENCE] that this is what the original does; its text routine was not read). Not
+checked: no capture of a loading screen was made.
+
 ### Ledge blocker stays solid while hugging the wall (confirmed in play at both ledges, 2026-12-08)
 
 Reported on `07000005` at the window ledge ('Wall Hug Window', #35): after pressing Action to hug
