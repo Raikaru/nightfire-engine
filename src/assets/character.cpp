@@ -748,11 +748,25 @@ const SkinDef* CharacterBank::find_skin(std::string_view key) const {
 }
 
 bool model_envmapped(const Model& model) {
+    // DrawThisBox (0x1230d8) hands FillMatrixChainRot (0x122310) the box it is drawing, and that box's
+    // flag (+0x34 bit 0) is the one tested: the flag belongs to each drawn (leaf) box, not to the
+    // model. A one-box model such as a suppressor is its own leaf. The covert sniper rifle's body
+    // has the bit on its root box only, with three plain leaves under it, and is not environment
+    // mapped. [The mesh carries one flag here, so a model counts only when every leaf has the bit;
+    // none was seen with some leaves set and others not.]
     if (model.gfx.size() <= 0x20) return false;
     const auto info = load<std::uint32_t>(model.gfx, 4);
-    const std::size_t box = load<std::uint32_t>(model.gfx, info + 4);
-    if (box + 0x38 > model.gfx.size()) return false;
-    return (load<std::uint32_t>(model.gfx, box + 0x34) & 1) != 0;
+    const std::size_t count = load<std::uint32_t>(model.gfx, info);
+    const std::size_t boxes = load<std::uint32_t>(model.gfx, info + 4);
+    bool any = false;
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::size_t box = boxes + i * 0x38;
+        if (box + 0x38 > model.gfx.size()) return false;
+        if (load<std::int32_t>(model.gfx, box + 0x18) != -1) continue;  // not a leaf: nothing is drawn for it
+        if ((load<std::uint32_t>(model.gfx, box + 0x34) & 1) == 0) return false;
+        any = true;
+    }
+    return any;
 }
 
 const SkinnedMesh& CharacterBank::skinned_mesh(ModelRef r) {

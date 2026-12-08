@@ -620,10 +620,11 @@ std::size_t validate_chars(GameFiles& gf, const std::filesystem::path& gamedir) 
         std::printf("FAIL unexpected script header flags present\n");
         ++failures;
     }
-    // 876 environment-mapped models on the disc (weapons/characters/glass); the count pins the box-flag parser.
+    // 803 environment-mapped models on the disc (weapons/characters/glass); the count pins the box-flag parser.
+    // (876 have the bit on box 0; 73 of those have it on a root that is not a leaf, with plain leaves below.)
     std::printf("            %zu environment-mapped models decoded\n", env_models);
-    if (env_models != 876) {
-        std::printf("FAIL envmapped model count %zu, want 876\n", env_models);
+    if (env_models != 803) {
+        std::printf("FAIL envmapped model count %zu, want 803\n", env_models);
         ++failures;
     }
     std::printf("            %zu frames sampled; %zu sequences for skeletons absent from their bin, %zu script sequence refs absent from their bin\n",

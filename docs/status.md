@@ -1634,6 +1634,20 @@ wall's end you are standing at lets go). Idle traces on all 21 maps unchanged; s
 Not checked: in play; the second ledge (#299, same channel 113) and the wires, which use the same
 path. Also added: the F7 overlay shows Bond's position, yaw and substate.
 
+### Flat-looking sniper rifle (confirmed in play 2026-12-08)
+
+Reported on `07000005`: the rifle taken from the first guard (weapon 36, Winter Covert Sniper, skin
+`05000043`) is flat green and white. Its body part 'Case' (`020003e9`) has 38 batches over seven
+textures, so it is textured. The port read the environment-map bit (box +0x34 bit 0) from box 0 and
+applied it to the whole mesh; with it set, UVs come from the camera axes and every texture smears
+into one tone. 'Case' has five boxes: the root (not a leaf) has the bit, its three leaves do not.
+`DrawThisBox` (0x1230d8) passes the box it draws to `FillMatrixChainRot` (0x122310), which tests
+that box's own flag (0x1224f8), so the bit is per drawn box. `model_envmapped` now requires every
+leaf to have it; one-box parts such as the suppressors are unchanged. A capture shows the white
+stock and a black scope with its lens. 73 models on the disc are in the rifle's situation (the
+validation census of environment-mapped models goes from 876 to 803, updated in `nfdump_chars.cpp`).
+Smoke test passes. Not checked: in play; which the other 72 models are and how they now look.
+
 ### "Hole in the floor" by the Double Cross kitchen (confirmed in play 2026-12-08)
 
 At Bond -20.3, 6.5, -31.9 on `07000002` (read off F7) a blue rectangle shows in the red carpet of
