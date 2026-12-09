@@ -53,6 +53,13 @@ public:
     // drone or bot fired since the last call holds a muzzle light in front of it, like the player's.
     void track_drone_shots(const drone::DroneSystem& drones);
 
+    // Enhanced bullet impacts, not in the original (which leaves a soft dot, two sparks and a puff
+    // whatever was hit). `atlas` is the art sheet built by tools/art/impacts.sh (nullptr turns them
+    // off): a hit then leaves a mark made for its material and throws what that material would throw
+    // (sparks and a flash of light off metal, splinters off wood, chips and dust off stone, shards
+    // off glass, a puff off snow, earth and cloth). The Texture must outlive this object.
+    void set_impact_art(const Texture* atlas) { impact_art_ = atlas; }
+
     void consume(const WeaponEvents& events);   // CPU only: safe to call in headless scripted loops
     void emit_aircraft_smoke(const Vec3& position);
     void tick(float mul, const std::vector<Projectile>& projectiles);  // advance visual state once per logic tick
@@ -69,6 +76,22 @@ public:
         float size = 0.22f, age = 0, ttl = 1200;
         std::uint32_t gfx = 0;   // sprite hash; uploaded lazily at draw (consume runs headless, no GL)
         float previous_age = 0;
+        int art = -1;            // enhanced: cell of the impact atlas (ImpactArt * 4 + variation), -1 = gfx
+        float turn = 0;          // enhanced: rotation about the normal, radians
+        float light = 1;         // enhanced: brightness of the room it is in (the art is drawn fully lit)
+    };
+    // What the impact atlas holds, in its order: four marks (512 texels each), then six particle
+    // sheets (256 each), every one a 2x2 grid of variations.
+    enum ImpactArt { kMarkMetal, kMarkWood, kMarkStone, kMarkGlass, kSparks, kFlash, kDust, kSplinters, kChips, kShards };
+    // Enhanced: one thrown piece or glow. Moves under gravity and drag, turns, fades out at the end.
+    struct Piece {
+        Vec3 pos{}, previous_pos{}, vel{};   // vel per 60 Hz frame
+        float gravity = 0, drag = 1;         // per frame: vel.y -= gravity, vel *= drag
+        float size = 0.1f, grow = 0, turn = 0, spin = 0;
+        float age = 0, previous_age = 0, ttl = 20;
+        std::array<float, 4> color{1, 1, 1, 1};
+        int art = 0;
+        bool additive = false;
     };
     struct Puff {
         Vec3 pos{}, vel{};
@@ -133,6 +156,14 @@ public:
     std::vector<Decal> decals_;
     std::vector<WeaponEvents::Beam> beams_;
     std::vector<Puff> puffs_;
+    const Texture* impact_art_ = nullptr;
+    unsigned impact_texture_ = 0;
+    std::vector<Piece> pieces_;
+    std::minstd_rand impact_rng_{0x1A7AC7};   // its own generator, like flash_rng_: the game RNG stays deterministic
+    float impact_rand(float lo, float hi);
+    bool enhanced_impact(const ImpactEvent& impact);   // false: this surface keeps the original effect
+    unsigned impact_texture();                          // uploads the atlas on first use
+    static std::array<float, 4> impact_uv(int art);
     std::array<bool, World::kMaxPlayers> muzzle_flash_added_{};
     struct HeldFlash {
         Vec3 pos{}, color{};

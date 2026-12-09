@@ -48,6 +48,7 @@
 #include "render/level_renderer.hpp"
 #include "render/weather_renderer.hpp"
 #include "ui/prompts.hpp"
+#include "ui/art_sheet.hpp"
 #include "ui/menu_audio.hpp"
 
 namespace nf::app {
@@ -927,6 +928,13 @@ struct SpSession::Impl {
             feed_stats();
         }
         poll_mission();
+        // Enhanced bullet impacts (not in the original) follow the setting as it changes.
+        {
+            const Texture* art = nullptr;
+            if (user_config.impact_effects)
+                if (const ui::ArtSprite* sheet = ui::art_sprite("impacts", "atlas")) art = ctx.assets.sprites.find(sheet->hash);
+            effects->set_impact_art(art);
+        }
         effects->consume(weapons->events());
         effects->tick(timing.FRAME_RATE_MUL, weapons->projectiles());
         if (mission_sys) {

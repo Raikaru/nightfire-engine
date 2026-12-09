@@ -78,6 +78,7 @@ void set_key(AppConfig& c, const std::string& key, const std::string& value) {
     else if (key == "dynamic_lights") c.dynamic_lights = b;
     else if (key == "surface_detail") c.surface_detail = b;
     else if (key == "sound_occlusion") c.sound_occlusion = b;
+    else if (key == "impact_effects") c.impact_effects = b;
     else if (key == "crosshair_style") c.crosshair_style = std::clamp(n, 0, 4);
     else if (key == "high_contrast") c.high_contrast = b;
     else if (key == "colorblind_teams") c.colorblind_teams = b;
@@ -140,6 +141,7 @@ bool save_config(const std::filesystem::path& path, const AppConfig& c) {
     out << "fxaa=" << (c.fxaa ? 1 : 0) << "\n";
     out << "dynamic_lights=" << (c.dynamic_lights ? 1 : 0) << "\nsurface_detail=" << (c.surface_detail ? 1 : 0) << "\n";
     out << "sound_occlusion=" << (c.sound_occlusion ? 1 : 0) << "\n";
+    out << "impact_effects=" << (c.impact_effects ? 1 : 0) << "\n";
     out << "crosshair_style=" << c.crosshair_style << "\nhigh_contrast=" << (c.high_contrast ? 1 : 0) << "\n";
     out << "colorblind_teams=" << (c.colorblind_teams ? 1 : 0) << "\n";
     for (const std::string& server : c.favourite_servers) out << "favourite_server=" << server << "\n";

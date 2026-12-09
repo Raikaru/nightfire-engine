@@ -62,6 +62,7 @@ struct AppConfig {
     bool fxaa = true;               // post-process edge smoothing; needs enhanced_lighting
     bool dynamic_lights = true;     // muzzle flashes and explosions light the world; needs enhanced_lighting
     bool surface_detail = true;     // bump and specular from per-texture normal maps; needs enhanced_lighting
+    bool impact_effects = true;     // bullet marks and debris made for each material (off = the PS2 dot and puff)
     bool sound_occlusion = true;    // sounds behind walls are muffled, the weather too from indoors (off = the PS2 mix)
     int lighting_override = -1;     // --lighting original|enhanced for this run only (never saved); -1 = the setting
     bool use_enhanced_lighting() const { return lighting_override < 0 ? enhanced_lighting : lighting_override != 0; }

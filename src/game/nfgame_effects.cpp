@@ -1,6 +1,8 @@
 #include "game/drone_system.hpp"
 #include "game/nfgame_effects.hpp"
 
+#include <cstring>
+
 #include <algorithm>
 #include <cmath>
 
@@ -63,6 +65,7 @@ void WeaponEffects::consume(const WeaponEvents& events) {
                                   {0.45f, 0.03f, 0.03f, 0.85f}, 0, false});
             continue;
         }
+        if (impact_art_ && enhanced_impact(i)) continue;
         const SurfaceEffect& s = table_.surface(i.surface);
         Decal d;
         // On the surface. A polygon offset at draw keeps it clear of the wall's own depth; the 5 cm it
@@ -100,6 +103,206 @@ void WeaponEffects::consume(const WeaponEvents& events) {
         }
     }
 }
+float WeaponEffects::impact_rand(float lo, float hi) {
+    return lo + (hi - lo) * float(impact_rng_() % 10001) / 10000.0f;
+}
+
+// Cell `art` (ImpactArt * 4 + variation) of the atlas as x, y, width, height in texture coordinates,
+// pulled in a texel so neighbours do not bleed.
+std::array<float, 4> WeaponEffects::impact_uv(int art) {
+    const int kind = art / 4, v = art % 4;
+    const bool mark = kind < kSparks;
+    const float cell = mark ? 256.0f : 128.0f;
+    const float x = (mark ? float(kind) * 512.0f : float(kind - kSparks) * 256.0f) + float(v % 2) * cell;
+    const float y = (mark ? 0.0f : 512.0f) + float(v / 2) * cell;
+    return {(x + 1.0f) / 2048.0f, (y + 1.0f) / 768.0f, (cell - 2.0f) / 2048.0f, (cell - 2.0f) / 768.0f};
+}
+
+unsigned WeaponEffects::impact_texture() {
+    if (impact_texture_ != 0 || !impact_art_) return impact_texture_;
+    // Transparent texels take the colour of their nearest visible neighbour, so filtering the edge of
+    // a splinter or a mark blends towards its own colour and not towards black.
+    const int w = int(impact_art_->width), h = int(impact_art_->height);
+    std::vector<std::uint8_t> px(std::size_t(w) * h * 4), known(std::size_t(w) * h);
+    std::memcpy(px.data(), impact_art_->rgba.data(), px.size());
+    for (std::size_t i = 0; i < known.size(); ++i) known[i] = px[i * 4 + 3] > 8;
+    for (int pass = 0; pass < 6; ++pass) {
+        std::vector<std::uint8_t> next = known;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const std::size_t i = std::size_t(y) * w + x;
+                if (known[i]) continue;
+                int r = 0, g = 0, b = 0, n = 0;
+                const int dx[] = {-1, 1, 0, 0}, dy[] = {0, 0, -1, 1};
+                for (int k = 0; k < 4; ++k) {
+                    const int xx = x + dx[k], yy = y + dy[k];
+                    if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+                    const std::size_t j = std::size_t(yy) * w + xx;
+                    if (!known[j]) continue;
+                    r += px[j * 4], g += px[j * 4 + 1], b += px[j * 4 + 2], ++n;
+                }
+                if (n == 0) continue;
+                px[i * 4] = std::uint8_t(r / n), px[i * 4 + 1] = std::uint8_t(g / n), px[i * 4 + 2] = std::uint8_t(b / n);
+                next[i] = 1;
+            }
+        known.swap(next);
+    }
+    glGenTextures(1, &impact_texture_);
+    glBindTexture(GL_TEXTURE_2D, impact_texture_);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 3);   // deeper levels would mix neighbouring cells
+    // A mark on a wall seen at an angle is squeezed one way only; without this the sampler takes the
+    // small blurry level for both and the mark all but vanishes.
+    glTexParameterf(GL_TEXTURE_2D, 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY */, 16.0f);
+    glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, -0.75f);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return impact_texture_;
+}
+
+// The enhanced effect of a bullet on a surface, by the surface's material class.
+bool WeaponEffects::enhanced_impact(const ImpactEvent& i) {
+    enum class Kind { Metal, Wood, Stone, Glass, Soft, Loose, Snow };
+    Kind kind;
+    std::array<float, 3> dust{0.62f, 0.62f, 0.62f};   // colour of the puff
+    switch (i.surface > 22 ? 22 : i.surface) {
+        case 5: case 6: kind = Kind::Metal; break;                                  // METALTHIN, METALTHICK
+        case 3: case 4: kind = Kind::Wood; dust = {0.66f, 0.56f, 0.42f}; break;     // WOODTHIN, WOODTHICK
+        case 10: case 17: case 18: case 21: kind = Kind::Stone; break;              // STONE, CERAMIC*, GENERIC
+        case 15: case 16: kind = Kind::Glass; dust = {0.9f, 0.95f, 1.0f}; break;    // ICE, GLASS
+        case 1: case 2: case 20: kind = Kind::Soft; break;                          // CARPET, PAPER, FABRIC
+        case 8: kind = Kind::Loose; dust = {0.42f, 0.34f, 0.26f}; break;            // EARTH
+        case 9: kind = Kind::Loose; dust = {0.74f, 0.66f, 0.48f}; break;            // SAND
+        case 11: kind = Kind::Loose; dust = {0.55f, 0.53f, 0.5f}; break;            // GRAVEL
+        case 7: kind = Kind::Loose; dust = {0.36f, 0.34f, 0.24f}; break;            // GRASS
+        case 12: kind = Kind::Snow; dust = {0.95f, 0.97f, 1.0f}; break;             // SNOW
+        default: return false;                                                      // water, foliage, none
+    }
+    const Vec3 n = i.normal;
+    // The art is drawn fully lit; in a dark room that glows. Marks, pieces and dust take the
+    // brightness of the room's ambient light (sparks and the flash are light themselves).
+    float light = 1.0f;
+    if (const LightZone* cel = bank_.find_cel(i.point + n * 0.1f))
+        light = std::clamp(0.25f + 1.5f * float(cel->ambient[0] + cel->ambient[1] + cel->ambient[2]) / 765.0f, 0.25f, 1.0f);
+    for (float& c : dust) c *= light;
+    Vec3 t = cross(n, std::fabs(n[1]) > 0.9f ? Vec3{1, 0, 0} : Vec3{0, 1, 0});
+    t = t * (1.0f / std::max(length(t), 1e-4f));
+    const Vec3 b = cross(n, t);
+    const float pi = 3.14159265f;
+    auto variation = [&] { return int(impact_rng_() % 4); };
+    // A direction in the cone around the normal: `spread` 0 is straight out, 1 is along the surface.
+    auto spray = [&](float spread) {
+        const float a = impact_rand(0, 2 * pi), s = impact_rand(0, spread);
+        return normalised(n + (t * std::cos(a) + b * std::sin(a)) * s);
+    };
+    auto mark = [&](ImpactArt art, float size) {
+        Decal d;
+        d.pos = i.point + n * 0.003f;
+        d.normal = n;
+        d.size = size * impact_rand(0.85f, 1.15f);
+        d.art = art * 4 + variation();
+        d.turn = impact_rand(0, 2 * pi);
+        d.light = light;
+        decals_.push_back(d);
+        if (decals_.size() > 160) decals_.erase(decals_.begin());
+    };
+    auto puff = [&](float size, float grow, float ttl, float alpha, float speed) {
+        Piece p;
+        p.pos = p.previous_pos = i.point + n * 0.06f;
+        p.vel = spray(0.4f) * speed;
+        p.drag = 0.93f;
+        p.size = size, p.grow = grow, p.ttl = ttl;
+        p.turn = impact_rand(0, 2 * pi), p.spin = impact_rand(-0.02f, 0.02f);
+        p.color = {dust[0], dust[1], dust[2], alpha};
+        p.art = kDust * 4 + variation();
+        pieces_.push_back(p);
+    };
+    auto thrown = [&](ImpactArt art, int count, float size, float speed, float ttl) {
+        for (int k = 0; k < count; ++k) {
+            Piece p;
+            p.pos = p.previous_pos = i.point + n * 0.04f;
+            p.vel = spray(1.1f) * (speed * impact_rand(0.5f, 1.0f));
+            p.gravity = 0.006f, p.drag = 0.985f;
+            p.size = size * impact_rand(0.6f, 1.1f);
+            p.turn = impact_rand(0, 2 * pi), p.spin = impact_rand(-0.25f, 0.25f);
+            p.ttl = ttl * impact_rand(0.7f, 1.0f);
+            p.color = {light, light, light, 1.0f};
+            p.art = art * 4 + variation();
+            pieces_.push_back(p);
+        }
+    };
+    switch (kind) {
+        case Kind::Metal: {
+            mark(kMarkMetal, 0.13f);
+            Piece burst;   // the spray of sparks as one sprite that opens out and is gone in a tenth of a second
+            burst.pos = burst.previous_pos = i.point + n * 0.07f;
+            burst.size = 0.18f, burst.grow = 0.04f, burst.ttl = 7;
+            burst.turn = impact_rand(0, 2 * pi);
+            burst.color = {1, 1, 1, 1};
+            burst.art = kSparks * 4 + variation();
+            burst.additive = true;
+            pieces_.push_back(burst);
+            Piece flash = burst;
+            flash.size = 0.16f, flash.grow = 0.03f, flash.ttl = 4;
+            flash.art = kFlash * 4 + variation();
+            pieces_.push_back(flash);
+            for (int k = 0; k < 5; ++k) {   // single sparks that arc away and die
+                Piece p;
+                p.pos = p.previous_pos = i.point + n * 0.04f;
+                p.vel = spray(1.2f) * impact_rand(0.05f, 0.13f);
+                p.gravity = 0.005f, p.drag = 0.97f;
+                p.size = impact_rand(0.02f, 0.035f), p.ttl = impact_rand(10, 22);
+                p.color = {1.0f, 0.75f, 0.35f, 1.0f};
+                p.art = -1;
+                p.additive = true;
+                pieces_.push_back(p);
+            }
+            glow(i.point + n * 0.15f, {1.0f, 0.72f, 0.35f}, 3.0f, 4);
+            puff(0.12f, 0.005f, 22, 0.25f, 0.01f);
+            break;
+        }
+        case Kind::Wood:
+            mark(kMarkWood, 0.16f);
+            thrown(kSplinters, 3, 0.11f, 0.09f, 40);
+            puff(0.14f, 0.006f, 34, 0.4f, 0.02f);
+            break;
+        case Kind::Stone:
+            mark(kMarkStone, 0.17f);
+            thrown(kChips, 3, 0.08f, 0.08f, 40);
+            puff(0.16f, 0.008f, 40, 0.5f, 0.025f);
+            break;
+        case Kind::Glass:
+            mark(kMarkGlass, 0.24f);
+            thrown(kShards, 3, 0.08f, 0.07f, 40);
+            puff(0.1f, 0.006f, 20, 0.3f, 0.02f);
+            break;
+        case Kind::Soft: {
+            Decal d;   // the original's hole, and a little dust knocked out of the cloth
+            d.pos = i.point + n * 0.003f;
+            d.normal = n;
+            d.gfx = table_.surface(i.surface).decal_gfx;
+            d.size = 0.16f;
+            decals_.push_back(d);
+            puff(0.1f, 0.006f, 30, 0.35f, 0.015f);
+            break;
+        }
+        case Kind::Loose:
+            thrown(kChips, i.surface == 11 ? 3 : 1, 0.06f, 0.07f, 35);
+            puff(0.18f, 0.01f, 46, 0.55f, 0.035f);
+            puff(0.12f, 0.008f, 34, 0.45f, 0.05f);
+            break;
+        case Kind::Snow:
+            puff(0.2f, 0.01f, 42, 0.6f, 0.035f);
+            puff(0.12f, 0.008f, 30, 0.5f, 0.06f);
+            break;
+    }
+    if (pieces_.size() > 400) pieces_.erase(pieces_.begin(), pieces_.begin() + std::ptrdiff_t(pieces_.size() - 400));
+    return true;
+}
+
 void WeaponEffects::emit_aircraft_smoke(const Vec3& position) {
     if (puffs_.size() >= 256) return;
     puffs_.push_back({position, {0, .04f, 0}, 1.25f, .025f, 0, 155,
@@ -224,6 +427,17 @@ void WeaponEffects::tick(float mul, const std::vector<Projectile>& projectiles) 
         p.size = std::max(0.01f, p.size + p.grow * mul);
     }
     std::erase_if(puffs_, [](const Puff& p) { return p.age >= p.ttl; });
+    for (Piece& p : pieces_) {
+        p.previous_pos = p.pos;
+        p.previous_age = p.age;
+        p.age += mul;
+        p.vel[1] -= p.gravity * mul;
+        p.vel = p.vel * std::pow(p.drag, mul);
+        p.pos = p.pos + p.vel * mul;
+        p.size = std::max(0.005f, p.size + p.grow * mul);
+        p.turn += p.spin * mul;
+    }
+    std::erase_if(pieces_, [](const Piece& p) { return p.age >= p.ttl; });
     for (Blast& b : blasts_) {
         b.previous_age = b.age;
         b.age += mul;
@@ -554,8 +768,18 @@ void WeaponEffects::draw(const Camera& cam, float aspect, CharacterRenderer& cha
         const Vec3 b = cross(d.normal, t);
         const float age = d.previous_age + (d.age - d.previous_age) * interpolation;
         const float fade = 1.0f - age / d.ttl;
-        if (const unsigned tex = upload(d.gfx)) quads_.draw(vp, d.pos, t, b, d.size, d.size, {1, 1, 1, 0.9f * fade}, tex);
-        else quads_.draw(vp, d.pos, t, b, d.size, d.size, {0.04f, 0.04f, 0.04f, 0.7f * fade}, quads_.soft_dot());
+        // The depth buffer cannot tell a mark from its wall at a distance, least of all on a wall seen
+        // at an angle, and the mark flickered out. Drawing it a little nearer along the line of sight
+        // (0.4% of its distance) fixes the depth without moving it on screen.
+        const Vec3 to_eye = cam.eye - d.pos;
+        const Vec3 pos = d.pos + to_eye * std::min(0.004f, 0.3f / std::max(length(to_eye), 1e-3f));
+        if (d.art >= 0 && impact_texture() != 0) {
+            const Vec3 tt = t * std::cos(d.turn) + b * std::sin(d.turn), bb = cross(d.normal, tt);
+            // A mark stays whole for most of its life and fades over the last fifth.
+            quads_.draw(vp, pos, tt, bb, d.size, d.size, {d.light, d.light, d.light, std::min(1.0f, fade * 5.0f)}, impact_texture(),
+                        impact_uv(d.art));
+        } else if (const unsigned tex = upload(d.gfx)) quads_.draw(vp, pos, t, b, d.size, d.size, {1, 1, 1, 0.9f * fade}, tex);
+        else quads_.draw(vp, pos, t, b, d.size, d.size, {0.04f, 0.04f, 0.04f, 0.7f * fade}, quads_.soft_dot());
     }
     glDisable(GL_POLYGON_OFFSET_FILL);
     for (const Puff& p : puffs_) {
@@ -567,6 +791,23 @@ void WeaponEffects::draw(const Camera& cam, float aspect, CharacterRenderer& cha
         c[3] *= fade;
         const unsigned tex = upload(p.gfx);
         quads_.draw(vp, lerp_pos(p.previous_pos, p.pos), r, u, size, size, c, tex ? tex : quads_.soft_dot());
+    }
+    // Enhanced impact pieces: depth-tested (a spark behind a pillar is hidden), the solid ones first.
+    for (int pass = 0; pass < 2 && !pieces_.empty(); ++pass) {
+        quads_.set_additive(pass == 1);
+        for (const Piece& p : pieces_) {
+            if (p.additive != (pass == 1)) continue;
+            const float age = p.previous_age + (p.age - p.previous_age) * interpolation;
+            const float k = std::clamp(age / p.ttl, 0.0f, 1.0f);
+            auto c = p.color;
+            c[3] *= p.additive || p.grow > 0 ? 1.0f - k : std::min(1.0f, (1.0f - k) * 4.0f);   // thrown pieces fade late
+            const float size = p.size + p.grow * (age - p.age);
+            const Vec3 x = r * std::cos(p.turn) + u * std::sin(p.turn), y = u * std::cos(p.turn) - r * std::sin(p.turn);
+            if (p.art >= 0 && impact_texture() != 0)
+                quads_.draw(vp, lerp_pos(p.previous_pos, p.pos), x, y, size, size, c, impact_texture(), impact_uv(p.art));
+            else
+                quads_.draw(vp, lerp_pos(p.previous_pos, p.pos), x, y, size, size, c, quads_.soft_dot());
+        }
     }
     glDepthMask(GL_TRUE);
     quads_.set_additive(false);
