@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "assets/ui_assets.hpp"
 #include "ui/accessibility.hpp"
 #include "ui/layout.hpp"
 
@@ -13,6 +14,7 @@ namespace nf::ui {
 namespace {
 
 constexpr std::uint32_t kAllControls = 0xFFFFFFFF;
+constexpr std::uint32_t kSolidFadeSprite = 0x03000042;
 
 }  // namespace
 
@@ -63,8 +65,15 @@ void MenuInput::update(const PadState& pad) {
 }
 
 void MenuInput::clear() {
-    flags_.fill(0);
+    for (int a = 0; a < kCount; ++a)
+        flags_[a] = down_[a] ? menu_action::kHeld : 0;
     hold_.fill(0);
+}
+
+void MenuInput::consume_accept(int status) {
+    using namespace menu_action;
+    flags_[kActAccept - kFirst] &= kHeld;
+    if (status >= 4) flags_[kActStart - kFirst] &= kHeld;
 }
 
 bool MenuInput::raw(int action, unsigned flags) const {
@@ -317,6 +326,14 @@ int MenuManager::dispatch(std::uint32_t type, Control& a, Control* b, std::uint3
 // Page_SendMessage.
 int MenuManager::page_message(Page& page, const Msg& msg) {
     Control* a = msg.ca;
+    if (msg.type == menu_msg::kAccept && msg.b == 0 && a) {
+        // A handler may reveal or select another control before this update ends.
+        if (controller_ >= 0 && controller_ < 4) {
+            inputs_[std::size_t(controller_)].consume_accept(status_);
+        } else {
+            for (auto& input : inputs_) input.consume_accept(status_);
+        }
+    }
     switch (msg.type) {
         case 0x49: case 0x4E: case 0x4F: case 0x51:
             if (a) script_play_default(*a, msg.type);
@@ -626,6 +643,11 @@ void MenuManager::clear_input() {
     for (auto& i : inputs_) i.clear();
 }
 
+void MenuManager::prime_input(const PadInputs& pads) {
+    for (std::size_t i = 0; i < inputs_.size(); ++i) inputs_[i].update(pads[i]);
+    clear_input();
+}
+
 bool MenuManager::act(int action, unsigned flags) const {
     if (controller_ >= 0 && controller_ < 4) return inputs_[std::size_t(controller_)].action(action, flags, status_);
     bool any = false;
@@ -704,13 +726,16 @@ void MenuManager::draw(Renderer& renderer, TextRenderer& text) const {
         const DrawCmd* cmd;
         int layer;
         std::size_t order;
+        bool start_page;
+        bool credits_page;
     };
     std::vector<Item> items;
     std::size_t order = 0;
     for (const auto& p : pages_) {
         if (p->state == 1) continue;
         for (const auto& c : p->controls)
-            for (const DrawCmd& d : c->cmds) items.push_back({&d, d.layer, order++});
+            for (const DrawCmd& d : c->cmds)
+                items.push_back({&d, d.layer, order++, p->id == 0x40000009, p->id == 0x40000030});
     }
     // Lower layers are in front (the fade label of layer 20 covers the layer 25 controls).
     std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.layer > b.layer; });
@@ -718,7 +743,7 @@ void MenuManager::draw(Renderer& renderer, TextRenderer& text) const {
         const DrawCmd& d = *it.cmd;
         const float x = d.is_text ? d.x : d.dst.x;
         const float y = d.is_text ? d.y : d.dst.y;
-        const bool top_chrome = y >= 24.0f && y <= 72.0f;
+        const bool top_chrome = !it.credits_page && y >= 24.0f && y <= 72.0f;
         const bool left_anchor = x < 256.0f;
         if (d.is_text) {
             TextStyle st = d.style;
@@ -739,11 +764,21 @@ void MenuManager::draw(Renderer& renderer, TextRenderer& text) const {
             text.draw(draw_x, d.y, d.text, st);
         } else {
             Rect dst{d.dst.x * kScaleX, d.dst.y, d.dst.w * kScaleX, d.dst.h};
+            // The solid transition sprite covers the entire active viewport.
+            if (d.hash == kSolidFadeSprite && dst.x == 0 && dst.y == 0 && dst.w == kScreenW && dst.h == kScreenH) {
+                const float width = renderer.canvas_width();
+                dst = {(kScreenW - width) * 0.5f, 0, width, kScreenH};
+            }
             if (top_chrome && dst.w <= 200.0f)
                 dst.x = layout.x(dst.x + (left_anchor ? 0.0f : dst.w),
                                  left_anchor ? HorizontalAnchor::Left : HorizontalAnchor::Right) -
                         (left_anchor ? 0.0f : dst.w);
-            renderer.draw(d.hash, dst, d.src, d.color);
+            if (d.blend != Blend::Alpha) renderer.set_blend(d.blend);
+            constexpr float wide_width = kScreenW * kStartArtworkWidth / kStartArtworkSafeWidth;
+            const Rect wide{(kScreenW - wide_width) * 0.5f, 0.0f, wide_width, kScreenH};
+            if (!it.start_page || d.hash != kStockStartArtwork || !renderer.draw(kWideStartArtwork, wide, d.color))
+                renderer.draw(d.hash, dst, d.src, d.color, frame_);
+            if (d.blend != Blend::Alpha) renderer.set_blend(Blend::Alpha);
         }
     }
 }

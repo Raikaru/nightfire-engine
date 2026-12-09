@@ -26,10 +26,14 @@ SDL3 is fetched and built statically. Needs a C++20 compiler and OpenGL 3.3.
 Windows packages bundle FFmpeg 8.1 shared libraries under LGPL-3.0; license texts are installed in
 `share/doc/nightfire/licenses`. The pinned FFmpeg source/build release is documented in `docs/packaging.md`.
 
+See [local engine development](docs/development.md) for disc validation, smoke tests, and live launch checks.
+
 ## Tools
 
 - `build/nfdump <gamedir> files|maps|validate`: list FILES.BIN, list level maps, or parse and decode
   every map chunk file, texture, PS2 mesh and collision mesh on the disc (exit status 0 = everything decoded).
+- `build/nfdump <gamedir> placements <level.bin> [class]`: inspect authored placements, model references,
+  and parameters. The optional filter accepts a decimal or `0x`-prefixed object class.
 - `build/nfview <gamedir> [level.bin] [--coll]`: fly-through level viewer. Click to capture the mouse,
   WASD / Space / C to move, Shift for speed, K for the collision wireframe, F1-F5 toggle sky / GS blend /
   alpha test / texture animation / fog, Esc to release/quit.
@@ -86,6 +90,22 @@ Windows: `%APPDATA%\Nightfire\nightfire.cfg`; macOS: `~/Library/Application Supp
   Xbox decompilations (pipeline, coverage and caveats: `docs/xref.md`).
 
 Formats: `docs/formats.md`.
+
+## Texture mods
+
+PNG files in `<gamedir>/texture-overrides/` replace or extend the disc's textures (Graphics > Texture Mods;
+the `NIGHTFIRE_TEXTURE_OVERRIDES` environment variable points at a different folder). Files are picked up when
+a level loads.
+
+- On-foot levels, by map chunk hash and texture index (`nfdump <gamedir> maps` lists the chunk hashes):
+  - `<hash>-<index>.png`: colour, exactly twice the original width and height.
+  - `<hash>-<index>-n.png`: tangent-space normal map (OpenGL convention, green up), any size. Without one, a
+    normal map is generated from the colour texture.
+  - `<hash>-<index>-s.png`: greyscale specular mask for that normal map, any size.
+- Driving missions, by track and 4-character shape name: `<track>-<shape>.png` (for example
+  `uw_mis11-rw01.png`), two or four times the original size.
+
+Normal and specular maps need Graphics > Lighting: Enhanced and Surface Detail: On.
 
 ## Status
 

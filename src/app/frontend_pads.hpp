@@ -18,7 +18,8 @@ class FrontendPads {
 public:
     // One 30 Hz sample: reads the devices (plus `injected` keyboard buttons, the --press replay), updates the
     // claims and the join page's controller presence, and returns the four slots' histories.
-    const std::array<PadHistory, 4>& sample(Frontend& frontend, std::uint16_t injected_keyboard = 0);
+    const std::array<PadHistory, 4>& sample(Frontend& frontend, std::uint16_t injected_keyboard = 0,
+                                            bool prime = false);
     // Direct slot-0 input (plain --press tokens): bypasses the devices as the old single-pad replay did.
     const std::array<PadHistory, 4>& push_slot0(Frontend& frontend, std::uint16_t buttons);
 

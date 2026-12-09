@@ -133,14 +133,16 @@ InputBindings::InputBindings() {
     add(OnFoot, kPadL1, {mouse(MouseInput::Right)});
     add(OnFoot, kPadSelect, {key(SDL_SCANCODE_N)});   // vision mode
     // Esc pauses through the sessions' key event (fixed, not a pad bit); the prompts know it (ui/prompts.cpp).
-    // Driving: positional pads; keyboard W/Up accelerate (cross), S/Down brake (square), Space fires (circle),
-    // C (triangle), Q (L2).
+    // Driving: Space holds the handbrake, Q fires the gadget, and E selects a weapon.
     positional(Driving);
     add(Driving, kPadCross, {key(SDL_SCANCODE_W), key(SDL_SCANCODE_UP)});
     add(Driving, kPadSquare, {key(SDL_SCANCODE_S), key(SDL_SCANCODE_DOWN)});
     add(Driving, kPadCircle, {key(SDL_SCANCODE_SPACE)});
     add(Driving, kPadTriangle, {key(SDL_SCANCODE_C)});
-    add(Driving, kPadL2, {key(SDL_SCANCODE_Q)});
+    add(Driving, kPadL2, {key(SDL_SCANCODE_V)});
+    add(Driving, kPadR1, {mouse(MouseInput::Left), key(SDL_SCANCODE_F)});
+    add(Driving, kPadL1, {key(SDL_SCANCODE_Q), mouse(MouseInput::Right), key(SDL_SCANCODE_G)});
+    add(Driving, kPadR2, {key(SDL_SCANCODE_E)});
 }
 
 std::uint16_t InputBindings::keyboard_buttons(InputContext context, const bool* keys, SDL_MouseButtonFlags mouse_mask,

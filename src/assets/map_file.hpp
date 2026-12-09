@@ -91,11 +91,14 @@ struct Model {
     std::uint32_t flags;             // celglist+0x44: draw flags, see ModelFlag
     Bytes gfx;                       // PS2_GFX block (may be a 0x20-byte stub with no geometry)
     Bytes collision;                 // coll_data_new block, empty if the model has none
+    std::int32_t linked_lod = -1;     // block 0x27: model index, also used as a destroyed variant
 };
 
 // StaticInstance::flags low 16 bits: 0x8000 = world cel (built by parsemap_block_map_data_static);
 // otherwise the object class dispatched by parsemap_create_dynamic_objects.
 constexpr std::uint32_t kClassSky = 0x2A;  // View_AddSkyObj; params 0 slot, 1 flash, 2/3 timers, 4 layer
+constexpr std::uint32_t kClassWire = 0x3E; // Wire_Create
+constexpr std::uint32_t kClassDestroyable = 0xE1;  // Destroy_Create
 // Object classes (parsemap_create_dynamic_objects) whose Create handlers build gameplay, trigger,
 // volume, light or weather state and never attach the placement's marker mesh to a draw list, so the
 // static world pass must not draw them. Visible classes (doors 0xDB, trees 0xF3, pickups 0xF0, coronas
@@ -120,7 +123,6 @@ inline bool is_non_drawable_class(std::uint32_t cls) {
         case 0xE5:  // Cover corner node (Drone_CoverCornerNode)
         case 0xE6:  // Cover low node (Drone_CoverLowNode)
         case 0xE7:  // ThirdCam_Create: camera marker
-        case 0xE8:  // Trigger_LoadLevelCreate: level-change volume
         case 0xE9:  // Drone_AIPoint: AI marker
         case 0xEA:  // Trigger_TouchOnce: trigger volume
         case 0xEB:  // Trigger_Touch: trigger volume

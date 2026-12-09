@@ -7,7 +7,7 @@ namespace nf {
 
 namespace {
 
-constexpr std::uint32_t kEntityWire = 0x3E, kEntityThirdIcon = 0xFA;
+constexpr std::uint32_t kEntityThirdIcon = 0xFA;
 constexpr std::uint32_t kHiddenFlags = 0xA000;   // parsemap_block_map_data_dynamic skips these
 constexpr float kPi = 3.1415927f, kHalfPi = 1.5707964f, kTwoPi = 6.2831855f;
 
@@ -29,7 +29,7 @@ std::vector<ObjectStatic> find_object_statics(const Level& level, std::uint32_t 
 
 std::vector<WireObject> find_wires(const Level& level) {
     std::vector<WireObject> wires;
-    for (const auto [instance, placement] : find_object_statics(level, kEntityWire)) {
+    for (const auto [instance, placement] : find_object_statics(level, kClassWire)) {
         const StaticInstance& s = level.map()->chunk.statics[instance];
         const Placement& p = level.placements()[placement];
         const Model& model = level.chunks().at(p.chunk).chunk.models.at(p.model);

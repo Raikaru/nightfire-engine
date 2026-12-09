@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -86,6 +87,8 @@ private:
     float dist_ = 0, step_ = 0, pitch_ = 0, rate_ = 0, glance_ = 0;  // +540, +544, +600, +604, +592
     int tumble_left_ = 0;                                           // +304
     Vec3 eye_{0, 0, 0}, anchor_{0, 0, 0}, anchor_lag_{0, 0, 0}, offset_{0, 0, 0}, target_{0, 0, 1};
+    Vec3 noise_offset_{0, 0, 0};                                    // smoothed Heli arm noise, +560
+    std::uint32_t camera_ticks_ = 0;                                // simulation time for camera noise
     Vec3 up_{0, 1, 0};                                              // +704
     Vec3 cam_x_{1, 0, 0}, cam_y_{0, 1, 0}, cam_z_{0, 0, 1};         // last view basis (RCamera matrix rows)
     float fov_deg_ = 33.0f;                                         // RCamera +164

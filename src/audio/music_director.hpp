@@ -18,6 +18,8 @@ inline constexpr std::uint32_t kLevelStart = 1;    // Sound_Ready: 1 together wi
 inline constexpr std::uint32_t kAlert = 2;         // 0/absent calm; 1 alarm/alert (DroneFunc_CheckAlarmRaised, Copter,
                                                    // Sub, GT, MiniSub, SP); 3 CastleA alarm; 5 enough drones saw the
                                                    // player (NDrone2_SeenAndAttacking); 2 MusicTrigger on channel 2
+// Nightshift's pending guard alarm is a live cue, released as soon as the last runner is stopped.
+inline constexpr int kPendingGuardAlarm = 6;
 inline constexpr std::uint32_t kLevelExit = 3;     // Trigger_Activate: the player leaves through a level trigger
 inline constexpr std::uint32_t kNisSkipped = 5;    // Script_FFwd: cutscene fast-forwarded (value: script id)
 inline constexpr std::uint32_t kPlayerDead = 6;    // Player_CheckForDeath, Mission_Update (mission lost), Script_Play
@@ -100,6 +102,8 @@ public:
     void nis_music_cue() { state_.nis_music_trigger = true; }
     void set_paused(bool paused) { paused_ = paused; }
     void update();
+
+    bool death_sting_playing() const;
 
     const MusicState& state() const { return state_; }
     const MusicVars& vars() const { return vars_; }

@@ -7,11 +7,8 @@
 // `Host` (implemented by `game/mission.hpp`'s mission system) so this stays free of audio/UI/AI
 // dependencies. Only the effects the level scripts use are modelled; the rest is noted per site.
 //
-// Key mapping (partly inferred): the camera stream plays the key range of its `CameraStart`
-// payload when both indices are valid, otherwise the whole track; entities always play the whole
-// track mapped onto their active window. Times are key +44 seconds-frames; positions lerp,
-// quaternions slerp, spline mode uses Catmull-Rom. [INFERENCE: exact key ranges and the spline
-// weights of `Script_CalculateSpline` were not reversed; flag for an nfmips differential test.]
+// Cameras use the range in CameraStart. Entity streams use their directory's inclusive key
+// range. Positions lerp or use Catmull-Rom, rotations slerp, and key times are 60 Hz frames.
 
 #include <array>
 #include <cstdint>
@@ -23,6 +20,7 @@
 #include "core/math.hpp"
 
 namespace nf {
+class CharacterBank;
 class CutscenePlayer {
 public:
     // Side effects, mirroring the original call sites. Positions are world-space.
@@ -38,29 +36,28 @@ public:
         virtual void load_level(std::uint32_t id) = 0;
         virtual void set_scriptcam(std::uint32_t id) = 0;
         virtual void camera_mode(std::uint32_t mode) = 0;
-        virtual void disable_player(bool disable) = 0;
         virtual void ram_save() = 0;
         virtual void text(std::uint32_t label, std::uint16_t frames) = 0;
-        virtual void sound(std::uint32_t id, const std::array<float, 3>& pos, bool positional) = 0;
         virtual void fade(float seconds) = 0;
         virtual void music(std::uint32_t id, std::int32_t value) = 0;
         virtual void message_callback(std::uint16_t arg, std::uint32_t data) = 0;
     };
 
-    // A sounded/text/faded/music event for the owner to present (sounds/messages are also
-    // delivered through Host; these queues let headless runs inspect them).
+    struct ActorPose {
+        std::uint32_t skin = 0, script = 0;
+        float frame = 1;
+        Mat4 transform = identity();
+        std::uint8_t weapon = 0;  // obj+220 +98, set by script event 11; 0 = unarmed
+    };
+    enum class SoundAction { Start, Move, End };
     struct Sound {
         std::uint32_t id = 0;
         std::array<float, 3> pos{};
         bool positional = false;
-    };
-    struct Message {
-        std::uint32_t label = 0;
-        std::uint16_t frames = 0;
-    };
-    struct Music {
-        std::uint32_t id = 0;
-        std::int32_t value = 0;
+        SoundAction action = SoundAction::Start;
+        std::uint16_t stream = 0;
+        ActorPose actor{};
+        bool animation = false;
     };
     // `Script_LightStart` lights (`DynamicLights::create`): entity position, intensity byte [1],
     // type flag (byte [2] == 1); radius 255, colour constants, infinite life (Characters-2).
@@ -70,23 +67,44 @@ public:
         bool type = false;
     };
 
-    CutscenePlayer(const CutsceneBin* bin, std::uint32_t id, Host* host);
+    CutscenePlayer(const CutsceneBin* bin, std::uint32_t id, Host* host, const CharacterBank* bank = nullptr);
 
     std::uint32_t id() const { return id_; }
     void play(bool fast);  // `Script_Play`: fast = skip-timescale (`Script_FFwd`)
     void stop();           // `Script_Stop`
     bool playing() const { return playing_; }
+    bool locks_player() const { return playing_ && locks_player_; }
+    bool locks_drones() const { return playing_ && locks_drones_; }
+    // A linked scene can contain the release events for locks taken by the previous scene.
+    void inherit_locks(bool player_locked, bool drones_locked);
     float time() const { return time_; }  // SCRIPTINFO+160, 60 Hz frames
+    float duration() const { return end_time_; }
 
     // Advances every stream by `frames` (60 Hz frames; one 30 Hz tick = 2.0).
     void tick(float frames);
+    void finish(float frames);
+    bool staged() const { return staged_; }
+    void stage();
+    void resume() { staged_ = false; }
+    void pause() { staged_ = true; }
+    void set_origin(const Mat4& origin) { origin_ = origin; }
+    void set_repeat(bool repeat) { repeat_ = repeat && end_time_ > 0; }
+    void set_translation_scale(float scale) { translation_scale_ = scale; }
+    // The original pause field (SCRIPTINFO+156). With generic holds on, every event 3 writes `arg0 - 1`
+    // to it (Script_EventHandler 0x1d95b8): -1 holds until unpause(), a positive value counts down in
+    // Script_Update (0x1da9c4). Nothing advances while it is non-zero. Off by default, in which case
+    // event 3 does nothing here.
+    void set_generic_holds(bool on) { generic_holds_ = on; }
+    bool paused() const { return pause_ != 0; }
+    void unpause() { pause_ = 0; }
 
     // Script-camera override (`ScriptCam` + `Script_UpdateCamera`): eye and forward when a camera
-    // stream is active, plus the +32/+36 key floats (fov-ish, first when sane).
+    // stream is active, with the +32 lens value projected for the original 4:3 view.
     struct Camera {
         std::array<float, 3> eye{};
         std::array<float, 3> forward{0, 0, 1};
-        float fov = 60.0f;
+        float fov = 1.0471976f;  // vertical radians
+        Vec3 right{-1, 0, 0};
     };
     std::optional<Camera> camera() const;
 
@@ -96,27 +114,54 @@ public:
         std::array<float, 3> pos{};
         std::array<float, 4> quat{0, 0, 0, 1};
         bool visible = true;
+        std::uint8_t alpha = 255;  // obj+262: key +36 * 255 + 0.5 (`Script_GetInterp`)
+        std::uint8_t kind = 0;
+        Mat4 transform{};
+        std::size_t stream = 0;
+        int parent = -1;  // +37: the stream whose object this one is attached to
+        std::array<std::uint32_t, 7> params{};
     };
     std::vector<EntityPose> entities() const;
+    struct Sprite {
+        std::uint32_t hash = 0;
+        std::uint16_t x, y, w, h, flags;
+    };
+    std::vector<Sprite> sprites() const;
+
+    std::vector<ActorPose> actors() const;
+
+    // Script_Free passes the saved matrix and mode to Player_Enable.
+    struct PlayerHandoff {
+        Vec3 position{};
+        float yaw = 0;
+        std::uint8_t mode = 0;
+    };
+    std::optional<PlayerHandoff> take_handoff();
 
     std::vector<Sound> take_sounds();
-    std::vector<Message> take_messages();
-    std::vector<Music> take_music();
     std::vector<Light> take_lights();
 
 private:
     struct Stream;
     void fire(const ScriptCommand& cmd, Stream& s);
+    void advance(float frames);
+    void step(float frames);
     void interpolate(Stream& s);
     std::array<float, 3> key_pos(std::size_t i) const;
     std::array<float, 4> key_quat(std::size_t i) const;
     float key_time(std::size_t i) const;
-    float key_aux(std::size_t i) const;  // +32 float (fov / aux channel)
+    float key_aux(std::size_t i) const;
+    float key_alpha(std::size_t i) const;  // +32 float (fov / aux channel)
     std::size_t key_count() const;
+    void cue_sound(Stream& stream, SoundAction action);
+    void animation_sounds(Stream& stream, float frame);
+    Mat4 entity_transform(std::size_t stream, std::size_t depth = 0) const;
+    ActorPose actor_pose(const Stream& stream) const;
 
     const CutsceneBin* bin_;
     std::uint32_t id_;
     Host* host_;
+    const CharacterBank* bank_;
     struct Stream {
         std::vector<ScriptCommand> cmds;
         std::size_t cursor = 0;
@@ -124,27 +169,52 @@ private:
         bool done = false;
         // Entity state (+16/+32/+34/+36/+37 equivalents).
         bool has_entity = false;
+        bool detached_entity = false;
+        std::size_t entity_first = 0, entity_last = 0;
         std::uint32_t entity_hash = 0;
+        std::uint8_t entity_kind = 0;
+        std::array<std::uint32_t, 7> entity_params{};
         float entity_start = 0;  // stream time of EntityStart
         bool spline = false;     // +34 == 2
         int obj_ref = -1;        // +37: entity index other streams address (-1 none)
         std::array<float, 3> epos{};              // interpolated pose (`Script_GetInterp`)
         std::array<float, 4> equat{0, 0, 0, 1};  // (identity = rest pose before first tick)
+        float ealpha = 1.0f;                      // key +36, the object's opacity
+        ActorPose actor;
+        float last_actor_frame = 0;
+        Sprite sprite{};
+        std::unique_ptr<CutsceneBin> subscript_bin;
+        std::unique_ptr<CutscenePlayer> subscript;
+        std::uint32_t sound_id = 0;
+        int sound_source = -1;
         // Camera state.
         bool has_camera = false;
         std::size_t key_begin = 0, key_end = 0;
         float fov = 60.0f;
         std::array<float, 3> eye{};
         std::array<float, 3> forward{0, 0, 1};
+        Vec3 camera_right{-1, 0, 0};
         bool camera_live = false;
     };
     std::vector<Stream> streams_;
+    std::vector<float> key_times_;
     float time_ = 0;  // +160
     float end_time_ = 0;
+    float translation_scale_ = 1.0f;
     bool playing_ = false;
+    bool staged_ = false;
+    std::vector<float> all_holds_;  // sorted times of every event 3, for stopping exactly on one
+    bool generic_holds_ = false;
+    bool ignore_holds_ = false;  // SCRIPTINFO+2741 bit 0, set by Script_FFwd
+    float pause_ = 0;            // SCRIPTINFO+156, in 60 Hz frames when positive
+    bool repeat_ = false;
+    bool detach_entities_ = false;
+    Mat4 origin_ = identity();
+    unsigned depth_ = 0;
+    bool locks_player_ = false;
+    bool locks_drones_ = false;
+    std::optional<PlayerHandoff> handoff_;
     std::vector<Sound> sounds_;
-    std::vector<Message> messages_;
-    std::vector<Music> music_;
     std::vector<Light> lights_;
 };
 

@@ -14,6 +14,8 @@
 
 #include "game/drone.hpp"
 
+namespace nf { struct CylinderQuery; }
+
 namespace nf::drone {
 
 // Scriptable points of the combat decision path (diff-combat checker): every hook empty = the real
@@ -36,7 +38,7 @@ int move_to_goal_position(Drone& d, const Vec3& goal, float radius = 0, bool fol
 int move_to_object(Drone& d, const TargetRef& target, float radius = 0, bool follow = true);
 // Patrol / mission route (NDrone2_FollowRoute on the mission route, NDrone2_AssignAIPath).
 bool assign_ai_path(Drone& d, std::uint32_t path_mask);
-int follow_ai_path(Drone& d);
+int follow_ai_path(Drone& d, NodeRef* reached = nullptr);
 // NDrone2_InvalidateAttackRoute / AINetwork_InvalidateRoute.
 void invalidate_attack_route(Drone& d);
 // Stop steering to a destination (no waypoint).
@@ -71,7 +73,7 @@ bool can_step_right(Drone& d);
 bool can_roll_left(Drone& d);           // DASC 0x53, behaviour 0x2e, 5.2 m
 bool can_roll_right(Drone& d);
 bool can_backoff(Drone& d);             // DASC 4, behaviour 6, 1.8 m backwards
-bool can_aim_crouch(Drone& d);          // NDrone2_CanAimCrouch: behaviour 0x11, DASC 5, opponent >= 6.0 m
+bool can_aim_crouch(Drone& d);          // NDrone2_CanAimCrouch: behaviour, animation, distance and chance
 // NDrone2_EvasiveMove: when the opponent is aiming at the drone picks strafe (0x75/0x76), dodge (0x77/0x78), roll
 // (0x79/0x7a) or step (0x73/0x74). Returns the chosen state (0 = none); non-bot drones enter it themselves.
 int evasive_move(Drone& d);
@@ -94,6 +96,8 @@ bool opponent_facing_me(const Drone& d, float degrees);
 void move_step(Drone& d);
 // AnimFrameResolve: add the sampled root displacement after movement/control for this tick.
 void apply_animation_root_motion(Drone& d, const Vec3& root_delta, float yaw);
+// World-space movement capsule at the drone's current pose.
+CylinderQuery movement_capsule(const Drone& d);
 // NDrone2_Collision + Collide_Update: gravity, capsule push-out, ground snap, AI bounds push (r = 0.4).
 void collision_step(Drone& d);
 // Places the drone on the floor below its feet position (used at spawn / teleport).

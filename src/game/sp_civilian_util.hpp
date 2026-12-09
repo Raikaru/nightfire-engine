@@ -37,8 +37,8 @@ Drone* sp_drone_by_id(Drone& d, int id);
 // scared clip and escalate to CivilianScared (msg flow of NDrone2_DSTATE_Civilian 0x15d118).
 void civilian_scare(Drone& d);
 
-// Hostage-killer pairing: the killer drone paired with this hostage (Drone+0x2b0), if live.
-Drone* hostage_killer_of(Drone& d);
+// The live drone on the other side of a hostage pairing (Drone+0x2b0).
+Drone* hostage_partner(Drone& d);
 // Test hook mirroring what the level scripts do when they fire a drone's start channel (and the
 // Drone_EnableAll 0x1383e8 effect): a drone sitting in WaitSwitch is enabled and resumes with its
 // initial state (TruckDriverInit for DTYPE 0x17, PlayScript when it has a script). Headless verification
@@ -46,11 +46,11 @@ Drone* hostage_killer_of(Drone& d);
 void release_waiting(Drone& d);
 
 // Cover-node queries shared by the cover states and the combat selector (docs/spec-arena-ai.md Part 3 §7).
-// Drone_IsCoverNodeUsable: switch gates pass and no live SP drone has claimed the node.
+// Switch gates and occupancy of a cover node. Selection also checks angle and reachability.
 bool cover_usable(Drone& d, std::size_t index);
 // NDrone2_CoverAvailable: a usable node exists (no claim made; RunForCover claims with find_cover).
 bool cover_available(Drone& d);
-// NDrone2_FindCover 0x152548: nearest usable node in 2-D, claimed on success (Drone+0x4f8 & 0x1000).
+// NDrone2_FindCover 0x152548: closest reachable cover, claimed on success.
 bool find_cover(Drone& d);
 // Release a claimed node (Drone_Delete / UnderCoverLeave path).
 void release_cover(Drone& d);

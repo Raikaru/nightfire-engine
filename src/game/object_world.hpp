@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "game/collision_world.hpp"
@@ -50,6 +51,11 @@ public:
     // `sole` (same +-0.3 window as ride_displacement). Without this the capsule can rest on a
     // lift while kOnGround stays clear (fall timer never resets).
     bool standing_on_mover(const Vec3& sole, float radius) const;
+    void enable_scenery(Level& level);
+    CollisionWorld* scenery() { return scenery_ ? &*scenery_ : nullptr; }
+    const CollisionWorld* scenery() const { return scenery_ ? &*scenery_ : nullptr; }
+    CollisionWorld& enable_moving_meshes() { return moving_meshes_.emplace(); }
+    const CollisionWorld* moving_meshes() const { return moving_meshes_ ? &*moving_meshes_ : nullptr; }
 
     // `switch_channels`: 1 byte per channel, ids beyond the array read as clear.
     static constexpr std::size_t kChannels = 256;
@@ -57,6 +63,14 @@ public:
     void set_channel(unsigned id, bool on) {
         if (id < kChannels) switch_channels_[id] = on ? 1 : 0;
     }
+    // A write by the player's own code (Player_Creep and Player_Wire store straight into
+    // switch_channels). It is kept as well, in order, so the mission can take it into its own table,
+    // which is copied back over this one every update.
+    void write_channel(unsigned id, bool on) {
+        set_channel(id, on);
+        if (id < kChannels) player_writes_.emplace_back(id, on);
+    }
+    std::vector<std::pair<unsigned, bool>> take_player_writes() { return std::exchange(player_writes_, {}); }
 
     const std::vector<LadderObject>& ladders() const { return ladders_; }
     const std::vector<CreepWallObject>& creep_walls() const { return creep_walls_; }
@@ -64,11 +78,14 @@ public:
 
 private:
     CollisionWorld solids_;
+    std::optional<CollisionWorld> scenery_;
+    std::optional<CollisionWorld> moving_meshes_;
     CollisionWorld zones_;
     std::vector<LadderObject> ladders_;
     std::vector<CreepWallObject> creep_walls_;
     std::vector<IconZone> icons_;
     std::array<std::uint8_t, kChannels> switch_channels_{};
+    std::vector<std::pair<unsigned, bool>> player_writes_;
     std::vector<Mover> movers_;
 };
 

@@ -556,16 +556,8 @@ constexpr CreditRowSrc kCreditRows[] = {
 
 std::string resolve(const Elf32& elf, const StringTable& strings, std::uint32_t v) {
     if (v == kNoText) return {};
-    if (v >= 0x30000000) {
-        const Bytes bytes = elf.at(v, 256);
-        std::string out;
-        for (std::uint8_t b : bytes) {
-            if (b == 0) break;
-            out.push_back(char(b));
-        }
-        if (out.size() == 256) throw FormatError("unterminated credit string");
-        return out;
-    }
+    // Inline names are PS2 virtual addresses in the 0x003xxxxx range.
+    if (v >= 0x00300000 && v < 0x00400000) return std::string(load_cstr(elf.at(v, 256), 0));
     return std::string(strings.label(v));
 }
 

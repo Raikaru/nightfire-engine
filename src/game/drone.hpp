@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,7 @@ enum : int {
     kSeesOpponents = 0x3c,
     kFireAtLastKnown = 0x17,      // keeps firing at last-known pos (no sight timeout)
     kNeverMovesInCombat = 0x40,
+    kFindCover = 0x30,
     kHeadTracks = 0x4c,
     kIdleFidget = 0x46,
     kAimStandPreferred = 0x18,
@@ -135,17 +137,18 @@ struct AlertRecord {
     TargetRef target;
 };
 
-// Character data referenced by a drone: skin + weapon-in-hand model (the renderer resolves the datum).
+// Character data referenced by a drone.
 struct DroneLook {
     std::uint32_t skin_hash = 0;         // 0x5000004.. (DIVars+0x34)
-    std::uint32_t weapon_model_hash = 0; // model attached at the right-hand datum, 0 = none
-    int hand_datum = -1;                 // datum index for CharacterInstance::datum_world (-1 = none)
     const AnimSet* anim_set = nullptr;   // locomotion set (AnimSet_*), see drone_anim.hpp
 };
 
 // Everything needed to create a drone (DIVars: pos/rot + level_tag params, spec §1.2).
 struct SpawnInfo {
     Vec3 feet{};                     // spawn position on the floor
+    // `feet` is the object's own position (obj+0x30, the body centre), as authored for a placed NPC or
+    // a spawner template, not a point on the floor.
+    bool feet_is_origin = false;
     float yaw = 0;
     std::uint32_t skin_hash = 0;     // DIVars+0x34
     std::uint32_t script_id = 0x6000000;   // DIVars+0x38 (0x6000000 = none)
@@ -214,10 +217,13 @@ public:
     std::uint8_t alt_channel = 0;       // +0x135 (alt mode switch)
     bool alt_channel_snapshot = false;        // +0x137
     bool hidden = false;                // obj+0xf0 & 0x10: not drawn, not controlled (NDrone2_Enable(false))
+    bool riding_scripted_platform = false;  // a scripted platform owns the position: no move or collision step
+    bool platform_holds_ai = false;         // ...and the rider only animates until the platform lets go
     bool ghost = false;                 // obj+0xf0 & 0x20: no longer hit by bullets
     std::uint32_t carried_item = 0;     // +0xbd4 (key card etc.)
     bool death_pending_channel = false; // +0xcd8
     bool weapon_dropped = false;
+    bool ninja_sword_drawn = false;
     float fade = 1.0f;                  // obj+0x106 / +0xcfc alpha while fading
     bool pending_delete = false;        // obj+0xfe & 1
     bool damageable = true;             // +0x14 (false: hits are recorded but do no damage)
@@ -382,11 +388,13 @@ public:
         int end_state = 0, end_msg = 0; // applied end handler (+0x596/+0x598)
         bool applied = false;           // +0x57b the request has been turned into a clip
         bool clip_running = false;      // +0x579 non-looping clip not yet finished
+        bool clip_end_event = false;    // script signaled completion before its last frame
         bool loop = true;
         bool source_gate_valid = false; // one-tick v5 AnimObjectUpdate eligibility from source Drone_Control
         bool source_update_due = true;  // NDrone2_DoAnimation or frame-stamp equality
         float source_root_yaw = 0;
         float source_root_height_offset = 0; // v5 recorded sAnimObject+0x60 offset over the sampled root pose
+        std::optional<float> height_offset;  // campaign character rig's root-to-collision height correction
         bool source_collision_due = true; // v5 NDrone2_DoCollision result for this restored bot snapshot
         bool source_collision_valid = false; // v5 eligibility snapshot, consumed by collision_step once
         bool source_gravity_due = true; // v5 NDrone2_DoGravity result for this restored bot snapshot
@@ -414,6 +422,7 @@ public:
         std::uint32_t obstructed_time = 0;
         int move_quad = 0;              // +0x3c6 DroneAnim_GetMoveQuad hysteresis
         std::uint32_t boundary_flags = 0;   // +0x31c DroneMove_SetBoundryFlags: 2 ahead / 4 behind / 8 left / 0x10 right blocked (0.5 m)
+        std::uint32_t boundary_push_mask = 0; // +0xba4: bounds excluded from the collision push
         bool bunched = false;           // +0x17 DroneMove_NoBunching: a moving drone is in the way
         bool goal_is_object = false;    // route goal is a moving target (move_to_object)
         TargetRef goal_target;

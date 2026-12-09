@@ -32,13 +32,14 @@ layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec2 a_uv;
 layout(location = 2) in vec4 a_rgba;
 uniform mat4 u_mvp;
+uniform vec4 u_tint;
 out vec2 v_uv;
 out vec3 v_color;
 out float v_alpha;
 void main() {
     v_uv = a_uv;
-    v_color = a_rgba.rgb * (255.0 / 128.0);
-    v_alpha = floor(a_rgba.a * 255.0 + 0.5);
+    v_color = a_rgba.rgb * (255.0 / 128.0) * u_tint.rgb;
+    v_alpha = floor(a_rgba.a * (255.0 * u_tint.a) + 0.5);
     gl_Position = u_mvp * vec4(a_pos, 1.0);
 }
 )";
@@ -66,7 +67,7 @@ void main() {
         else if (u_atest == 7) pass = a != u_aref;
         if (!pass) discard;
     }
-    vec3 rgb = clamp(t.rgb * v_color, 0.0, 1.0);
+    vec3 rgb = max(t.rgb * v_color, 0.0);  // upper clamp is the target's (fixed point) or PostFx's (float)
     o_color = vec4(rgb, min(a / 128.0, 1.0));
 }
 )";
@@ -126,6 +127,7 @@ WeatherRenderer::WeatherRenderer(Level& level) : level_(level) {
     u_mvp_ = glGetUniformLocation(program_, "u_mvp");
     u_atest_ = glGetUniformLocation(program_, "u_atest");
     u_aref_ = glGetUniformLocation(program_, "u_aref");
+    u_tint_ = glGetUniformLocation(program_, "u_tint");
     glUseProgram(program_);
     glUniform1i(glGetUniformLocation(program_, "u_tex"), 0);
     // Shared dynamic quad buffer for snow and billboard emitters.
@@ -513,35 +515,44 @@ void WeatherRenderer::draw(const Camera& cam, const Mat4& vp) {
     glActiveTexture(GL_TEXTURE0);
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
+    glUniform4f(u_tint_, 1.0f, 1.0f, 1.0f, 1.0f);
     if (type_ == 1) {
-        // Rain: one Raindrop streak mesh per live drop at identity rotation (plus smoke_1_dust on 09-0B).
-        const bool dust =
-            (level_id_ == 0x07000009 || level_id_ == 0x0700000A || level_id_ == 0x0700000B) && dust_vao_ != 0;
+        // Raindrop and smoke_1_dust both use the GS equation Cs * As + Cd (ALPHA_1 = 0x48).
         glEnable(GL_BLEND);
         glBlendEquation(GL_FUNC_ADD);
-        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        for (std::size_t i = 0; i < max_drops_; ++i) {
-            const Drop& d = drops_[i];
-            if (!d.live) continue;
-            Mat4 model = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, d.x, d.y, d.z, 1};
-            Mat4 mvp = mul(vp, model);
-            glUniformMatrix4fv(u_mvp_, 1, GL_FALSE, mvp.data());
-            if (rain_vao_ != 0) {
-                glBindVertexArray(rain_vao_);
-                for (const MeshBatch& b : rain_batches_) {
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
+        auto draw_drops = [&](GLuint vao, const std::vector<MeshBatch>& batches, Mat4 model) {
+            if (vao == 0) return;
+            glBindVertexArray(vao);
+            for (std::size_t i = 0; i < max_drops_; ++i) {
+                const Drop& d = drops_[i];
+                if (!d.live) continue;
+                model[12] = d.x;
+                model[13] = d.y;
+                model[14] = d.z;
+                const Mat4 mvp = mul(vp, model);
+                glUniformMatrix4fv(u_mvp_, 1, GL_FALSE, mvp.data());
+                for (const MeshBatch& b : batches) {
                     apply_alpha(u_atest_, u_aref_, b.material);
                     glBindTexture(GL_TEXTURE_2D, b.texture);
                     glDrawArrays(GL_TRIANGLES, b.first, b.count);
                 }
             }
-            if (dust) {
-                glBindVertexArray(dust_vao_);
-                for (const MeshBatch& b : dust_batches_) {
-                    apply_alpha(u_atest_, u_aref_, b.material);
-                    glBindTexture(GL_TEXTURE_2D, b.texture);
-                    glDrawArrays(GL_TRIANGLES, b.first, b.count);
-                }
-            }
+        };
+        draw_drops(rain_vao_, rain_batches_, identity());
+        if (level_id_ >= 0x07000009 && level_id_ <= 0x0700000b && dust_vao_ != 0) {
+            // DrawDrops copies the viewer rotation and sets a dim ARGB tweak before the haze pass.
+            const Vec3 right = cam.right();
+            const Vec3 forward = cam.forward();
+            const Vec3 up = cross(right, forward);
+            const Mat4 billboard = {right[0], right[1], right[2], 0,
+                                    up[0], up[1], up[2], 0,
+                                    -forward[0], -forward[1], -forward[2], 0,
+                                    0, 0, 0, 1};
+            constexpr float tint = 0x20 / 255.0f;
+            glUniform4f(u_tint_, tint, tint, tint, 0x24 / 128.0f);
+            draw_drops(dust_vao_, dust_batches_, billboard);
+            glUniform4f(u_tint_, 1.0f, 1.0f, 1.0f, 1.0f);
         }
         glDisable(GL_BLEND);
     } else if (snow_tex_ != 0) {

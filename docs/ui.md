@@ -324,7 +324,6 @@ fe.set_mission_results(...); fe.set_debriefing(...);  // before results / debrie
 fe.set_credits(load_credits(elf, strings));           // once (credits roll)
 if (auto saved = load_profile(codename)) fe.set_profile(*saved);  // or fresh_profile
 fe.open(FrontendMode::MainMenu);                        // or Pause with the level's MenuFile
-pump_menu_sounds({}, [](std::uint32_t id) {});          // once: play kMenuAmbientA/B via AudioSystem
 for each 30 Hz frame: fe.update(pad); fe.draw(renderer, text);
 pump_menu_sounds(fe.take_sounds(), [&](std::uint32_t id) { audio.play_sfx(id); });
 if (std::uint32_t movie = fe.take_movie_request()) play_pss(movie);  // MOVIES/30_FPS/%08X.PSS, then movie_finished()
@@ -342,8 +341,9 @@ The frontend returns a launch request and draws over the game: `FrontendResult` 
 then the arena feed (`apply_arena_hud(session.hud(slot), state.mp)`,
 `project_name_tags(...)`, `to_hud_message(...)` from `take_messages()`), then `hud.update(state)` +
 `hud.draw(...)` over the 3D view. Menu sounds flow through `take_sounds()` + `pump_menu_sounds`
-(`ui/menu_audio.hpp`: `menu_sound_sfx` is the `Menu_PlaySound` id map `0x1D8/0x1D9/0x1DA`; menu ambience
-`0x1D7/0x470`, credits music track `0x27`).
+(`ui/menu_audio.hpp`: `menu_sound_sfx` is the `Menu_PlaySound` ID map `0x1D8/0x1D9/0x1DA`).
+The app plays the Nightfire theme (`0x1D7`, bank 12) in the main menu and the Bond theme
+(`0x470`, bank 56) through mission results and the following mission wheel. Only one theme plays at a time.
 
 ### Runtime notes
 
@@ -385,9 +385,11 @@ game executable while bypassing boot/movie navigation. Use `--page` only to insp
 multiplayer pages should be reached from their parent page so `MpSetup` is populated. Smoke-captured
 `P_MPSCENARIO` with `--page 0x4000001a --press wait20`.
 
+The pause and end-mission pages share the additive silhouette `0x030000db`. Its 348 frames come from the
+level's type-16 mask stream and source texture `0x030000da`. During pause, the last gameplay view stays behind the panel.
+
 Known gaps: the `P_CNCONTROLS` per-style button diagram keeps the script's `"1"` placeholders (filling it needs
-`Menu_DisplayControllerStyle`'s label map behind an unrecovered jumptable); the `P_ENDMISSION` portrait sprite
-`0x030000db` decodes garbled (needs a sprites-side look); `TWEAKS` tuning values and the `C_NIS` list stay
+`Menu_DisplayControllerStyle`'s label map behind an unrecovered jumptable); `TWEAKS` tuning values and the `C_NIS` list stay
 script-side (live game globals / raw script pointers).
 
 ## Original art, Settings screen, Extended HUD and accessibility
@@ -418,11 +420,12 @@ refresh over a filled list a small spinner in the title strip. Choosing a server
 spinner) while the session opens. `MenuChrome::spinner` is the shared busy animation for later network waits.
 
 **Settings screen** (`src/app/settings_screen.*`, main menu **Square**; the prompt row names it). Pages Graphics
-(display mode, V-Sync), Widescreen (native widescreen / original 4:3 pillarbox), Audio (music and effects volume,
-speakers) and Accessibility, drawn with `MenuChrome` in the Join Game style: category list with icons, the
+(display mode, V-Sync, MSAA), Widescreen (native widescreen / original 4:3 pillarbox), Audio (music and effects volume,
+speakers), Accessibility and Controls (mouse sensitivity), drawn with `MenuChrome` in the Join Game style: category list with icons, the
 settings panel with the original radio arrows (skin set 3 component 6) and a ten-segment volume meter, the
-description box and the glyph prompt row. Changes apply at once (`apply_settings`) and are saved when the screen
-closes. Scripted runs use `set-up`, `set-down`, `set-left`, `set-right`, `set-cross` and `set-circle` in `--press`.
+description box and the glyph prompt row. Changes save when the screen closes. MSAA defaults to Off and applies
+at the next launch. The driver can supply fewer samples than requested. Scripted runs use `set-up`, `set-down`,
+`set-left`, `set-right`, `set-cross` and `set-circle` in `--press`.
 There is no Texture Packs page: the engine has no texture-pack loader yet, so only its icon exists.
 
 **Accessibility** (all off by default; `nightfire.cfg` `crosshair_style`, `high_contrast`, `colorblind_teams`;

@@ -96,9 +96,10 @@ bool assign_ai_path(Drone& d, std::uint32_t path_mask) {
     return d.nav->assign_ai_path(d.nav_pos(), d.sys->nav()->find_cel(d.nav_pos()), path_mask);
 }
 
-int follow_ai_path(Drone& d) {
+int follow_ai_path(Drone& d, NodeRef* reached) {
     if (!d.nav) return int(RouteStatus::NoPath);
     NavMove m = d.nav->follow_ai_path(d.nav_pos());
+    if (reached) *reached = m.reached_node;
     publish_move(d, m);
     return int(m.status);
 }
@@ -198,7 +199,7 @@ bool can_backoff(Drone& d) {
 }
 bool can_aim_crouch(Drone& d) {
     if (!d.has_beh(beh::kAimCrouch) || !anim_can_do(d, kAimCrouch)) return false;
-    return d.opp_dist >= 6.0f;
+    return d.opp_dist >= 6.0f && d.sys->rand_int(2) == 0;
 }
 
 bool opponent_facing_me(const Drone& d, float degrees) {
@@ -487,7 +488,8 @@ void move_step(Drone& d) {
         d.yaw = wrap_pi(d.yaw + err * k);
     } else if (d.mv.fly) {
         // Scripted flight (abseil / astronaut): accelerate toward the destination, face it.
-        d.fly_velocity += (d.mv.dest - d.pos) * (rec * d.mv.fly_speed);
+        // NDrone2_Move (0x14eff8): the unit direction to the destination times REC_FRAME_RATE * +0x50.
+        d.fly_velocity += normalised(d.mv.dest - d.pos) * (rec * d.mv.fly_speed);
         const float err = angle_diff(d.yaw, d.mv.dest_angle);
         d.yaw = wrap_pi(d.yaw + err * std::min(1.0f, 0.1f * 60.0f / d.rate()));
     }
@@ -538,6 +540,27 @@ void apply_animation_root_motion(Drone& d, const Vec3& root_delta, float yaw) {
     d.pos += to_world(root_delta, yaw);
 }
 
+static float movement_collision_height(const Drone& d) {
+    return d.is_bot() && d.character
+               ? d.character->root_height() + d.anim.source_root_height_offset - 0.02f
+               : d.stand_height;
+}
+
+CylinderQuery movement_capsule(const Drone& d) {
+    if (d.is_bot() && d.character) {
+        const Vec3 top = d.pos + Vec3{0, d.radius, 0};
+        return {top, {d.pos[0], d.pos[1] + d.radius - movement_collision_height(d), d.pos[2]}, d.radius};
+    }
+    if (d.mv.seeded_capsule_valid) {
+        return {d.pos + to_world(d.mv.seeded_capsule_a_offset, d.yaw),
+                d.pos + to_world(d.mv.seeded_capsule_b_offset, d.yaw), d.mv.seeded_capsule_radius};
+    }
+    // Campaign rigs with a root-height correction use the same root-to-feet endpoints as bots.
+    const float top = d.anim.height_offset ? d.radius : 1.4f - d.stand_height;
+    return {{d.pos[0], d.pos[1] + top, d.pos[2]},
+            {d.pos[0], d.pos[1] - d.stand_height + d.radius, d.pos[2]}, d.radius};
+}
+
 void collision_step(Drone& d) {
     const bool source_collision_valid = d.anim.source_collision_valid;
     const bool source_collision_due = d.anim.source_collision_due;
@@ -553,14 +576,17 @@ void collision_step(Drone& d) {
         // Drone_CollisionHandler flight path: no gravity; the flight / knock velocity moves the body.
         d.fall_velocity = {};
         d.pos = d.pos + d.fly_velocity * timing.rec();
-        if (d.flags & 0x40) d.fly_velocity = d.fly_velocity * 0.9f;
+        // Drone_CollisionHandler (0x140968): times 0.98 an update while flag 0x40 is set. The port
+        // had 0.9, which held an astronaut's thrust of 2 to about 0.3 a second. Scaled by the frame
+        // multiplier so a 30 Hz update damps as two 60 Hz ones would.
+        if (d.flags & 0x40) d.fly_velocity = d.fly_velocity * std::pow(0.98f, timing.FRAME_RATE_MUL);
     }
 
     // NDrone2_Collision applies the AI-boundary push before Collide_Update builds the capsule hit list.
     if (!source_collision_valid || source_collision_due) {
         if (NavNetwork* nav = d.sys->nav()) {
             Vec3 push{};
-            if (nav->bounds_push_vector(0.4f, nav->locate(d.pos), push)) {
+            if (nav->bounds_push_vector(0.4f, nav->locate(d.pos), push, d.mv.boundary_push_mask)) {
                 d.pos[0] += push[0];
                 d.pos[2] += push[2];
             }
@@ -569,29 +595,9 @@ void collision_step(Drone& d) {
 
     float source_feet_delta = 0.0f;
     bool source_feet_delta_valid = false;
-    const float h = d.stand_height;
-    const float collision_height = d.is_bot() && d.character
-                                       ? d.character->root_height() + d.anim.source_root_height_offset - 0.02f
-                                       : h;
+    const float collision_height = movement_collision_height(d);
     if (!source_collision_valid || source_collision_due) {
-        CylinderQuery q;
-        if (d.is_bot() && d.character) {
-            // Source Drone+0xa0 is root_height - 0.02; NDrone2_Collision rebuilds
-            // its vertical capsule from the current object position each update.
-            const float capsule_height = collision_height;
-            q.a = {d.pos[0], d.pos[1] + d.radius, d.pos[2]};
-            q.b = {d.pos[0], d.pos[1] + d.radius - capsule_height, d.pos[2]};
-            q.radius = d.radius;
-        } else if (d.mv.seeded_capsule_valid) {
-            q.a = d.pos + to_world(d.mv.seeded_capsule_a_offset, d.yaw);
-            q.b = d.pos + to_world(d.mv.seeded_capsule_b_offset, d.yaw);
-            q.radius = d.mv.seeded_capsule_radius;
-        } else {
-            q.a = {d.pos[0], d.pos[1] - h + 1.4f, d.pos[2]};
-            q.b = {d.pos[0], d.pos[1] - h + d.radius, d.pos[2]};
-            q.radius = d.radius;
-        }
-        const CylinderResult r = world.cylinder(q);
+        const CylinderResult r = world.cylinder(movement_capsule(d));
         // Drone_CollisionHandler probes feet before applying its accumulated push.
         const Vec3 feet_top = d.is_bot() && d.mv.seeded_capsule_valid
                                   ? d.pos + to_world(d.mv.seeded_capsule_b_offset, d.yaw)

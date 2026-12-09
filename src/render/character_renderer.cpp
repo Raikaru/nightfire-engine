@@ -22,26 +22,33 @@ layout(location = 4) in vec4 a_bone;
 uniform mat4 u_mvp;
 uniform mat4 u_world;       // object -> world (the original folds this into the root bone matrix)
 uniform mat4 u_bones[96];
-uniform float u_bone_visible[96];
 uniform int u_lights;
 uniform vec3 u_light_pos[2];        // world space (TLight)
 uniform vec3 u_light_col[2];        // TColor0/1 rgb, 0..255 (colour * intensity)
 uniform float u_light_inv_r2[2];    // TColor0/1 w = 1 / radius^2
 uniform vec3 u_tint;                // TAmbient rgb, 0..1
+uniform int u_directional_count;
+uniform vec3 u_directional_dir[2], u_directional_col[2];
+uniform vec4 u_ground_tint;
 uniform vec3 u_cam_right;           // camera right in world space (PS2Viewer view row 0)
 uniform vec3 u_cam_up;              // camera up in world space (view row 1)
 uniform float u_env;                // model box flag: ST from the camera axes, not the vertex UVs
+uniform int u_pixel_lit;            // 1: the lights are evaluated per pixel in the fragment shader instead
 out vec2 v_uv;
 out vec3 v_color;                   // GS RGBAQ / 128: 1.0 = texture unchanged, 255 -> ~2.0
+out vec3 v_world;
+out vec3 v_n;
 void main() {
     int bone0 = int(a_bone.x + 0.5), bone1 = int(a_bone.y + 0.5);
     mat4 m0 = u_bones[bone0], m1 = u_bones[bone1];
-    float w0 = a_weight * u_bone_visible[bone0], w1 = (1.0 - a_weight) * u_bone_visible[bone1];
+    float w0 = a_weight, w1 = 1.0 - a_weight;
     float weight = w0 + w1;
     if (weight <= 0.00001) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         v_uv = a_uv;
         v_color = vec3(0.0);
+        v_world = vec3(0.0);
+        v_n = vec3(0.0);
         return;
     }
     w0 /= weight;
@@ -55,15 +62,22 @@ void main() {
     // clamped to 255 before the GS modulates the texture with it (0x80 = 1.0).
     vec3 world = (u_world * vec4(skinned, 1.0)).xyz;
     vec3 n = mat3(u_world) * (w0 * (mat3(m0) * a_normal) + w1 * (mat3(m1) * a_normal)) * (127.0 / 128.0);
-    // Environment-mapped models (box 0 flags bit 0): the VU program builds ST from the camera axes
-    // (FillMatrixChainRot/Skin upload them with a 0.5 bias) instead of the vertex UVs.
+    // Environment-mapped rigid parts build ST from the camera axes that FillMatrixChainRot uploads.
     v_uv = mix(a_uv, vec2(dot(n, u_cam_right), dot(n, u_cam_up)) + 0.5, u_env);
-    vec3 colour = u_tint * 255.0;
+    vec3 colour = mix(u_tint, u_ground_tint.rgb, u_ground_tint.a * clamp(0.5 - 0.5 * n.y, 0.0, 1.0)) * 255.0;
+    v_world = world;
+    v_n = n;
+    if (u_pixel_lit != 0) {
+        v_color = colour / 128.0;   // ambient only: the fragment shader adds the lights and clamps
+        return;
+    }
     for (int i = 0; i < u_lights; ++i) {
         vec3 d = u_light_pos[i] - world;
         float a = max(1.0 / dot(d, d) - u_light_inv_r2[i], 0.0);
         colour += u_light_col[i] * max(a * dot(n, d), 0.0);
     }
+    for (int i = 0; i < u_directional_count; ++i)
+        colour += u_directional_col[i] * max(dot(n, u_directional_dir[i]), 0.0);
     v_color = min(colour, vec3(255.0)) / 128.0;
 }
 )";
@@ -71,13 +85,44 @@ void main() {
 const char* kFragmentShader = R"(#version 330 core
 in vec2 v_uv;
 in vec3 v_color;
+in vec3 v_world;
+in vec3 v_n;
 uniform sampler2D u_tex;
+uniform int u_pixel_lit;
+uniform int u_lights;
+uniform vec3 u_light_pos[2];
+uniform vec3 u_light_col[2];
+uniform float u_light_inv_r2[2];
+uniform int u_directional_count;
+uniform vec3 u_directional_dir[2], u_directional_col[2];
 uniform float u_alpha;      // TweakA (obj+0x106): fades and drone deaths drive it, 0x80 = 1.0
+uniform int u_cutout;       // 1: alpha-to-coverage batch (opaque material drawn into a multisampled target)
 out vec4 o_color;
 void main() {
     vec4 c = texture(u_tex, v_uv);
-    if (c.a < 0.25) discard;
-    o_color = vec4(min(c.rgb * v_color, vec3(1.0)), c.a * u_alpha);
+    float alpha = c.a * u_alpha;
+    if (u_cutout != 0) {
+        // Alpha-to-coverage: the same 0.25 contour, one pixel wide, resolved by MSAA into a smooth edge.
+        alpha = clamp((c.a - 0.25) / max(fwidth(c.a), 0.0001) + 0.5, 0.0, 1.0);
+        if (alpha <= 0.0) discard;
+    } else if (c.a < 0.25) discard;
+    // No explicit clamp: a fixed-point target clamps before blending, PostFx's float target keeps the range.
+    vec3 colour = v_color;
+    if (u_pixel_lit != 0) {
+        // The VU1 light equation of the vertex shader, per pixel with a renormalised normal: highlights
+        // no longer slide along the mesh's edges and match the world's per-pixel lights.
+        vec3 n = normalize(v_n) * (127.0 / 128.0);
+        vec3 sum = colour * 128.0;
+        for (int i = 0; i < u_lights; ++i) {
+            vec3 d = u_light_pos[i] - v_world;
+            float a = max(1.0 / dot(d, d) - u_light_inv_r2[i], 0.0);
+            sum += u_light_col[i] * max(a * dot(n, d), 0.0);
+        }
+        for (int i = 0; i < u_directional_count; ++i)
+            sum += u_directional_col[i] * max(dot(n, u_directional_dir[i]), 0.0);
+        colour = min(sum, vec3(255.0)) / 128.0;
+    }
+    o_color = vec4(c.rgb * colour, alpha);
 }
 )";
 
@@ -129,10 +174,14 @@ CharacterRenderer::CharacterRenderer(CharacterBank& bank) : bank_(bank) {
     program_ = compile_program(kVertexShader, kFragmentShader);
     u_mvp_ = glGetUniformLocation(program_, "u_mvp");
     u_bones_ = glGetUniformLocation(program_, "u_bones");
-    u_bone_visible_ = glGetUniformLocation(program_, "u_bone_visible");
+    u_lights_ = glGetUniformLocation(program_, "u_lights");
     u_world_ = glGetUniformLocation(program_, "u_world");
     u_tint_ = glGetUniformLocation(program_, "u_tint");
+    u_directional_count_ = glGetUniformLocation(program_, "u_directional_count");
+    u_ground_tint_ = glGetUniformLocation(program_, "u_ground_tint");
     u_alpha_ = glGetUniformLocation(program_, "u_alpha");
+    u_cutout_ = glGetUniformLocation(program_, "u_cutout");
+    u_pixel_lit_ = glGetUniformLocation(program_, "u_pixel_lit");
     u_env_ = glGetUniformLocation(program_, "u_env");
     u_cam_right_ = glGetUniformLocation(program_, "u_cam_right");
     u_cam_up_ = glGetUniformLocation(program_, "u_cam_up");
@@ -141,18 +190,15 @@ CharacterRenderer::CharacterRenderer(CharacterBank& bank) : bank_(bank) {
         u_light_pos_[i] = glGetUniformLocation(program_, ("u_light_pos" + n).c_str());
         u_light_col_[i] = glGetUniformLocation(program_, ("u_light_col" + n).c_str());
         u_light_inv_r2_[i] = glGetUniformLocation(program_, ("u_light_inv_r2" + n).c_str());
+        u_directional_dir_[i] = glGetUniformLocation(program_, ("u_directional_dir" + n).c_str());
+        u_directional_col_[i] = glGetUniformLocation(program_, ("u_directional_col" + n).c_str());
     }
     glUseProgram(program_);
-    const std::array<GLfloat, kMaxBones> all_bones_visible = [] {
-        std::array<GLfloat, kMaxBones> visible{};
-        visible.fill(1.0f);
-        return visible;
-    }();
-    glUniform1fv(u_bone_visible_, GLsizei(all_bones_visible.size()), all_bones_visible.data());
     std::uint32_t white = 0xFFFFFFFF;
     glGenTextures(1, &white_);
     glBindTexture(GL_TEXTURE_2D, white_);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 }
 
 GLuint CharacterRenderer::texture(std::size_t chunk, std::int32_t index) {
@@ -166,9 +212,7 @@ GLuint CharacterRenderer::texture(std::size_t chunk, std::int32_t index) {
     glBindTexture(GL_TEXTURE_2D, id);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(t.width), GLsizei(t.height), 0, GL_RGBA, GL_UNSIGNED_BYTE,
                  t.rgba.data());
-    glGenerateMipmap(GL_TEXTURE_2D);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    filter_bound_texture(true);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
     textures_[key] = id;
@@ -193,7 +237,7 @@ CharacterRenderer::GpuMesh& CharacterRenderer::skinned_mesh(ModelRef ref) {
         if (gb.count) out.batches.push_back(gb);
     }
     if (mesh.morph_targets) out.morph_source = &mesh;
-    out.envmap = mesh.envmap;
+    // The skinned VU path uses the chain's authored ST regardless of the box flag.
     if (!verts.empty()) upload(out, std::move(verts));
     return out;
 }
@@ -241,7 +285,9 @@ void CharacterRenderer::apply_morph(GpuMesh& mesh, const MorphSelection& sel) {
 
 void CharacterRenderer::draw_mesh(const GpuMesh& mesh, bool fade) {
     if (!mesh.vao) return;
+    glBindVertexArray(mesh.vao);
     glUniform1f(u_env_, mesh.envmap ? 1.0f : 0.0f);
+    glUniform1i(u_pixel_lit_, gl::enhanced_pass() ? 1 : 0);
     for (const auto& b : mesh.batches) {
         const Material& m = *b.material;
         glBindTexture(GL_TEXTURE_2D, b.texture);
@@ -259,9 +305,16 @@ void CharacterRenderer::draw_mesh(const GpuMesh& mesh, bool fade) {
         } else {
             glDisable(GL_BLEND);
         }
+        // Opaque materials only: a blended one already has soft edges, and coverage would quantise its alpha.
+        const bool cutout = gl::alpha_to_coverage() && !fade && !m.blend.enabled && m.depth_write;
+        glUniform1i(u_cutout_, cutout ? 1 : 0);
+        if (cutout) glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        else glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
         glDepthMask(m.depth_write ? GL_TRUE : GL_FALSE);
         glDrawArrays(GL_TRIANGLES, b.first, b.count);
     }
+    glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    glUniform1i(u_cutout_, 0);
     glDisable(GL_BLEND);
     glDepthMask(GL_TRUE);
 }
@@ -269,24 +322,44 @@ void CharacterRenderer::draw_mesh(const GpuMesh& mesh, bool fade) {
 void CharacterRenderer::draw(const Camera& cam, float aspect, const SkinDef& skin, const Palette& palette,
                              const Mat4& model, unsigned sleeve, const std::vector<float>& facial,
                              const CharacterLighting& lighting, std::uint32_t hidden_part, std::uint32_t attached_hash,
-                             const Mat4& attached_matrix, bool weapon_arm_only) {
+                             const Mat4& attached_matrix,
+                             std::span<const CharacterAttachment> extra_attachments) {
+    const Mat4 view_projection = mul(perspective(cam.fovy, aspect, 0.05f, 200.0f), cam.view());
+    const Vec3 right = cam.right();
+    const Vec3 up = cross(right, cam.forward());
+    draw_projected(view_projection, right, up, skin, palette, model, sleeve, facial, lighting,
+                   hidden_part, attached_hash, attached_matrix, extra_attachments);
+}
+
+void CharacterRenderer::draw_projected(const Mat4& view_projection, const Vec3& right, const Vec3& raw_up,
+                                       const SkinDef& skin, const Palette& palette, const Mat4& model,
+                                       unsigned sleeve, const std::vector<float>& facial,
+                                       const CharacterLighting& lighting, std::uint32_t hidden_part,
+                                       std::uint32_t attached_hash, const Mat4& attached_matrix,
+                                       std::span<const CharacterAttachment> extra_attachments) {
     if (palette.skin.size() > std::size_t(kMaxBones)) throw std::runtime_error("skeleton exceeds the shader palette");
-    const Mat4 view = cam.view();
-    const Mat4 mv = mul(view, model);
-    const Mat4 mvp = mul(perspective(cam.fovy, aspect, 0.05f, 200.0f), mv);
+    const Mat4 mvp = mul(view_projection, model);
     glUseProgram(program_);
     glActiveTexture(GL_TEXTURE0);
     glUniformMatrix4fv(u_mvp_, 1, GL_FALSE, mvp.data());
     glUniformMatrix4fv(u_world_, 1, GL_FALSE, model.data());
     glUniform1i(u_lights_, GLint(lighting.lights.count));
+    const auto directional_count = std::min(lighting.directional.size(), u_directional_dir_.size());
+    glUniform1i(u_directional_count_, GLint(directional_count));
+    for (std::size_t i = 0; i < directional_count; ++i) {
+        const auto& l = lighting.directional[i];
+        glUniform3f(u_directional_dir_[i], l.direction[0], l.direction[1], l.direction[2]);
+        glUniform3f(u_directional_col_[i], l.colour[0] * 255.0f, l.colour[1] * 255.0f, l.colour[2] * 255.0f);
+    }
     glUniform3f(u_tint_, lighting.tint[0], lighting.tint[1], lighting.tint[2]);
+    const Vec3 ground = lighting.ground_tint.value_or(lighting.tint);
+    glUniform4f(u_ground_tint_, ground[0], ground[1], ground[2], lighting.ground_tint ? 1.0f : 0.0f);
     glUniform1f(u_alpha_, lighting.alpha);
     const bool fade = lighting.alpha < 1.0f;
-    // Environment mapping (box 0 flags bit 0): the VU program builds ST from these uploads. FillMatrixChainRot /
-    // FillMatrixChainSkin upload viewer view-matrix rows 0/1 (unit camera axes: viewer_tag+0x120 is a matrix,
+    // Environment mapping (box 0 flags bit 0): the VU program builds ST from these uploads. FillMatrixChainRot
+    // uploads viewer view-matrix rows 0/1 (unit camera axes: viewer_tag+0x120 is a matrix,
     // see MatrixBond2PS2_2 in PS2WorldViewVU1Kick2) scaled by 1/256 with a 0.5 bias, reproduced here verbatim:
     // the sweep is tiny on purpose, pinning each surface near its texture's centre texel (matte finish).
-    const Vec3 right = cam.right(), raw_up = cross(right, cam.forward());
     const float up_len = std::sqrt(dot(raw_up, raw_up));
     glUniform3f(u_cam_right_, right[0] / 256.0f, right[1] / 256.0f, right[2] / 256.0f);
     glUniform3f(u_cam_up_, raw_up[0] / up_len / 256.0f, raw_up[1] / up_len / 256.0f, raw_up[2] / up_len / 256.0f);
@@ -299,67 +372,28 @@ void CharacterRenderer::draw(const Camera& cam, float aspect, const SkinDef& ski
 
     glUniformMatrix4fv(u_bones_, GLsizei(palette.skin.size()), GL_FALSE, palette.skin[0].data());
     const MorphSelection morph = select_morph_weights(facial);
-    auto root_branch = [&](int bone) {
-        if (bone < 0 || std::size_t(bone) >= skin.parent.size()) return -1;
-        while (std::size_t(bone) < skin.parent.size()) {
-            const int parent = skin.bone_parent(std::size_t(bone));
-            if (parent == 0x7F) return -1;
-            if (parent == 0) break;
-            bone = parent;
-        }
-        return bone;
-    };
-    int hand_branch = -1;
-    if (weapon_arm_only) {
-        std::array<GLfloat, kMaxBones> visible{};
-        visible.fill(1.0f);
-        for (const MeshRef& part : skin.parts) {
-            if (part.hash == 0xFFFFFFFFu) continue;
-            hand_branch = root_branch(part.bone);
-            if (hand_branch >= 0) break;
-        }
-        // Unarmed rigs have no rigid weapon part to identify the hand branch; their right-hand arm is the last
-        // direct child of the skeleton root (the paired branch is the earlier child).
-        if (hand_branch < 0) {
-            for (std::size_t i = 0; i < skin.parent.size() && i < visible.size(); ++i)
-                if (skin.bone_parent(i) == 0) hand_branch = int(i);
-        }
-        if (hand_branch >= 0) {
-            for (std::size_t i = 0; i < skin.parent.size() && i < visible.size(); ++i) {
-                const int branch = root_branch(int(i));
-                if (branch >= 0 && branch != hand_branch) visible[i] = 0.0f;
-            }
-            glUniform1fv(u_bone_visible_, GLsizei(visible.size()), visible.data());
-        }
-    }
     for (const auto& ref : skin.skinned)
         if (auto m = bank_.find_model(bank_.resolve_skinned(ref, sleeve))) {
             GpuMesh& mesh = skinned_mesh(*m);
             apply_morph(mesh, morph);
             draw_mesh(mesh, fade);
         }
-    if (weapon_arm_only) {
-        const std::array<GLfloat, kMaxBones> all_visible = [] {
-            std::array<GLfloat, kMaxBones> visible{};
-            visible.fill(1.0f);
-            return visible;
-        }();
-        glUniform1fv(u_bone_visible_, GLsizei(all_visible.size()), all_visible.data());
-    }
 
     // Rigid parts are modelled in their bone's space and ride its world matrix.
     glUniformMatrix4fv(u_bones_, GLsizei(palette.world.size()), GL_FALSE, palette.world[0].data());
     for (const auto& ref : skin.parts) {
         if (ref.hash == 0xFFFFFFFFu || ref.hash == hidden_part) continue;
-        if (weapon_arm_only && hand_branch >= 0 && root_branch(ref.bone) != hand_branch) continue;
         if (auto m = bank_.find_model(ref.hash)) draw_mesh(part_mesh(*m, ref.bone), fade);
     }
-    // Attached datum model (silenced muzzle suppressor): single bone matrix, same object/world setup.
-    if (attached_hash != 0)
-        if (auto m = bank_.find_model(attached_hash)) {
-            glUniformMatrix4fv(u_bones_, 1, GL_FALSE, attached_matrix.data());
+    // Attached datum models use one bone matrix and share the host's lighting.
+    const auto draw_attachment = [&](std::uint32_t hash, const Mat4& transform) {
+        if (auto m = bank_.find_model(hash)) {
+            glUniformMatrix4fv(u_bones_, 1, GL_FALSE, transform.data());
             draw_mesh(part_mesh(*m, 0), fade);
         }
+    };
+    if (attached_hash != 0) draw_attachment(attached_hash, attached_matrix);
+    for (const auto& part : extra_attachments) draw_attachment(part.hash, part.transform);
 }
 
 void CharacterRenderer::bounds(const SkinDef& skin, unsigned sleeve, Vec3& lo, Vec3& hi) {

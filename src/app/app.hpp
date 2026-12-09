@@ -34,6 +34,7 @@ struct AppConfig {
     // Controls (P_CNCONTROLS per-player: style + Y inversion).
     int controller_style = 7;
     bool invert_y = false;
+    int mouse_look_sensitivity = 150;  // percent of the base mouse rotation
     // Session options (P_CNOPTIONS radios, PlayerSetting bytes; see GameOptions).
     bool vibration = false;
     bool auto_aim = false;
@@ -51,6 +52,20 @@ struct AppConfig {
     // Settings screen (not on the disc): display and opt-in accessibility. Defaults keep the original look.
     bool fullscreen = false;
     bool vsync = true;
+    int msaa_samples = 0;           // 0, 2 or 4. Applied when the window is created.
+    int texture_filtering = 8;      // 0 original (no mipmaps), 1 trilinear, 2..16 anisotropic; applies at level load
+    // --lighting original also restores the original texture filtering, for comparisons with the PS2 picture.
+    int use_texture_filtering() const { return lighting_override == 0 ? 0 : texture_filtering; }
+    bool texture_mods = true;       // load PNGs from <game data>/texture-overrides (README "Texture mods")
+    bool enhanced_lighting = true;  // PostFx: float scene target, bloom and highlight roll-off (off = the PS2 picture)
+    bool ambient_occlusion = true;  // screen-space contact shadows; needs enhanced_lighting
+    bool fxaa = true;               // post-process edge smoothing; needs enhanced_lighting
+    bool dynamic_lights = true;     // muzzle flashes and explosions light the world; needs enhanced_lighting
+    bool surface_detail = true;     // bump and specular from per-texture normal maps; needs enhanced_lighting
+    bool impact_effects = true;     // bullet marks and debris made for each material (off = the PS2 dot and puff)
+    bool sound_occlusion = true;    // sounds behind walls are muffled, the weather too from indoors (off = the PS2 mix)
+    int lighting_override = -1;     // --lighting original|enhanced for this run only (never saved); -1 = the setting
+    bool use_enhanced_lighting() const { return lighting_override < 0 ? enhanced_lighting : lighting_override != 0; }
     int crosshair_style = 0;        // 0 the game's crosshair, else ui::CrosshairStyle
     bool high_contrast = false;     // HUD text and menu prompts on dark plates with a solid outline
     bool colorblind_teams = false;  // team colours from a colour-blind-safe pair, plus team shapes
@@ -60,6 +75,11 @@ struct AppConfig {
     int difficulty = 1;  // 0 Agent, 1 Secret Agent, 2 00 Agent
     // Fixed gameplay logic rate for this process; selected by --logic-hz and not persisted.
     int logic_hz = 60;
+    // Debug display preferences for the current run, retained across map transitions.
+    bool sp_debug_mission = false;
+    bool sp_debug_collision = false;
+    bool sp_debug_markers = false;      // F9 / --debug markers: lights, start points, NPC and pickup placements
+    long sp_debug_kill_tick = -1;       // --debug kill=N: kill every NPC within 40 m at logic tick N (headless tests)
 };
 
 std::filesystem::path config_path();

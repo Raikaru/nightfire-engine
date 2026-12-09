@@ -3,6 +3,9 @@
 #include <set>
 
 #include "game/sp_common.hpp"
+#include "game/sp_civilian_util.hpp"
+#include "game/drone_vision.hpp"
+#include "game/sp_state_ids.hpp"
 #include "game/sp_states.hpp"
 #include "game/weapons.hpp"
 
@@ -53,6 +56,16 @@ SpSystem::SpSystem(DroneSystem& drones, SpLevel level, SpTables tables, SpConfig
     cb.switch_channel = [this](int ch) { return channels.on(ch); };
     cb.visibility_at = [this](const Vec3& p) { return level_.visibility_at(p); };
     cb.seen_and_attacking = [this](Drone& d) { note_attacker(d); };
+    cb.on_death = [this](Drone& d, int) {
+        const auto* npc = sx_or_null(d);
+        if (!npc) return;
+        // An escort death must end the mission even if its death clip never
+        // completes. Other death channels keep their animation timing.
+        if (npc->death_channel == kProtectedCivilianDeathChannel) notify_death(d);
+        ++stats.deaths;
+        if (!d.head_shot) speak(d, Speech::Death);
+    };
+    cb.on_death_channel = [](Drone& d) { notify_death(d); };
     music_from_level(config_.level_id, music_need_, music_seconds_, music_radius_);
 }
 
@@ -62,8 +75,9 @@ void SpSystem::note_attacker(Drone& d) {
     // NDrone2_SeenAndAttacking 0x145150; thresholds = MapDroneData row of the level (music trigger table)
     if (d.side != drone::kSideEnemy) return;
     if (config_.level_id == 0x700000c && (d.sight_flags & drone::sight::kFirstSighted) == 0) return;
-    bool recent = d.now() < d.last_seen_time + d.seconds(music_seconds_);
-    if (d.opp_dist < music_radius_ && music_active_) recent = true;
+    const bool castle_approach = config_.level_id == 0x07000005;
+    bool recent = d.last_seen_time != 0 && d.now() < d.last_seen_time + d.seconds(music_seconds_);
+    if (!castle_approach && d.opp_dist < music_radius_ && music_active_) recent = true;
     min_dist_ = std::min(min_dist_, d.opp_dist);
     if (d.seen_frames != 0) min_seen_dist_ = std::min(min_seen_dist_, d.opp_dist);
     max_last_seen_ = std::max(max_last_seen_, d.last_seen_time);
@@ -72,10 +86,198 @@ void SpSystem::note_attacker(Drone& d) {
     if (passed_.size() < 100) passed_.push_back(d.id);
     ++music_count_;
     ++attackers_now_;
-    if (float(music_count_) >= music_need_ || music_active_) {
+    const bool saw_bond = castle_approach && d.opponent == drone::TargetRef::player(0);
+    if (saw_bond && !music_active_)
+        drone::alert_others(d, drone::kMsgShoutAttack, d.opponent, d.opp_last_known);
+    if (float(music_count_) >= music_need_ || music_active_ || saw_bond) {
         music_active_ = true;
         music_time_ = d.now();
         if (on_combat_music) on_combat_music();
+    }
+}
+
+void SpSystem::alert_near_spotlight(const Vec3& pos) {
+    for (drone::Drone* d : sp_drones()) {
+        if (!d->alive() || d->ghost || d->hidden || d->side != drone::kSideEnemy ||
+            d->smi.cur == drone::kStateWaitSwitch || length(d->pos - pos) > music_radius_) continue;
+        drone::set_opponent(*d, drone::TargetRef::player(0));
+        d->alert_pos = d->opp_last_known = pos;
+        d->alertness = 1.0f;
+        d->set_state(kStAttack);
+    }
+}
+
+void SpSystem::speak_line(Drone& d, int line, bool interrupt) {
+    // NDrone2_SpeechSFX (0x141b00) and NDrone2_PlaySFX (0x141848): nothing for the first 30 ticks,
+    // each line has one cooldown shared by every NPC, a line with a facial script is never played
+    // as a plain sound, and a talking NPC is only cut off when the caller interrupts.
+    // [Not ported: the facial scripts themselves, so lines that have one stay silent.]
+    if (!on_sfx || line <= 0 || line >= kDroneSpeechCount || d.now() < d.seconds(0.5f)) return;
+    const auto index = std::size_t(line);
+    const DroneSpeech& cue = tables_.speech[index];
+    if (cue.effect == 0 || cue.anim != 0 || d.now() < next_speech_[index]) return;
+    SpExt& x = sx(d);
+    if (!interrupt && talking(d)) return;
+    x.last_sfx_tick = d.now();
+    x.speech_handle = on_sfx(d, int(cue.effect));
+    x.speech_effect = x.speech_handle != 0 ? cue.effect : 0;
+    if (x.speech_handle != 0) next_speech_[index] = d.now() + d.seconds(float(cue.cooldown) / 60.0f);
+}
+
+bool SpSystem::talking(Drone& d) {
+    SpExt& x = sx(d);
+    if (x.speech_handle == 0) return false;
+    if (sfx_finished && !sfx_finished(x.speech_handle)) return true;
+    x.speech_handle = 0;
+    x.speech_effect = 0;
+    return false;
+}
+
+void SpSystem::speak(Drone& d, Speech kind) {
+    // The NDrone2_*Talk routines (0x13e988 to 0x13f900, 0x149920). None of them has a level that
+    // switches chatter off: the level id only picks a voice set or adds a level's own lines. Who
+    // speaks is decided by the character class (Drone+0xd8).
+    // [Not ported: the second voice set picked by bit 0 of the word at Drone+0x108 on 07000014 to
+    // 16 (the first set is always used); the power station lines (0x13e770), the sight lines of
+    // classes 5 and 6 on 0700000c/0d (0x13f420, 0x13f550) and the class 12 conversation on
+    // 07000008 (0x13f688), which have no caller here.]
+    if (!on_sfx) return;
+    const std::uint32_t level = config_.level_id;
+    const auto in = [&](std::initializer_list<std::uint32_t> levels) {
+        return std::find(levels.begin(), levels.end(), level) != levels.end();
+    };
+    const auto rnd = [&](int n) { return int(drones_.rand_int(n)); };
+    const int cls = d.char_class;
+    const bool countdown = in({0x07000014, 0x07000015, 0x07000016});
+    const bool station = in({0x0700000c, 0x0700000d});
+    const auto same_playing = [&](int line) {
+        return talking(d) && tables_.speech[std::size_t(line)].effect == sx(d).speech_effect;
+    };
+    int line = 0;
+    switch (kind) {
+    case Speech::Patrol:  // NDrone2_PatrolTalk 0x13e988: one timer for all NPCs
+        if (!d.alive() || talking(d) || d.now() < next_patrol_speech_) return;
+        if (rnd(2) != 0) {
+            next_patrol_speech_ = d.now() + d.seconds(5.0f);
+            return;
+        }
+        if (cls != 3) return;
+        next_patrol_speech_ = d.now() + d.seconds(10.0f);
+        speak_line(d, 179 + rnd(5), false);
+        return;
+    case Speech::Attack: {  // NDrone2_AttackTalk 0x13eac0
+        if (!d.alive() || talking(d)) return;
+        int roll = 0;
+        switch (cls) {
+        case 1:
+            if (in({0x0700000b, 0x07000011, 0x07000013})) line = 163 + rnd(8);
+            else {
+                roll = 2;
+                line = 51 + rnd(4);
+            }
+            break;
+        case 2:
+            roll = 3;
+            line = 55 + rnd(9);
+            break;
+        case 3:
+            if (d.sight_flags & drone::sight::kFirstSighted) return;
+            line = 172 + rnd(7);
+            break;
+        case 5:
+        case 6:
+            if (station && d.lost_frames > d.seconds(3.0f) && d.lost_frames < d.seconds(4.0f)) line = 211 + rnd(3);
+            break;
+        case 7:
+            if (countdown) line = 283 + rnd(7);
+            break;
+        case 17:  // lines 147 and 148 have facial scripts, so the original plays nothing here either
+            if (level == 0x07000007) {
+                roll = 3;
+                line = 147 + rnd(2);
+            }
+            break;
+        default:
+            return;
+        }
+        if (line == 0 || (roll != 0 && rnd(roll) != 0)) return;
+        speak_line(d, line, false);
+        return;
+    }
+    case Speech::SeenPlayer:  // NDrone2_SeenPlayerTalk 0x13f1d0
+        if (!d.alive() || talking(d) || rnd(3) != 0 || cls == 16) return;
+        if (level >= 0x07000005 && level <= 0x07000008) line = cls == 2 ? 73 + rnd(6) : 33;
+        else if (in({0x07000009, 0x0700000a})) line = 195 + rnd(9);
+        else if (in({0x07000012, 0x0700004a})) line = 172 + rnd(7);
+        else if (countdown) {
+            if (rnd(2) == 0) line = 269 + rnd(2);
+            else line = (level == 0x07000014 ? 243 : level == 0x07000015 ? 247 : 251) + rnd(2);
+        }
+        speak_line(d, line, false);
+        return;
+    case Speech::HeardNoise:  // DroneFunc_HeardNoiseTalk 0x149920
+        // [Not ported: it also needs no NPC to have had sight of Bond on the previous update.]
+        if (!d.alive() || talking(d) || cls != 1) return;
+        speak_line(d, 38, false);
+        return;
+    case Speech::CivilianScared:  // NDrone2_CivilianScaredTalk 0x13f900
+        if (!d.alive() || talking(d) || !sx(d).cfg.flag15) return;
+        if (in({0x07000009, 0x0700000a, 0x0700000b, 0x07000011, 0x07000012, 0x07000013, 0x0700004a}))
+            speak_line(d, 159 + rnd(3), false);
+        speak_line(d, 72, false);  // tried as well; it only plays if the line above did not start
+        return;
+    case Speech::Pain:  // NDrone2_PainTalk 0x13eeb8: cuts off whatever the NPC was saying
+        switch (cls) {
+        case 1: line = 18; break;
+        case 2: line = 19; break;
+        case 3: line = 17; break;
+        case 7: line = 20; break;
+        case 8: case 10: line = 24; break;
+        case 9: line = 21; break;
+        case 12: line = 27; break;
+        case 16:
+            // NDrone2_HitTalkExtra 0x13ed38: a longer line instead, unless it spoke in the last
+            // three seconds and a one-in-five roll comes up.
+            if (d.alive() && !talking(d) &&
+                !(d.now() < sx(d).last_sfx_tick + d.seconds(3.0f) && rnd(5) == 0)) {
+                speak_line(d, 236 + rnd(7), false);
+                return;
+            }
+            line = 22;
+            break;
+        case 18: case 19: line = 28; break;
+        case 20: line = 16; break;
+        default: line = sx(d).cfg.flag15 ? 23 : 15; break;
+        }
+        if (same_playing(line)) return;
+        speak_line(d, line, true);
+        return;
+    case Speech::Death:  // NDrone2_DeathTalk 0x13eff8
+        switch (cls) {
+        case 1: line = 4; break;
+        case 2: line = 5; break;
+        case 3: line = 3; break;
+        case 8: case 10: line = 10; break;
+        case 12: line = 13; break;
+        case 16: line = 8; break;
+        case 18: case 19: line = 14; break;
+        case 20: line = 2; break;
+        case 5:
+        case 6:
+            line = 1;
+            if (station) {
+                if (same_playing(205) || same_playing(210)) return;
+                line = rnd(2) ? 205 : 210;
+            }
+            break;
+        default: line = sx(d).cfg.flag15 ? 9 : 1; break;
+        }
+        if (same_playing(line)) return;
+        speak_line(d, line, true);
+        return;
+    case Speech::Surrender:
+    case Speech::Other:
+        return;
     }
 }
 
@@ -109,6 +311,7 @@ void SpSystem::apply_config(Drone& d, const NpcResolved& r) {
     d.range_f4 = r.range_f4;
     d.min_cover_dist = r.min_cover_dist;
     d.max_combat_dist = r.max_combat_dist;
+    d.mv.boundary_push_mask = r.ba4;
     d.d0 = r.d0;
     d.bullet_damage_mod = r.bullet_damage_mod;
     d.captain = r.captain;
@@ -156,6 +359,10 @@ Drone* SpSystem::spawn_npc(const SpNpcSpec& spec, std::uint32_t static_index, co
 
     drone::SpawnInfo info;
     info.feet = feet ? *feet : spec.pos;
+    // An NPC's static carries the object position: on the disc it sits about 1.1 above the floor,
+    // which is where the drone's body centre rests (stand height 1.03). Taking it for the feet put
+    // every placed or spawned NPC a body-height too high, and it dropped the moment it was enabled.
+    info.feet_is_origin = feet == nullptr;
     info.yaw = spec.yaw;
     info.skin_hash = r.skin;
     info.script_id = r.script;
@@ -167,6 +374,7 @@ Drone* SpSystem::spawn_npc(const SpNpcSpec& spec, std::uint32_t static_index, co
     info.accuracy_class = r.accuracy;
     info.aggression = r.aggression;
     info.health = r.health;
+    info.weapon = r.weapon;
     info.side = r.side;
     info.dtype = r.dtype;
     info.char_class = r.char_class;
@@ -282,6 +490,9 @@ bool position_visible(const nf::World& world, const Vec3& pos) {
 void SpSystem::tick(nf::World& world, nf::FrameTiming) {
     attackers_prev_ = attackers_now_;   // Drone_InitComms: NPCGlobals+0x18c -> +0x170, then cleared
     attackers_now_ = 0;
+    passed_.clear();
+    music_count_ = 0;
+    if (attackers_prev_ == 0) music_active_ = false;
     if (cover_) cover_->process(*this);   // Drone_ProcessCoverNodes
     const std::uint32_t lvl = config_.level_id;
     for (std::size_t si = 0; si < spawners_.size(); ++si) {
@@ -355,6 +566,7 @@ void SpSystem::tick(nf::World& world, nf::FrameTiming) {
             if (s.alive == 0) s.spawning = true;   // (levels 0x700000c/d also play sfx 0xd6 + rand(2) on refills)
         }
         if (!s.spawning) continue;
+        const bool scripted_drake = lvl == 0x0700001b && s.def.group == 7;
         // DroneSpawner_SpawnDrone 0x137cb0 for the first empty slot
         for (int& slot : s.slots) {
             if (slot != 0) continue;
@@ -365,7 +577,7 @@ void SpSystem::tick(nf::World& world, nf::FrameTiming) {
             for (std::size_t t = 0; t < s.templates.size(); ++t) {
                 const Vec3& tp = s.templates[t]->spec.pos;
                 const float d2 = player ? dot(player->pos - tp, player->pos - tp) : 1000.0f;
-                const bool far_enough = s.first_wave || s.def.min_distance * s.def.min_distance <= d2;
+                const bool far_enough = scripted_drake || s.first_wave || s.def.min_distance * s.def.min_distance <= d2;
                 if (far_enough && s.template_spawned[t] == 0) {
                     if (--pick == -1) {
                         chosen = t;
@@ -375,7 +587,7 @@ void SpSystem::tick(nf::World& world, nf::FrameTiming) {
             }
             if (chosen != SIZE_MAX) {
                 const PlacedNpc& tpl = *s.templates[chosen];
-                if (s.first_wave || !position_visible(world, tpl.spec.pos)) {
+                if (scripted_drake || s.first_wave || !position_visible(world, tpl.spec.pos)) {
                     Drone* d = spawn_npc(tpl.spec, tpl.static_index, nullptr, int(si), int(chosen));
                     if (d) {
                         ++s.template_spawned[chosen];

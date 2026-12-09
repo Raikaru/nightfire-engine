@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 
 #include <cstdio>
+#include <cstdlib>
 
 namespace nf::gl {
 
@@ -20,6 +21,54 @@ bool load() {
     NF_GL_FUNCS(NF_GL_LOAD)
 #undef NF_GL_LOAD
     return true;
+}
+
+namespace {
+int g_texture_filtering = 0;
+bool g_alpha_to_coverage = false;
+}
+
+namespace {
+std::filesystem::path g_texture_mod_dir;
+}
+
+void set_texture_mod_dir(const std::filesystem::path& dir) { g_texture_mod_dir = dir; }
+const std::filesystem::path& texture_mod_dir() {
+    static const std::filesystem::path from_env = [] {
+        const char* dir = std::getenv("NIGHTFIRE_TEXTURE_OVERRIDES");
+        return dir && *dir ? std::filesystem::path(dir) : std::filesystem::path();
+    }();
+    return from_env.empty() ? g_texture_mod_dir : from_env;
+}
+
+namespace {
+bool g_enhanced_pass = false;
+}
+void set_enhanced_pass(bool on) { g_enhanced_pass = on; }
+bool enhanced_pass() { return g_enhanced_pass; }
+
+void set_alpha_to_coverage(bool on) { g_alpha_to_coverage = on; }
+bool alpha_to_coverage() { return g_alpha_to_coverage; }
+
+void set_texture_filtering(int level) { g_texture_filtering = level < 0 ? 0 : level > 16 ? 16 : level; }
+int texture_filtering() { return g_texture_filtering; }
+
+void filter_bound_texture(bool always_mipmapped) {
+    constexpr GLenum kMaxAnisotropy = 0x84FE, kDriverMaxAnisotropy = 0x84FF;   // EXT_texture_filter_anisotropic
+    const bool mips = always_mipmapped || g_texture_filtering >= 1;
+    if (mips) glGenerateMipmap(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mips ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    if (mips && g_texture_filtering >= 2) {
+        static const float driver_max = [] {
+            float value = 0;
+            glGetFloatv(kDriverMaxAnisotropy, &value);
+            if (glGetError() != GL_NO_ERROR) value = 0;   // extension absent: stay trilinear
+            return value;
+        }();
+        if (driver_max >= 2.0f)
+            glTexParameterf(GL_TEXTURE_2D, kMaxAnisotropy, float(g_texture_filtering) < driver_max ? float(g_texture_filtering) : driver_max);
+    }
 }
 
 namespace {

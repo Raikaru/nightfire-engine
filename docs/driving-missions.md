@@ -25,7 +25,7 @@ rule/event classes. Parsed structurally by `src/driving/mission_data.cpp`
 | `ps` | 32 B | Opaque ped-spawn data (stride-32 records; MIS01's first slots are zeros, other tracks carry small nonzero headers like `01 ff`). Validated structurally only. |
 | `pt` | count=2 | Patrol/ped paths (19/26/14/44/13/32/35/14 records). |
 | `wn` | variable | `AICharacterEnemyWindow` sniper spots (94/101/81/114/96/47/14/81; counted only). |
-| `el` | (group 495) | Mission elements: `{u16,'el'}`-addressable event instances with `{u16,'sr'}` links to game objects. The `E*` event factory (id → class) is not reversed; `Mission` implements trigger/objective semantics functionally (below). |
+| `el` | (group 495) | Mission elements: `{u16,'el'}`-addressable event instances with `{u16,'sr'}` links to game objects. The `E*` event ids are decoded in `src/driving/event_names.hpp` (see `docs/status.md`) and `nfdump drive-script <level>` prints each list; `Mission` still implements trigger/objective semantics functionally (below), not by running the events. |
 | `sr` | (group 495) | Namespace strings resolving every `{u16,'sr'}` link. |
 | `el` (cont.) | | `chain_from()` (dead-end jump ≤150 m) is only a fallback; routing uses `walk_from()`. |
 
@@ -116,8 +116,8 @@ started by `nfdrive` (gap).
   `world/jungle.atr`)/RACE` (+ `mis01..mis12` slots, 8 shipped); per-mission `.ini`
   (`data\loading\<track>.ini`) is referenced but not on the disc.
 - Frontend mapping for Integration (`mission_data.hpp: driving_mission_ids()`):
-  `0x9000001` Paris/MIS01, `0x9000002` SnowMobile/MIS3, `0x9000003` Alps/MIS4,
-  `0x9000005` Underwater/MIS11, `0x9000006` JungleA/MIS13A (chains to 13B/13C), RACE standalone
+  `0x9000001` Paris Prelude/MIS01, `0x9000005` Alpine Escape/MIS3, `0x9000006` Enemies Vanquished/MIS4,
+  `0x9000002` Deep Descent/MIS11, `0x9000003` Island Infiltration/MIS13A (chains to 13B/13C), RACE standalone
   (`Menu_RunMiniMission`). `nfdrive <gamedir> <name>` runs any of them directly;
   `Mission::set_autodrive()` + `set_player_ai_control` notes in `gameplay.md` cover the
   Movement-2 board/leave handshake (vehicle side).
@@ -129,3 +129,72 @@ word semantics; `pt` waypoint following (AI uses `rs` lanes + scripted heli orbi
 cinematic/spline cameras (`Cams` counted only); explosion camera shake (`sub_1B9E98`
 needs the noise table); missile/auto-drive/spline/fixed cameras; on-foot↔vehicle
 transitions beyond the autopilot hook; music streams in `nfdrive`.
+
+## Spline control, the road collision, the helicopters (Alpine Escape; research pass, DRIVING.ELF)
+
+"Read" unless marked. Element n = `AIEl` record n, command n = `AICo` record n, spline n = `AISp` record n.
+
+### Events
+- `EControlToSpline(element, spline)` id 202 (0x14ae60): element 0 is the player. AI type becomes 3, car class 1,
+  `AIVehicle::SetSplinePath`; for the player the camera is also handed to the CPU.
+- `EEndControlToSpline(element)` id 239 (0x14c110): back to player type, path deleted.
+- `EControlToCPU()` id 42: auto-drive (attack 15, navigate 4, road navigation restarted at the car).
+- `EPlayCameraSpline(spline, smoothTransition, latency, fov)` id 204 (0x1539a8): both middle arguments are
+  60 Hz ticks; a second call with a latency is a cut that starts that much later.
+- `EEndCameraAnim`, `ESetAutoDriveCamOffMovie` / `OnMovie(yaw, pitch)`, `ELetterBoxOn/Off`,
+  `EPlayerSetImmunity(i)`, `ESetCullDistanceFactor(f)` (x 400), `EStreamEvent(..., prebuffer)` with
+  `EReleaseStream()` starting a prebuffered stream.
+- `EDeactivateAIElement`: a vehicle is deleted at once (`ForceVehicleToSleep` 0x12da78).
+
+### Stepping a path (`RPathHandle::Update` 0x1b14b8)
+Throttle moves towards the desired throttle by `acceleration` per update after an optional delay; path time
++= dt x throttle x speed; past the end the next path takes over with the remainder, else time clamps and the
+handle stops. Pose = `PathInfo::EvaluateMatrix`: position a straight lerp between keys, rotation a quaternion
+slerp. Applied with `RigidBody::ResetObject`: no ground snap, no tangent. Rate inferred as 30 path units a
+second at throttle 1, from two matches: latency 504 ticks = the 252-unit `path_CollisionCamera1`, latency 400
+ticks = the 100-unit `path_SnowMobileChalet` at throttle 0.5.
+Path events: `EPathSetDesiredThrottleStatic(inst, el, v)`, `EPathChangeThrottleStatic(inst, el, delay, accel,
+v)`, `EPathSetTimeStatic(inst, el, fraction)`, `ESetNextAISpline(el, spline)`.
+
+### Road collision
+Cast: element 21 `paris_bombvan` (command 59, spline 16 `path_CollisionTruck`), element 4 `junglesnow`
+(command 34, spline 17 `path_CollisionSUV`), player on spline 18 `path_CollisionSnowMobile`; all three paths
+are 300 units. Cars without flag 0x08 still get an AI controller (class 4 is rewritten to 2, not targetable;
+this corrects docs/driving-vehicle-ai.md).
+
+| t (s) | Trigger | Events |
+|---|---|---|
+| before | 207, 208 | `roadcrash` prebuffered, then released |
+| 0 | 221 | activate 21 and 4; player to spline 18; letterbox; cameras: spline 19 now, spline 20 after 504 ticks; immunity on |
+| 5.2 | 239 | fire off for 21; command 60 to element 4 (guns on; it stays on its spline) |
+| 9.2 | 263 | kill 21 and 4; six `ESpawnExplosionStatic` at triggers 233..238; immunity off; deactivate 21 |
+| 9.7 | 107 | end spline control; `EControlToCPU`; command 43 to the player: set down at (525.7, -35.1, -42.2), speed 15 |
+| about 10.1 | 179 | letterbox off, `EEndCameraAnim`, view yaw 180 |
+| later | 72 | deactivate 4 |
+
+### Helicopters (`AIHelicopter`)
+- Element 3 is named by no event. Element 29 (never sleeps) flies from the bridge to the end; element 48 is
+  the gate's.
+- `NewState` 0x138fa8: attack 10 = rockets at the command's point (+0x40), count from +0x68 (0 = no limit);
+  other modes use +0x40 as the point to fly to. Navigate 5 = spline, navigate 1 becomes 2 = free flight.
+- Rockets 0x138b88: aim point within about 32.5 degrees of the nose (dot > 0.8434, flattened), cooldown
+  max(0.5, rate of fire) seconds, alternating launchers. No Alpine command uses the guns.
+- Element 29: activated at trigger 255 on spline 22 `path_HeliPath`; command 9 (bridge); next spline 10
+  `path_PostBridgeHeli`; ravine commands 18, 20, 19, 21, 22, 30, 31, 32, 35, 33, one rocket each at fixed
+  points that coincide with blast triggers (two `ESpawnExplosionStatic` of kind 9 each); command 25 onto spline
+  4 `path_HeliChalet`; next spline 11 `path_PostChaletHeli`; throttles 1.2, 2, 2.5; commands 37 and 38;
+  command 36 hold; command 39 onto spline 13 `path_HeliCaveJump`; command 57 fly to a point.
+- Element 48: activated 22 s into the gate hold on spline 15 `path_STDHeliPreGate`; at 30 s command 49 (one
+  rocket at the gate, easy and medium) or 50 (rockets without limit at the held sled, hard); command 48 at
+  the end of its path stops the firing.
+
+### Chalet
+`path_chalet` at throttle 0.5 (0.4 for a stretch), no camera event and no letterbox inside; at the window
+`ESetNextAISpline(path_SnowMobileChalet)` with time set to the end, letterbox, cameras `path_ChaletExitCamera`
+then `path_ChaletExitCamera2` after 400 ticks, pursuer (element 2) activated on `path_EnemyPathChalet`;
+control returns at trigger 118 with speed 0, then 1 after 2.5 s. The script touches six smash props and
+nothing else in the room: no event concerns the guests or the furniture.
+
+### Not settled
+The units behind the 30 a second; the rocket projectile's speed and damage; the free-flight controller; whether
+`junglesnow` has guns; exact wake latency of the van and the 4x4.

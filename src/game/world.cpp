@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "game/world.hpp"
 #include "core/rng.hpp"
 
@@ -31,9 +32,17 @@ std::vector<SpawnPoint> find_spawn_points(const Level& level) {
         else continue;
         std::string model;
         if (s.hash == -1 && s.model_index < chunk.models.size()) model = chunk.models[s.model_index].name;
-        SpawnPoint p{kind, {s.position[0], s.position[1], s.position[2]}, s.euler[1], model, s.param(3)};
+        SpawnPoint p{kind, {s.position[0], s.position[1], s.position[2]}, s.euler[1], model, s.param(3),
+                     std::uint16_t(s.param(0))};
+        p.preferred = s.flags == kEntityPlayerStartAlt;  // 0x24, class 36
         (kind == SpawnPoint::Kind::SinglePlayer ? single : multi).push_back(std::move(p));
     }
+    // Class 36 is the player's start. Class 45 markers ("PlayerStart" on most maps) sit elsewhere on
+    // the same maps and come first in map order on 0700000b, where taking one put Bond on the upper
+    // floor instead of on the lift below. [INFERENCE: what class 45 is for was not read; it is kept
+    // as the start only on a map with no class 36 marker.]
+    std::stable_partition(single.begin(), single.end(),
+                          [](const SpawnPoint& p) { return p.preferred; });
     single.insert(single.end(), multi.begin(), multi.end());
     return single;
 }

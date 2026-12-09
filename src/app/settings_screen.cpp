@@ -39,7 +39,34 @@ const std::vector<Category>& categories() {
          {{"Display Mode", "Play in a window or fill the whole screen.", {"Window", "Fullscreen"},
            [](const AppConfig& c) { return int(c.fullscreen); }, [](AppConfig& c, int v) { c.fullscreen = v != 0; }},
           {"V-Sync", "Wait for the display refresh: no tearing, at most the display's frame rate.", {"Off", "On"},
-           [](const AppConfig& c) { return int(c.vsync); }, [](AppConfig& c, int v) { c.vsync = v != 0; }}}},
+           [](const AppConfig& c) { return int(c.vsync); }, [](AppConfig& c, int v) { c.vsync = v != 0; }},
+          {"Anti-Aliasing (MSAA)", "Restart Nightfire to apply. MSAA smooths the edges of 3D models and, with Enhanced lighting, of foliage, fences and hair.",
+           {"Off", "2x", "4x"}, [](const AppConfig& c) { return c.msaa_samples / 2; },
+           [](AppConfig& c, int v) { c.msaa_samples = v * 2; }},
+          {"Texture Mods", "Load replacement textures and material maps from the texture-overrides folder in your game data. Applies when the next level loads.",
+           {"Off", "On"}, [](const AppConfig& c) { return int(c.texture_mods); },
+           [](AppConfig& c, int v) { c.texture_mods = v != 0; }},
+          {"Edge Smoothing (FXAA)", "Smooths the jagged edges MSAA misses, such as bright highlights. Needs Enhanced lighting.",
+           {"Off", "On"}, [](const AppConfig& c) { return int(c.fxaa); }, [](AppConfig& c, int v) { c.fxaa = v != 0; }},
+          {"Texture Filtering", "Keeps distant and angled surfaces sharp and free of shimmer. Applies when the next level loads.",
+           {"Original", "Trilinear", "Anisotropic 4x", "Anisotropic 8x", "Anisotropic 16x"},
+           [](const AppConfig& c) { return c.texture_filtering >= 16 ? 4 : c.texture_filtering >= 8 ? 3 : c.texture_filtering >= 2 ? 2 : c.texture_filtering; },
+           [](AppConfig& c, int v) { c.texture_filtering = v <= 1 ? v : 1 << v; }},
+          {"Lighting", "Enhanced keeps the highlights the PS2 clipped to white and adds bloom. Applies to on-foot levels.",
+           {"Original", "Enhanced"}, [](const AppConfig& c) { return int(c.enhanced_lighting); },
+           [](AppConfig& c, int v) { c.enhanced_lighting = v != 0; }},
+          {"Ambient Occlusion", "Soft contact shadows in corners and under objects. Needs Enhanced lighting.",
+           {"Off", "On"}, [](const AppConfig& c) { return int(c.ambient_occlusion); },
+           [](AppConfig& c, int v) { c.ambient_occlusion = v != 0; }},
+          {"Dynamic Lights", "Muzzle flashes and explosions light up nearby walls and floors. Needs Enhanced lighting.",
+           {"Off", "On"}, [](const AppConfig& c) { return int(c.dynamic_lights); },
+           [](AppConfig& c, int v) { c.dynamic_lights = v != 0; }},
+          {"Surface Detail", "Bump and shine on walls and floors, worked out from each texture. Needs Enhanced lighting.",
+           {"Off", "On"}, [](const AppConfig& c) { return int(c.surface_detail); },
+           [](AppConfig& c, int v) { c.surface_detail = v != 0; }},
+          {"Bullet Impacts", "Enhanced gives each material its own mark and debris: sparks off metal, splinters off wood, chips and dust off stone. Original is the PS2 effect.",
+           {"Original", "Enhanced"}, [](const AppConfig& c) { return int(c.impact_effects); },
+           [](AppConfig& c, int v) { c.impact_effects = v != 0; }}}},
         {"Widescreen", "widescreen",
          {{"Aspect Ratio", "Widescreen fills the display; Original keeps the PS2's 4:3 picture with side bars.",
            {"Widescreen", "Original 4:3"}, [](const AppConfig& c) { return int(c.pillarbox); },
@@ -52,6 +79,9 @@ const std::vector<Category>& categories() {
            [](const AppConfig& c) { return c.music_volume; }, [](AppConfig& c, int v) { c.music_volume = v; }},
           {"Effects Volume", "Volume of weapons, voices and menu sounds.", {},
            [](const AppConfig& c) { return c.sfx_volume; }, [](AppConfig& c, int v) { c.sfx_volume = v; }},
+          {"Sound Occlusion", "Muffles sounds that reach you through walls and closed doors, and the weather while you are indoors. Off is the original mix. Applies to on-foot missions.",
+           {"Off", "On"}, [](const AppConfig& c) { return int(c.sound_occlusion); },
+           [](AppConfig& c, int v) { c.sound_occlusion = v != 0; }},
           {"Speakers", "The speaker set-up of the original audio options.", {"Mono", "Stereo", "Surround"},
            [](const AppConfig& c) { return c.speaker; }, [](AppConfig& c, int v) { c.speaker = v; }}}},
         {"Accessibility", "accessibility",
@@ -64,6 +94,11 @@ const std::vector<Category>& categories() {
           {"Team Colours", "Orange and sky blue teams, with triangle and square radar markers.",
            {"Original", "Colour-blind Safe"}, [](const AppConfig& c) { return int(c.colorblind_teams); },
            [](AppConfig& c, int v) { c.colorblind_teams = v != 0; }}}},
+        {"Controls", nullptr,
+         {{"Mouse Sensitivity", "Adjust mouse look speed, including when steering a guided missile.",
+           {"50%", "100%", "150%", "200%", "250%", "300%", "350%", "400%"},
+           [](const AppConfig& c) { return c.mouse_look_sensitivity / 50 - 1; },
+           [](AppConfig& c, int v) { c.mouse_look_sensitivity = (v + 1) * 50; }}}},
     };
     return list;
 }
@@ -118,8 +153,9 @@ void draw(const AppContext& ctx, const MenuBackground& background, Window& windo
         const bool current = i == st.category;
         if (current)
             page.selection({list.x + 8.0f, y + 2.0f, list.w - 16.0f, kCategoryPitch - 4.0f});
-        page.art("settings", cats[std::size_t(i)].icon, list.x + 12.0f, y + 3.0f,
-                 current ? 0x7F7F7FFF : 0x7F7F7FB0);
+        if (const char* icon = cats[std::size_t(i)].icon)
+            page.art("settings", icon, list.x + 12.0f, y + 3.0f,
+                     current ? 0x7F7F7FFF : 0x7F7F7FB0);
         page.label({list.x + 12.0f + 22.0f * kArtAspect + 8.0f, y, list.w - 60.0f, kCategoryPitch},
                    cats[std::size_t(i)].name, 2, ui::Align::Left, current ? kLabelColor : kItemColor);
     }
@@ -172,7 +208,6 @@ void draw(const AppContext& ctx, const MenuBackground& background, Window& windo
     }
     page.prompts(st.in_page ? "~A Select  ~V Scroll  ~H Change  ~X Back" : "~A Select  ~V Scroll  ~X Back");
     renderer.end();
-    window.swap();
 }
 
 // One input; returns false when the screen closes.
@@ -290,6 +325,7 @@ void run_settings(const AppContext& ctx, Window& window, ui::Renderer& renderer,
             ++st.frame;
         }
         draw(ctx, background, window, renderer, text, cfg, st);
+        window.swap();
         SDL_Delay(16);
     }
     if (gamepad) SDL_CloseGamepad(gamepad);

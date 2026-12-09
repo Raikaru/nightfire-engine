@@ -40,16 +40,6 @@ namespace glwrap = nf::gl;
 
 namespace {
 
-Mat4 look_at(const Vec3& eye, const Vec3& target, const Vec3& up) {
-    Vec3 f = target - eye;
-    f = f * (1.0f / length(f));
-    Vec3 r = cross(f, up);
-    const float rl = length(r);
-    r = rl > 1e-6f ? r * (1.0f / rl) : Vec3{1, 0, 0};
-    const Vec3 u = cross(r, f);
-    return {r[0], u[0], -f[0], 0, r[1], u[1], -f[1], 0, r[2], u[2], -f[2], 0, -dot(r, eye), -dot(u, eye), dot(f, eye), 1};
-}
-
 bool parse_vec3(const char* s, Vec3& out) {
     for (int i = 0; i < 3; ++i) {
         char* end;
@@ -68,9 +58,9 @@ PadState poll_pad(SDL_Gamepad* gamepad) {
     if (key(SDL_SCANCODE_S, SDL_SCANCODE_DOWN)) pad.buttons |= kPadSquare;
     if (key(SDL_SCANCODE_SPACE)) pad.buttons |= kPadCircle;
     if (key(SDL_SCANCODE_C)) pad.buttons |= kPadTriangle;
-    if (key(SDL_SCANCODE_Q)) pad.buttons |= kPadL2;
+    if (key(SDL_SCANCODE_V)) pad.buttons |= kPadL2;
     if (key(SDL_SCANCODE_J)) pad.buttons |= kPadR1;
-    if (key(SDL_SCANCODE_K)) pad.buttons |= kPadL1;
+    if (key(SDL_SCANCODE_Q, SDL_SCANCODE_K)) pad.buttons |= kPadL1;
     if (key(SDL_SCANCODE_X)) pad.buttons |= kPadR2;
     if (key(SDL_SCANCODE_Z)) pad.buttons |= kPadLeft;
     const int steer = int(key(SDL_SCANCODE_D, SDL_SCANCODE_RIGHT)) - int(key(SDL_SCANCODE_A, SDL_SCANCODE_LEFT));
@@ -337,7 +327,7 @@ int run(int argc, char** argv) {
     const SceneMesh& track = level.track();
     const bool headless = !o.shot.empty();
     Window window("nfdrive - " + std::string(desc->name), 1024, 768, headless);
-    SceneRenderer renderer(level.shapes());
+    SceneRenderer renderer(level.shapes(), desc->track, o.gamedir);
     renderer.set_fog(level.fog_colour(), level.fog_start(), level.fog_end());
     renderer.set_ambient(level.ambient());
     const auto track_handle = renderer.upload(track);
@@ -346,15 +336,23 @@ int run(int argc, char** argv) {
     struct Run {
         Mission mission;
         SceneRenderer::Handle body;
+        std::vector<SceneRenderer::Handle> sub_parts;
+        std::vector<SceneRenderer::Handle> island_launchers;
         SceneRenderer::Handle wheels[4];
         std::vector<AiHandles> ai;
         ParticleSystem particles;
         ParticleRenderer particle_renderer;
         Run(DrivingLevel& level, SceneRenderer& renderer, const std::string& car)
-            : mission(level, car), particles(ParticleSystem::Config::for_archive(level.desc().viv)) {
+            : mission(level, car), particles(ParticleSystem::Config::for_archive(level.desc().viv)),
+              particle_renderer(level) {
             DriveSession& session = mission.session();
             const std::vector<const SshFile*> pools{&session.car_shapes()};
             body = renderer.upload(session.body_mesh(), pools);
+            for (std::size_t i = 0; i < session.sub_part_count(); ++i)
+                sub_parts.push_back(renderer.upload(session.sub_part_mesh(i), pools));
+            if (session.has_island_launchers())
+                for (std::size_t i = 0; i < 2 * DriveSession::kIslandLauncherParts; ++i)
+                    island_launchers.push_back(renderer.upload(session.island_launcher_mesh(i), pools));
             for (int w = 0; w < 4; ++w) wheels[w] = renderer.upload(session.wheel_meshes()[w], pools);
             for (const AiCar& a : mission.ai()) {
                 AiHandles h{{0}, {{0}, {0}, {0}, {0}}};
@@ -369,6 +367,58 @@ int run(int argc, char** argv) {
         }
     };
     Run run{level, renderer, o.car};
+    renderer.upload_pickups(level.render_extras().pickup_meshes);
+    std::vector<SceneRenderer::Handle> island_finale_props;
+    for (const auto& prop : level.island_finale_meshes()) island_finale_props.push_back(renderer.upload(prop.mesh));
+    std::array<SceneRenderer::Handle, 2 * kDescentSensorGrids.size()> descent_grid{};
+    std::array<SceneRenderer::Handle, kDescentSensorGrids.size()> descent_grid_inactive{};
+    std::array<SceneRenderer::Handle, 2 * kDescentGates.size()> descent_gate{};
+    std::array<SceneRenderer::Handle, kIslandGates.size()> island_gates{};
+    std::array<SceneRenderer::Handle, kIslandCanyonMeshes.size()> island_canyon_meshes{};
+    std::array<SceneRenderer::Handle, kIslandSentinelCount> island_sleeves{};
+    std::array<std::vector<SceneRenderer::Handle>, kIslandSentinelCount> island_sentinels;
+    if (desc->viv == "MIS13A") {
+        for (std::size_t i = 0; i < island_gates.size(); ++i)
+            island_gates[i] = renderer.upload(level.island_gate(i));
+        for (std::size_t i = 0; i < island_canyon_meshes.size(); ++i)
+            island_canyon_meshes[i] = renderer.upload(level.island_canyon_mesh(i));
+        for (std::size_t i = 0; i < island_sentinels.size(); ++i) {
+            island_sleeves[i] = renderer.upload(level.island_sentinel(i));
+            for (const auto& piece : level.render_extras().island_sentinels[i])
+                island_sentinels[i].push_back(renderer.upload(piece.mesh));
+        }
+    }
+    std::array<SceneRenderer::Handle, kDescentWreckParts.size()> descent_wreck{};
+    std::array<SceneRenderer::Handle, kDescentCharges.size()> descent_charges{};
+    if (desc->viv == "MIS11") {
+        const auto& meshes = level.descent_grid_meshes();
+        for (std::size_t i = 0; i < meshes.size(); ++i) descent_grid[i] = renderer.upload(meshes[i].mesh);
+        for (std::size_t i = 0; i < descent_grid_inactive.size(); ++i)
+            descent_grid_inactive[i] = renderer.upload(meshes[i * 2].inactive);
+        const auto gates = level.descent_gate_meshes();
+        for (std::size_t i = 0; i < gates.size(); ++i) descent_gate[i] = renderer.upload(gates[i].mesh);
+        const auto wreck = level.descent_wreck_meshes();
+        for (std::size_t i = 0; i < wreck.size(); ++i) descent_wreck[i] = renderer.upload(wreck[i].mesh);
+        const auto charges = level.descent_charge_meshes();
+        for (std::size_t i = 0; i < charges.size(); ++i) descent_charges[i] = renderer.upload(charges[i].mesh);
+    }
+    renderer.upload_track_props(run.mission.session().track_props());
+    const bool alpine_lighting = level.snow_track();
+    const bool paris_lighting = desc->viv == "MIS01";
+    SceneRenderer::Handle sky_handle{}, snow_underlay{};
+    const bool island_lighting = desc->viv == "MIS13A" || run.mission.island_finale();
+    if (alpine_lighting || paris_lighting || island_lighting) {
+        renderer.set_key_light(level.key_light_direction(), level.key_light_colour());
+        sky_handle = renderer.upload(level.render_extras().sky);
+    } else if (const auto& water = level.water_lighting()) {
+        renderer.set_key_light(level.key_light_direction(), level.key_light_colour());
+        renderer.set_water_lighting(*water);
+    }
+    if (!run.island_launchers.empty()) {
+        renderer.set_vehicle_sun(level.key_light_direction(), level.key_light_colour());
+    }
+    if (alpine_lighting)
+        snow_underlay = renderer.upload(build_snow_underlay(run.mission.session().collision(), level.track()));
     std::printf("%.*s: %zu track instances (%zu unresolved), %zu batches, %zu AI, %zu pickups\n",
                 int(desc->name.size()), desc->name.data(), track.instances, track.unresolved,
                 track.batches.size(), run.mission.ai().size(), run.mission.pickups().size());
@@ -417,10 +467,8 @@ int run(int argc, char** argv) {
         }
         audio->update_vehicle(vs, SoundPath{});
         for (const SoundEvent& s : mission.drain_sfx()) {
-            // Bank roles: weapons in Generic, engine voices in Engine, impacts in Collisions.
-            if (!audio->play_sample("Generic", s.name, {.volume = s.volume})) 
-                if (!audio->play_sample("Engine", s.name, {.volume = s.volume}))
-                    audio->play_sample("Collisions", s.name, {.volume = s.volume});
+            for (const auto role : {"Generic", "Engine", "Collisions", "Smackables"})
+                if (audio->play_sample(role, s.name, {.volume = s.volume})) break;
         }
         if (!o.wav.empty()) {
             std::int16_t block[800 * 2];
@@ -446,54 +494,125 @@ int run(int argc, char** argv) {
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         Mat4 vp;
         Vec3 eye{0, 0, 0}, view_target{0, 0, 0}, view_up{0, 1, 0};
+        const auto torpedo_camera = mission.descent_torpedo_camera();
         if (!o.free_camera) {
-            const CameraPose& c = session.camera_pose();
-            vp = mul(perspective(c.fovy, float(w) / float(h), c.znear, c.zfar), look_at(c.eye, c.target, c.up));
+            const auto& scene = mission.vanquish_scene_camera();
+            const auto& descent_scene = mission.descent_scene_camera();
+            const auto& island_scene = mission.island_camera();
+            const CameraPose& c = scene ? *scene : descent_scene ? *descent_scene : island_scene ? *island_scene
+                                 : torpedo_camera ? *torpedo_camera : session.camera_pose();
+            vp = mul(perspective(c.fovy, float(w) / float(h), c.znear, c.zfar), drive_view_matrix(c.eye, c.target, c.up));
             eye = c.eye;
             view_target = c.target;
             view_up = c.up;
         } else {
-            vp = mul(perspective(0.9f, float(w) / float(h), 0.5f, 4000.0f), look_at(o.eye, o.target, {0, 1, 0}));
+            vp = mul(perspective(0.9f, float(w) / float(h), 0.5f, 4000.0f), drive_view_matrix(o.eye, o.target, {0, 1, 0}));
             eye = o.eye;
             view_target = o.target;
         }
+        if (alpine_lighting) {
+            renderer.set_view_lights(eye, level.render_extras().lamps, session.player_position(), session.player_forward());
+            renderer.draw_sky(sky_handle, vp, eye);
+            renderer.draw(snow_underlay, vp, identity(), true, 0.0f, o.free_camera ? 0.5f : session.camera_pose().znear);
+        } else if (island_lighting) {
+            renderer.set_street_lights(eye, view_target, level.render_extras().street_lamps, true);
+            renderer.draw_sky(sky_handle, vp, eye, mission.hud().time_s);
+        } else if (paris_lighting) {
+            renderer.draw_sky(sky_handle, vp, eye);
+            renderer.set_street_lights(eye, view_target, level.render_extras().street_lamps);
+        } else if (level.water_lighting()) {
+            renderer.set_water_view(eye, mission.hud().time_s, mission.underwater_searchlights());
+        }
+        if (!run.island_launchers.empty() && !o.free_camera)
+            renderer.update_vehicle_reflections(track_handle,
+                level.render_extras().sky.batches.empty() ? std::nullopt : std::optional{sky_handle},
+                session.player_position(), eye, mission.hud().damage01);
         renderer.draw(track_handle, vp);
+        for (std::size_t i = 0; i < island_finale_props.size(); ++i)
+            if (const auto pose = mission.island_finale_prop_pose(i)) renderer.draw(island_finale_props[i], vp, *pose);
+        if (desc->viv == "MIS13A") {
+            for (std::size_t i = 0; i < island_gates.size(); ++i)
+                renderer.draw(island_gates[i], vp, mission.island_gate_matrix(i));
+            for (std::size_t i = 0; i < island_canyon_meshes.size(); ++i)
+                if (mission.island_canyon_piece_visible(i))
+                    renderer.draw(island_canyon_meshes[i], vp, mission.island_canyon_matrix(i));
+            for (std::size_t i = 0; i < island_sentinels.size(); ++i) {
+                if (mission.island_sentinel_raised(i)) renderer.draw(island_sleeves[i], vp);
+                for (std::size_t j = 0; j < island_sentinels[i].size(); ++j)
+                    if (mission.island_sentinel_piece_visible(i, j))
+                        renderer.draw(island_sentinels[i][j], vp, mission.island_sentinel_piece_matrix(i, j));
+            }
+        }
+        if (desc->viv == "MIS11") for (std::size_t i = 0; i < kDescentSensorGrids.size(); ++i) {
+            renderer.draw(mission.descent_grid_online(i) ? descent_grid[i * 2] : descent_grid_inactive[i], vp);
+            if (mission.descent_grid_powered(i)) renderer.draw(descent_grid[i * 2 + 1], vp);
+        }
+        if (desc->viv == "MIS11") for (std::size_t i = 0; i < descent_gate.size(); ++i)
+            renderer.draw(descent_gate[i], vp, mission.descent_gate_matrix(i));
+        if (desc->viv == "MIS11") for (std::size_t i = 0; i < descent_wreck.size(); ++i)
+            renderer.draw(descent_wreck[i], vp, mission.descent_wreck_matrix(i));
+        if (desc->viv == "MIS11") for (std::size_t i = 0; i < descent_charges.size(); ++i)
+            if (mission.descent_charge_planted(i)) renderer.draw(descent_charges[i], vp);
+        renderer.draw_track_props(vp, session.track_impacts());
         if (!o.free_camera) {
-            renderer.draw(run.body, mul(vp, session.player_body_matrix()));
+            if (mission.island_finale()) {
+                if (mission.island_finale_cinematic())
+                    if (const auto pose = mission.island_finale_player_pose()) renderer.draw(run.body, vp, *pose);
+            } else renderer.draw(run.body, vp, session.player_body_matrix());
+            for (std::size_t i = 0; i < run.sub_parts.size(); ++i)
+                renderer.draw(run.sub_parts[i], vp, session.sub_part_matrix(i));
+            for (std::size_t i = 0; i < run.island_launchers.size(); ++i)
+                if (mission.island_launcher_part_visible(i))
+                    renderer.draw(run.island_launchers[i], vp, mission.island_launcher_matrix(i));
             if (session.has_wheels())
-                for (int i = 0; i < 4; ++i) renderer.draw(run.wheels[i], mul(vp, session.wheel_matrix(i)));
+                for (int i = 0; i < 4; ++i) renderer.draw(run.wheels[i], vp, session.wheel_matrix(i));
             for (std::size_t i = 0; i < mission.ai().size(); ++i) {
                 const AiCar& a = mission.ai()[i];
-                if (a.model < 0) continue;
-                if (a.driver->role() == AiRole::Heli) {
-                    renderer.draw(run.ai[i].body, mul(vp, mission.heli_matrix(*a.driver)));
+                if (mission.island_finale()) {
+                    if (a.model >= 0)
+                        if (const auto pose = mission.island_finale_actor_pose(i))
+                            renderer.draw(run.ai[i].body, vp, *pose);
                     continue;
                 }
-                renderer.draw(run.ai[i].body, mul(vp, mission.ai_body_matrix(i)));
+                if (!a.active || a.model < 0) continue;
+                if (a.driver->role() == AiRole::Heli) {
+                    if (desc->viv == "MIS13A" && !a.live()) continue;
+                    renderer.draw(run.ai[i].body, vp, mission.heli_matrix(*a.driver));
+                    continue;
+                }
+                renderer.draw(run.ai[i].body, vp, mission.ai_body_matrix(i));
                 if (mission.models()[std::size_t(a.model)].has_wheels)
                     for (int k = 0; k < 4; ++k)
-                        renderer.draw(run.ai[i].wheels[k], mul(vp, mission.ai_wheel_matrix(i, k)));
+                        renderer.draw(run.ai[i].wheels[k], vp, mission.ai_wheel_matrix(i, k));
             }
             for (const Projectile& p : mission.projectiles()) {
+                if (torpedo_camera && p.from_player && p.kind == SecondaryKind::RemoteTorpedoes) continue;
+                if (p.life <= 0 || renderer.draw_projectile(p, vp)) continue;
                 Mat4 m = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, p.pos[0], p.pos[1], p.pos[2], 1};
-                renderer.draw(shot_handle, mul(vp, m));
+                renderer.draw(shot_handle, vp, m, false);
             }
             for (const Pickup& p : mission.pickups()) {
                 if (p.respawn > 0) continue;
+                if (renderer.draw_pickup(p.kind, vp, p.pos, mission.hud().time_s)) continue;
                 Mat4 m = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, p.pos[0], p.pos[1], p.pos[2], 1};
-                renderer.draw(pickup_handle, mul(vp, m));
+                renderer.draw(pickup_handle, vp, m);
             }
         }
+        renderer.draw_underwater_searchlights(mission.underwater_searchlights(), vp, eye);
         Vec3 fwd = view_target - eye;
         const float fwd_len = length(fwd);
         if (fwd_len > 1e-6f) {
             fwd = fwd * (1.0f / fwd_len);
-            Vec3 right = cross(fwd, view_up);
+            Vec3 right = cross(view_up, fwd);
             if (length(right) > 1e-6f) {
                 right = right * (1.0f / length(right));
-                run.particle_renderer.draw(run.particles, vp, eye, right, cross(right, fwd));
+                run.particle_renderer.draw(run.particles, vp, eye, right, cross(fwd, right));
             }
         }
+        renderer.draw_lamp_glows(vp, eye, view_target, view_up);
+        if (desc->viv == "MIS11") for (std::size_t i = 0; i < descent_grid_inactive.size(); ++i)
+            if (mission.descent_grid_online(i))
+                renderer.draw_lamp_glows(vp, eye, view_target, view_up, level.descent_grid_meshes()[i * 2].light_sockets);
         // HUD overlay (DrivingHud feed).
         const DrivingHud& hud = mission.hud();
         const Vec3 white{1, 1, 1}, amber{1, 0.8f, 0.2f}, red{1, 0.25f, 0.2f}, green{0.4f, 1, 0.5f};

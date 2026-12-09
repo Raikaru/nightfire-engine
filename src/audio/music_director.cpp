@@ -131,10 +131,10 @@ void MusicDirector::update() {
 
     if (ev(kPlayerDead) != 0) {
         jump(row_->on_death, true);
-        audio_.fade_down();
+        // Campaign death cues have a dedicated End marker. Fade effects while the cue plays out.
+        audio_.fade_down(row_->on_death <= 0);
         state_.wait_for_end = true;
-    }
-    if (ev(kMissionWon) != 0) {
+    } else if (ev(kMissionWon) != 0) {
         jump(row_->on_success, true);
         audio_.fade_down();
         state_.wait_for_end = true;
@@ -144,11 +144,18 @@ void MusicDirector::update() {
     clear_events();
 }
 
+bool MusicDirector::death_sting_playing() const {
+    if (!row_ || row_->on_death <= 0 || !state_.wait_for_end || state_.last_jump_request != row_->on_death) return false;
+    const auto playback = audio_.music_status();
+    return playback.playing && playback.last_jump == row_->on_death;
+}
+
 // The combat/calm timers (only while no cutscene plays). kAlert 2 is the alarm profile, 0 and 2 count the
 // hold down, anything else is an active fight that becomes MusicUnderAttack after calm_frames.
 void MusicDirector::tick_alert_timers() {
     const std::int32_t alert = events_[music_event::kAlert];
     auto& s = state_;
+    if (alert == music_event::kPendingGuardAlarm) return;
     if (alert == 2) {
         s.under_attack_bonus = kAlarmHoldFrames;
         s.under_attack = true;
@@ -538,7 +545,7 @@ void MusicDirector::mfx_tower_a() {
     if (ending()) level_finale();
     if (s.wait_for_end) return;
 
-    if (s.under_attack) {
+    if (s.under_attack || events_[kAlert] == kPendingGuardAlarm) {
         pick_combat(false);
     } else if (events_[43] == 0) {
         if (s.last_jump_request == 4 || s.last_jump_request == 0 || s.last_jump_request == 0x10) return;
@@ -557,7 +564,7 @@ void MusicDirector::mfx_tower_b() {
     if (ending()) level_finale();
     if (s.wait_for_end) return;
 
-    if (s.under_attack) {
+    if (s.under_attack || events_[kAlert] == kPendingGuardAlarm) {
         pick_combat(false);
     } else if (events_[40] == 0 && s.temp1 == 0) {
         if (s.last_jump_request == 4 || s.last_jump_request == 0x1A || s.last_jump_request == 0x1C) return;

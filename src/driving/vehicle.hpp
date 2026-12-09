@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <optional>
 
 #include "core/math.hpp"
 #include "driving/camera_target.hpp"
@@ -22,6 +23,14 @@ struct WheelPose {
     Surface surface = Surface::Paved;
 };
 
+struct RoadHandling {
+    float speed_limit = 0;   // horizontal m/s, zero uses the original physics limit
+    float boost_headroom = 0;
+    bool wall_slide = false;
+    bool require_ground = false;
+    bool soft_launch = false;
+};
+
 // A player/AI car simulated the way PBondCar::ProcessPhysics does (sub_18CEF8 with the tyre model
 // sub_18C1B0), inside the rigid-body step of the "Simulation" (sub_1FF3D8): controller input -> wheel
 // ray casts, spring/tyre/drive forces -> world collision probes (sub_1FC2F0) -> integration.
@@ -33,11 +42,13 @@ public:
     // `half_extents` are the half sizes of the car model's bounding box (the original derives them from the
     // render model with sub_1C9778); the wheels are attached to the box's bottom corners inset by the
     // CAR_WHEEL_* offsets and the inertia is derived from box and mass exactly like sub_210938.
-    Vehicle(const VehicleParams& params, const PhysicsGlobals& globals, const Vec3& half_extents);
+    Vehicle(const VehicleParams& params, const PhysicsGlobals& globals, const Vec3& half_extents,
+            RoadHandling handling = {});
 
     // Puts the car at rest with its body centre at `position` facing yaw (forward = (sin yaw, 0, cos yaw)).
     // Also the original's InitializeCarVariables (sub_187350): gear 1, timers cleared, no ground cached.
     void reset(const Vec3& position, float yaw);
+    void set_scene_pose(const Vec3& position, const Axes& axes, const Vec3& velocity);
 
     // Advances one fixed 60 Hz tick (kTickDt) with the controller state of this tick.
     void step(const DriveInput& input, const CollisionWorld& world);
@@ -50,6 +61,7 @@ public:
     CameraTarget camera_target() const;
     Mat4 model_matrix() const;                      // body-origin to world, column-major
     const std::array<WheelPose, 4>& wheels() const { return wheel_poses_; }
+    Vec3 wheel_hub(std::size_t wheel) const;
     float front_steer_angle() const { return steer_angle_; }
     float speed() const { return length(body_.velocity()); }
     float forward_speed() const { return dot(body_.velocity(), body_.axes().forward); }
@@ -73,7 +85,12 @@ public:
     // Shove the whole car (car-car separation in Mission): translates the body; the wheel
     // poses re-derive from it on the next step.
     void nudge(const Vec3& dp) { body_.set_position(body_.position() + dp); }
+    void resolve_car_contact(const Vec3& displacement, const Vec3& velocity_change) {
+        nudge(displacement);
+        body_.add_momentum(velocity_change * body_.mass());
+    }
     const VehicleParams& params() const { return params_; }
+    const std::optional<SegmentHit>& wall_scrape() const { return wall_scrape_; }
 
 private:
     struct WheelRuntime {
@@ -97,10 +114,13 @@ private:
     void update_gear_and_rpm(float speed_h_at_start);
     void collide_world(const CollisionWorld& world);
     void world_contact(const Vec3& point, const Vec3& normal, float depth, float normal_scale);
+    float road_speed_limit() const;
 
     VehicleParams params_;
     PhysicsGlobals g_;
     RigidBody body_;
+    RoadHandling handling_;
+    std::optional<SegmentHit> wall_scrape_;
     std::array<Vec3, 4> wheel_local_{};
     std::array<WheelRuntime, 4> wheel_{};
     std::array<WheelPose, 4> wheel_poses_{};

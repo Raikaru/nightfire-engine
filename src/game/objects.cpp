@@ -2,11 +2,19 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <utility>
 
 #include "assets/nav_data.hpp"
+#include "assets/anim.hpp"
+#include "assets/character.hpp"
 #include "assets/collision.hpp"  // parse_collision (script-driven mover bounds)
 #include "assets/cutscene.hpp"  // spline_eval3d / slerp_acc (framelist eval)
 #include "game/damage.hpp"
+#include "game/player.hpp"
+#include "game/player_basis.hpp"
+#include "game/script_player.hpp"
 #include "game/sp_common.hpp"  // SwitchChannels
 #include "game/weapons.hpp"
 
@@ -34,8 +42,28 @@ float dist2(const std::array<float, 3>& a, const std::array<float, 3>& b) {
 
 // Volume classes for the touch tests (model collision at the static transform; exits
 // (232) and movies (244) carry authored box volumes like the other triggers).
-constexpr std::uint32_t kVolumeClasses[] = {32, 40, 41, 46, 48, 49, 51, 219, 220, 225,
-                                            226, 228, 232, 234, 235, 240, 244, 249, 251, 254};
+constexpr std::uint32_t kCountdownBase = 0x07000014;
+constexpr std::uint16_t kControlCenterEntered = 8;
+constexpr std::uint16_t kRookScene = 9;
+constexpr std::uint16_t kRookDeployment = 74;
+constexpr std::uint16_t kRookApproach = 13;
+constexpr std::uint32_t kDeltaSector = 0x07000015;
+constexpr std::uint32_t kOmegaSector = 0x07000016;
+constexpr std::uint16_t kOmegaControlConsole = 36;
+constexpr std::uint16_t kKikoHandoff = 27;
+constexpr std::uint16_t kKikoStop = 144;
+constexpr std::uint16_t kControlCenterSealed = 72;
+constexpr std::uint16_t kControlCenterReleased = 133;
+constexpr std::uint16_t kGeneratorPowerCut = 140;
+constexpr std::uint16_t kGeneratorConsole = 160;
+
+constexpr std::uint16_t kOfficeLaserTest = 0x37;
+constexpr std::uint16_t kExecutiveLaserTest = 0x3b;
+constexpr float kLaserTestDuration = 4 * 60 * FrameTiming::kReferenceHz;
+constexpr float kLaserHandoverDelay = 8 * FrameTiming::kReferenceHz;
+
+constexpr std::uint32_t kVolumeClasses[] = {32, 40, 41, 46, 48, 49, 51, 52, 53, 217, 219, 220, 225,
+                                            226, 228, 232, 234, 235, 240, 244, 249, 251, 253, 254};
 bool is_volume_class(std::uint32_t cls) {
     for (std::uint32_t c : kVolumeClasses)
         if (c == cls) return true;
@@ -44,8 +72,8 @@ bool is_volume_class(std::uint32_t cls) {
 
 }  // namespace
 
-SpObjects::SpObjects(Level& level, std::uint32_t level_id, sp::SwitchChannels& channels)
-    : level_(level), level_id_(level_id), channels_(channels), trigger_volumes_(make_volumes(level)) {
+SpObjects::SpObjects(Level& level, std::uint32_t level_id, sp::SwitchChannels& channels, int difficulty)
+    : level_(level), level_id_(level_id), difficulty_(difficulty), channels_(channels), trigger_volumes_(make_volumes(level)) {
     // Level-load draws (e.g. searchlight sweep phases) go to the process-global stream.
 }
 
@@ -68,6 +96,24 @@ std::array<float, 3> SpObjects::placement_pos(std::size_t placement) const {
 void SpObjects::build() {
     const MapChunk* map = level_.map() ? &level_.map()->chunk : nullptr;
     if (!map) return;
+    const bool phoenix_upper = level_id_ == 0x07000011;
+    const bool phoenix_office = level_id_ == 0x07000012;
+    {
+        // Locks_Init builds four-digit codes from a mission seed. Keep the
+        // code stream separate from the simulation's shared RNG.
+        GameRng codes(game_rng().seed_x(), game_rng().seed_y());
+        for (auto& code : keypad_codes_)
+            for (char& digit : code) digit = char('0' + codes.random() % 9);
+    }
+    if (level_id_ >= 0x07000009 && level_id_ <= 0x0700000b) {
+        transient_channels_[kOfficeLaserTest] = true;
+        transient_channels_[kExecutiveLaserTest] = true;
+    }
+    if (level_id_ == kOmegaSector) {
+        // The launch track pulses the blast volume and reuses the lift controls.
+        for (unsigned channel : {80u, 141u, 148u, 243u})
+            transient_channels_[channel] = true;
+    }
     for (std::size_t i = 0; i < level_.placements().size(); ++i) {
         const Placement& p = level_.placements()[i];
         if (p.instance >= map->statics.size()) continue;
@@ -75,6 +121,12 @@ void SpObjects::build() {
         if ((s.flags & 0x8000) != 0) continue;  // world cel, not an object
         const std::uint32_t cls = s.object_class();
         switch (cls) {
+        case 0x3b: {  // DynamicObject_Create / Update
+            const auto show = uparam16(s, 0);
+            DynamicBlocker blocker{i, show, uparam16(s, 1), uparam(s, 3) != 0, show == 0, false, {}};
+            dynamic_blockers_.push_back(blocker);
+            break;
+        }
         case 219: {  // Door_Create: p0 flags, p1 group, p2 unlock, p3 lock, p5/6/7 sounds
             DoorObject d;
             d.placement = i;
@@ -82,6 +134,9 @@ void SpObjects::build() {
             d.group = uparam16(s, 1);
             d.unlock_channel = uparam16(s, 2);
             d.lock_channel = uparam16(s, 3);
+            // Door_IsLocked (0x136810): locked while the p3 channel is off, on every level. Channel 200 is
+            // never set by anything, which is how the authored "Door_Locked" leaves stay shut.
+            d.player_blocked = (uparam(s, 11) & 0xFF) != 0;  // DOORINFO+119: Action from a player does nothing
             d.open_sound = uparam16(s, 5);
             d.close_sound = uparam16(s, 6);
             d.locked_sound = uparam16(s, 7);
@@ -91,12 +146,23 @@ void SpObjects::build() {
             d.rate = 1.0f / 60.0f;  // full swing in ~1 s at 30 Hz (see `Door_Interp` advance)
             d.spline = uparam(s, 4) != 0;  // `+112 & 1`: spline vs keyframe framelist eval
             d.auto_door = (d.flags & 2) != 0;  // `obj+244 & 2`: proximity doors (data: p0 = 2)
+            if (level_id_ == 0x0700004a && d.auto_door) d.drone_only = true;
+            const auto state_flags = uparam(s, 8) | uparam(s, 9);
+            d.opening = (state_flags & 4) != 0;
+            d.progress = d.opening ? 1.0f : 0.0f;
+            d.hold_open = (state_flags & 0x20) != 0;
+            if (d.opening && d.unlock_channel != 0) channels_.set(d.unlock_channel, true);
             doors_.push_back(d);
             break;
         }
         case 220:
         case 234:
         case 235: {  // Trigger_Create / TouchOnce(→1) / Touch(→2)
+            if ((level_id_ == 0x0700000a || level_id_ == 0x0700000b) && cls == 235 && uparam(s, 7) == 1 && uparam16(s, 0) != 0 && uparam16(s, 0) < 256) {
+                laser_trips_.push_back({i, uparam16(s, 0), uparam16(s, 6), {}, 0});
+                transient_channels_[uparam16(s, 0)] = true;
+                break;
+            }
             TriggerObject t;
             t.placement = i;
             t.type = cls == 234 ? 1 : 2;
@@ -106,6 +172,30 @@ void SpObjects::build() {
             for (int k = 0; k < 8; ++k) t.inputs[std::size_t(k)] = uparam16(s, 2 + k);
             t.gate_channel = uparam16(s, 10);
             t.extra = uparam16(s, 11);
+            if (cls != 220) {
+                // The touch wrappers move the editor class mask and shutoff into Trigger_Create's fields.
+                t.touch_mask = uparam16(s, 1);
+                t.disable_channel = uparam16(s, cls == 234 ? 7 : 6);
+                t.gate_channel = 0;
+            }
+            if (level_id_ == kCountdownBase && t.out_channel == kGeneratorConsole && (t.touch_mask & 4)) {
+                t.type = 1;
+                t.gate_channel = kGeneratorPowerCut;
+            }
+            // Trigger_Calc (0x1b1900) clears the output of every type-2 trigger each update before
+            // Trigger_Update ORs the touches back in, so a Touch trigger (class 235) is on only while
+            // something is inside it; TouchOnce (class 234) is the latch.
+            if (cls == 235 && t.type == 2 && t.out_channel != 0 &&
+                t.out_channel < 256) {
+                t.momentary = true;
+                transient_channels_[t.out_channel] = true;
+            }
+            if (level_id_ == 0x0700000b && t.out_channel == 53 && (t.touch_mask & 4))
+                t.gate_channel = 79;
+            if (phoenix_office && t.out_channel == 73 && (t.touch_mask & 4))
+                t.disable_channel = 0;  // the elevator reminder does not lock the security console
+            if (phoenix_office && t.out_channel == 31 && (t.touch_mask & 8))
+                t.gate_channel = 73;  // entering the elevator ends the floor after the override
             triggers_.push_back(t);
             break;
         }
@@ -116,6 +206,15 @@ void SpObjects::build() {
             t.level_id = uparam(s, 0);  // destination bin hash (verified: all placed exits)
             t.out_channel = uparam(s, 1);
             for (int k = 0; k < 8; ++k) t.inputs[std::size_t(k)] = uparam16(s, 2 + k);
+            if (level_id_ == kCountdownBase && t.level_id == kDeltaSector)
+                t.touch_mask = 4;  // Delta is an Action exit with no separate activation switch.
+            if (level_id_ == kDeltaSector && t.level_id == kOmegaSector && t.inputs[0] == 0) t.touch_mask = 4;
+            if (phoenix_upper && t.level_id == 0x07000012) {
+                // The overlapping channel-30 load point shows a false denial on approach.
+                // The visible stairwell door is the exit operated by Action.
+                if (t.out_channel == 30 && t.inputs[0] == 0) break;
+                if (t.inputs[0] == 31) t.touch_mask = 4;
+            }
             t.gate_channel = uparam16(s, 10);
             triggers_.push_back(t);
             break;
@@ -147,36 +246,131 @@ void SpObjects::build() {
             sw.channel = uparam16(s, 0);
             sw.gate = uparam16(s, 5);
             if (sw.channel != 0) channels_.set(int(sw.channel), uparam16(s, 3) != 0);
+            const auto script = uparam(s, 1);
+            const bool has_script = (script >> 24) == 6 && (script & 0x00ffffff) != 0;
+            // Switch_Create (0x1adcc0). Its player comes from SP_Create (0x1dc7e0): the script in
+            // param 1, both modes 8, mask 4, never removed, and the switch as its linked object.
+            // [INFERENCE: the original deletes a switch whose player could not be made; the port
+            // keeps a switch without a script as a plain channel toggle.]
+            sw.delay = uparam16(s, 2);
+            sw.initial = sw.state = uparam16(s, 3) != 0;
+            sw.one_shot = (uparam(s, 4) & 0xff) != 0;
+            if (has_script) {
+                sw.anchor = script_players_.size();
+                ScriptPlayerAnchor& anchor = script_players_.emplace_back();
+                anchor.placement = i;
+                anchor.switch_owned = true;
+                anchor.switch_starts_on = sw.initial;
+                anchor.hash = script;
+                anchor.hashes = {script, 0};
+                anchor.modes = {8, 8};
+                anchor.flags = 4;
+                anchor.state = 8;
+            }
             switches_.push_back(sw);
             break;
         }
-        case 226: {  // SS_Create: out = p0, mask = p1, value = p3, sound = p4
-            TriggerObject t;
-            t.placement = i;
-            t.type = 2;  // touch-driven (SS_Operate: touch bits & mask, or value channel)
-            t.out_channel = uparam(s, 0);
-            t.extra = uparam16(s, 1);  // class mask [INFERENCE: players always pass]
-            t.value = uparam(s, 3);
-            t.rate = float(uparam(s, 4));  // sound id (reuses the spline-rate slot: SS never roves)
-            triggers_.push_back(t);
+        case 226: {  // SS_Create (0x1a9c58): mode = p0, one play only = p1, operate mask = p2, value channel = p3
+            // SS_Update (0x1a9948): mode 1 plays the object's own key path from the start, mode 8
+            // loops it, mode 64 waits until it is operated and then plays. It is operated by a
+            // touch from a class in the mask (2 bullet, 8 player, 16 drone) or by the value channel
+            // being on; Action (mask 4, SS_Activate 0x1a9ea8) starts it and turns the channel on.
+            // In mode 1 it plays to the stop time in p5 and waits there (mode 64 again), or to the
+            // end, where it is finished (p1 set) or waits to be played again from the start.
+            // Not ported: mode 8 and operation by a player or drone touch (masks 8 and 16); nothing
+            // placed uses either. p7 was not read.
+            const auto mode = uparam(s, 0);
+            const auto mask = uparam(s, 2);
+            if (mode == 0x40 || mode == 1) {
+                DoorObject motion;
+                motion.placement = i;
+                motion.signal_driven = true;
+                motion.action_opens = (mask & 4) != 0;  // SS_Activate
+                motion.open_signal = uparam16(s, 3);
+                motion.open_sound = uparam16(s, 4);
+                motion.spline = uparam(s, 6) != 0;
+                motion.opening = mode == 1;  // plays from the first update
+                motion.ss_shot = (mask & 2) != 0;
+                motion.ss_writes_channel = (mask & 1) == 0 && motion.open_signal != 0;
+                motion.ss_replay = uparam(s, 1) == 0;
+                motion.ss_stop = float(uparam(s, 5));
+                motion.ss_solid = !level_.chunks()[p.chunk].chunk.models[p.model].collision.empty();
+                doors_.push_back(motion);
+            }
+            // The object never writes to a channel numbered by its mode. An earlier reading made
+            // every other one a touch trigger on channel p0, which on 0700000b was channel 64, the
+            // one the parachute exit waits for.
             break;
         }
-        case 32: {  // Break_Create: hp = param 1, sound = param 2
+        case 32: {  // Break_Create (0x12c230): p0 type (2 = glass), p1 hit points, p2 collision filter
             Breakable b;
             b.placement = i;
-            b.hp = float(std::max<std::int32_t>(1, std::int32_t(uparam(s, 1))));
-            b.sound = uparam(s, 2);
-            b.center = placement_pos(i);
+            b.is_break = true;
+            b.break_type = uparam(s, 0);
+            // Break_Update / Break_ApplyDamage subtract the hit's damage and break once the total goes
+            // below zero. Every pane on the disc has 0 hit points, so any damaging hit breaks it.
+            b.hp = float(std::int32_t(uparam(s, 1)));
+            // The object is hit through its own collision mesh and found by its world sphere
+            // (Break_DoBreak). Many panes are modelled far from their placement origin, so the origin
+            // is no use for either.
+            const auto& model = level_.chunks()[p.chunk].chunk.models[p.model];
+            b.precise_hits = !model.collision.empty();
+            const Vec3 centre = transform_point(p.transform, {model.params[0], model.params[1], model.params[2]});
+            b.center = {centre[0], centre[1], centre[2]};
+            b.radius = std::max(model.params[3], 0.1f);
             breakables_.push_back(b);
             break;
         }
         case 225: {  // Destroy_Create: gate = param 1, out = param 0
             Breakable b;
             b.placement = i;
-            b.hp = 1;  // smashes on the gate channel, not on damage
+            b.hp = float(std::max(1u, uparam(s, 3)));
             b.gate = uparam16(s, 1);
+            b.out_channel = uparam16(s, 0);
             b.sound = uparam(s, 4);
+            if (level_id_ == 0x0700000d && b.gate == 31 && b.out_channel == 31) {
+                // C5's panels share their break signal. GunImp rounds hurt the door
+                // through Destroy_CollisionHandler before Destroy_Update sees channel 31.
+                b.mounted_laser_gate = true;
+                b.sound = 0; // p4 filters impact classes; the destruction has its own explosion cue.
+            }
             b.center = placement_pos(i);
+            const auto& models = level_.chunks()[p.chunk].chunk.models;
+            b.precise_hits = !models[p.model].collision.empty();
+            // Destroy_Smash starts the blast immediately and only publishes p0
+            // after the countdown in p6. Preserve the generator room's cascade.
+            const auto instance = p.instance;
+            const bool control_center_prop = (instance >= 387 && instance <= 388) ||
+                (instance >= 400 && instance <= 404) || instance == 787 ||
+                (instance >= 826 && instance <= 828) || (instance >= 1009 && instance <= 1011);
+            const bool rook_corridor_blast = instance == 923 || instance == 925;
+            if (level_id_ == kCountdownBase && (control_center_prop || rook_corridor_blast)) {
+                b.sound = 0;  // p4 is a filter mask for this class.
+                b.signal_frames = float(uparam(s, 6)) * FrameTiming::kReferenceHz;
+                b.blast_radius = float(uparam(s, 5)) * .01f;
+                b.blast_power = std::uint8_t(uparam(s, 2));
+                if (models[p.model].linked_lod >= 0) {
+                    const auto& mesh = level_.mesh(p.chunk, p.model);
+                    b.center = transform_point(p.transform, (mesh.bbox_min + mesh.bbox_max) * .5f);
+                }
+            }
+            const auto replacement = models[p.model].linked_lod;
+            if (replacement >= 0 && std::size_t(replacement) < models.size() && std::size_t(replacement) != p.model) {
+                b.damaged_model = std::size_t(replacement);
+            }
+            // Estate B's computer swaps to hash 0x020001d9 (Destroy_Smash).
+            // Its wreck is stored as a disabled map placement with no LOD link.
+            if (level_id_ == 0x07000002 && std::uint32_t(models[p.model].hash) == 0x020001d8) {
+                const auto& placements = level_.placements();
+                const auto wreck = std::find_if(placements.begin(), placements.end(), [&](const Placement& candidate) {
+                    return candidate.chunk == p.chunk && (map->statics[candidate.instance].flags & 0x2000) != 0 &&
+                           std::uint32_t(models[candidate.model].hash) == 0x020001d9;
+                });
+                if (wreck != placements.end()) {
+                    b.damaged_model = wreck->model;
+                    b.damaged_placement = std::size_t(wreck - placements.begin());
+                }
+            }
             breakables_.push_back(b);
             break;
         }
@@ -185,40 +379,40 @@ void SpObjects::build() {
             se.placement = i;
             se.alarm_channel = uparam16(s, 3);
             se.gate_channel = uparam16(s, 4);
+            se.group = uparam16(s, 6);
+            se.eye = placement_pos(i);
+            // The lens looks along the object's +Z. With the Euler-built matrix that points down into the
+            // room for every camera on the disc.
+            se.forward = normalised(Vec3{p.transform[8], p.transform[9], p.transform[10]});
+            if (level_id_ == 0x07000014) se.eye += se.forward * .25f;
             se.range = float(std::max<std::int32_t>(1, std::int32_t(uparam(s, 2))));
             se.half_sin = std::sin(float(uparam(s, 1)) * 0.0087266f);
             sensors_.push_back(se);
             break;
         }
-        case 222: {  // Searchlight_Create: alarm = p1, sweep range = p4/p5 degrees
-            Sensor se;
-            se.placement = i;
-            se.alarm_channel = uparam16(s, 1);
-            se.range = 60.0f;
-            se.half_sin = 0.05f;
-            // Sweep (`Searchlight_Update` case 0): center/half of the p4/p5 degree range.
-            // `fix(v)` transcribes the original's int handling bit-for-bit (round-half-to-even
-            // for v >= 0; unspecified garbage for v < 0, replicated as written).
-            const auto fix = [](std::int32_t v) -> float {
-                const std::uint32_t h = (std::uint32_t(v) & 1u) | (std::uint32_t(v) >> 1);
-                return float(h) + float(h);
-            };
-            const float lo = fix(std::min(std::int32_t(uparam(s, 4)), std::int32_t(uparam(s, 5))));
-            const float hi = fix(std::max(std::int32_t(uparam(s, 4)), std::int32_t(uparam(s, 5))));
-            if (lo != hi) {
-                se.sweep = true;
-                se.amp = (hi - lo) * 0.5f * 0.017453294f;
-                se.base_yaw = (hi + lo) * 0.5f * 0.017453294f;
-                // Pitch center is the raw aim component (`+20` = Create arg's 2nd float).
-                se.base_pitch = level_.placements()[i].transform[9];
-                // Desynced start phases (`Rand_Rand(480)` in the original, drawn here in
-                // static order like parsemap from the process-global stream).
-                se.phase = float(game_rng().rand_int(480));
-            }
-            sensors_.push_back(se);
+        case 222: {  // Searchlight_Create: head (1), impact pool (2), and beam (3).
+            if (uparam(s, 0) != 1) break;
+            Searchlight light;
+            light.head = i;
+            light.on = uparam16(s, 1);
+            light.off = uparam16(s, 2);
+            light.alarm = uparam16(s, 3);
+            const float lo = float(std::min(uparam(s, 4), uparam(s, 5))) * 0.017453294f;
+            const float hi = float(std::max(uparam(s, 4), uparam(s, 5))) * 0.017453294f;
+            light.base_yaw = std::atan2(p.transform[8], p.transform[10]);
+            light.base_pitch = -(lo + hi) * 0.5f;
+            light.amp = (hi - lo) * 0.5f;
+            light.yaw = light.base_yaw;
+            light.pitch = light.base_pitch;
+            light.phase = float(game_rng().rand_int(480));
+            searchlights_.push_back(light);
             break;
         }
-        case 224: {  // Copter / GunImp / Shooter / Creature: scripted shooters
+        case 52: {  // GunImp_Create: the ST-3 laser installation
+            add_mounted_gun(i, uparam16(s, 1));
+            break;
+        }
+        case 224: {  // Creature: scripted shooter
             Turret t;
             t.placement = i;
             t.kind = cls;
@@ -229,11 +423,15 @@ void SpObjects::build() {
             turrets_.push_back(t);
             break;
         }
-        case 228: {  // Hurt volumes: damage = p0 per tick while inside (kill-planes: p0 = 6)
+        case 228: {  // Hurt_Create: p0 type, p1 damage, p2 enable channel.
             Volume v;
             v.placement = i;
             v.kind = cls;
-            v.damage = float(std::int32_t(uparam(s, 0)));
+            // Hurt_Create (0x17e870) reads the same layout on every level; Hurt_Update only enables the
+            // volume while the p2 channel is on. The volume is the placed mesh.
+            v.uses_trigger_mesh = true;
+            v.gate_channel = uparam16(s, 2);
+            v.damage = float(std::int32_t(uparam(s, 1)));
             if (!(v.damage > 0)) v.damage = 6.0f;
             v.radius = 2.0f;
             volumes_.push_back(v);
@@ -248,11 +446,52 @@ void SpObjects::build() {
             v.damage = mine_param_float(std::int32_t(uparam(s, 0)));
             v.radius = mine_param_float(std::int32_t(uparam(s, 1)));
             v.script = uparam(s, 5);
+            v.uses_trigger_mesh = level_id_ == kDeltaSector;
+            if (v.uses_trigger_mesh) {
+                // The map model has a material-6 mine casing and a separate,
+                // much larger trip volume. Only the casing stops bullets.
+                if (!mine_targets_) mine_targets_.emplace();
+                mine_targets_->add_model(level_, i, p.chunk, p.model, p.transform, 6);
+            }
             volumes_.push_back(v);
             break;
         }
-        case 46:  // Lock_Create: use -> unlock channel p1 (gated by p0) [INFERENCE]
-        case 48: {  // Monitor_Create: use -> channel p1 [INFERENCE]
+        case 53: {  // PCQWorm_Create: p1 is the output and p3 enables gadget hits.
+            const auto channel = uparam16(s, 1);
+            if (channel != 0 && channel < 256 && uparam(s, 3) != 0)
+                q_worm_computers_.push_back({i, channel});
+            const auto code = uparam16(s, 0);
+            if (code > 0 && code < keypad_codes_.size() && uparam(s, 3) == 0)
+                code_readers_.push_back({i, code, channel});
+            break;
+        }
+        case 46:  // Lock_Create: p0 = lock type, p1 = key, p5 = unlocked channel
+            // A keypad is any type-0 lock with an unlock channel; no level list.
+            if (uparam(s, 0) == 0 && uparam16(s, 5) != 0 &&
+                uparam16(s, 1) < keypad_codes_.size()) {
+                const Mat4 pose = instance_transform(s);
+                const Vec3 face = transform_point(pose, {0, 0, .04f});
+                keypads_.push_back({i, uparam16(s, 5), uparam16(s, 1), pose, face});
+                // Lock_Create (0x1ae1f8): p6 marks the locks that start open on the easiest difficulty.
+                if (difficulty_ == 1 && uparam(s, 6) != 0) channels_.set(uparam16(s, 5), true);
+                break;
+            }
+            if (uparam(s, 0) == 1) {
+                DoorObject bolt;
+                bolt.placement = i;
+                bolt.signal_driven = true;
+                bolt.laser_lock = true;
+                bolt.cut_signal = uparam16(s, 5);
+                bolt.spline = true;
+                doors_.push_back(bolt);
+                break;
+            }
+            [[fallthrough]];
+        case 48: {
+            if (cls == 48) {  // Monitor_Create: p0 = the camera group it shows
+                monitors_.push_back({i, uparam16(s, 0)});
+                break;
+            }
             Switch sw;
             sw.placement = i;
             sw.gate = uparam16(s, 0);
@@ -260,19 +499,32 @@ void SpObjects::build() {
             switches_.push_back(sw);
             break;
         }
-        case 49: {  // FuseBox_Create: spark script = p0, use powers p1 (no gate) [INFERENCE]
-            Switch sw;
-            sw.placement = i;
-            sw.out = uparam16(s, 1);
-            switches_.push_back(sw);
+        case 49: {
+            // FuseBox_Create (0x1b0448): script p0 supplies two groups of wires. Cutting every wire of
+            // group 0 sets p1 and p3, group 1 sets p2 and p4. Only the 0x06000a1b cabinet has its wire
+            // positions modelled; on the others the laser on the box itself counts as group 0.
+            fuse_boxes_.push_back({i, uparam16(s, 1), uparam16(s, 2), uparam16(s, 3), uparam16(s, 4),
+                                   uparam(s, 0) == 0x06000a1b});
             break;
         }
-        case 51: {  // Hint_Create: label = p0, sfx = p1, gate = p3
+        case 65: {  // InverterTrigger_Update (0x1b30a8) clears p1 while p0 is held.
+            const auto gate = uparam16(s, 0), out = uparam16(s, 1);
+            if (gate > 0 && gate < 256 && out > 0 && out < 256) {
+                channel_clears_.emplace_back(gate, out);
+                transient_channels_[out] = true;
+            }
+            break;
+        }
+        case 51: {  // Hint_Create: label = p0, sfx = p1, difficulty = p2, channels = p3/p4
+            const auto restriction = uparam(s, 2);
+            if ((restriction >= 5 && restriction <= 7 && int(restriction) - 4 != difficulty_) ||
+                (restriction != 0 && restriction < 5 && int(restriction) < difficulty_)) break;
             Switch sw;
             sw.placement = i;
-            sw.label = uparam16(s, 0);
+            sw.label = uparam(s, 0);
             sw.sound = uparam16(s, 1);
             sw.gate = uparam16(s, 3);
+            sw.disable = uparam16(s, 4);
             switches_.push_back(sw);
             break;
         }
@@ -285,29 +537,43 @@ void SpObjects::build() {
             switches_.push_back(sw);
             break;
         }
-        case 251: {  // MusicTrigger_Create: gate = p1 (alt p0), event = p2
-            Switch sw;
-            sw.placement = i;
-            sw.channel = uparam16(s, 1);
-            sw.gate = uparam16(s, 0);
-            sw.event = uparam(s, 2);
-            switches_.push_back(sw);
+        case 251: {  // MusicTrigger_Create: start, stop, event, one-shot
+            const auto channel = uparam16(s, 0);
+            const auto event = uparam(s, 2);
+            if (channel != 0 && event != 0xff)
+                music_triggers_.push_back({channel, uparam16(s, 1), event, (uparam(s, 3) & 0xff) != 0});
             break;
         }
         case 231: {  // ThirdCam_Create: camera anchor, id = p0
             thirdcams_.push_back({i, uparam(s, 0)});
             break;
         }
-        case 253: {  // CamSubject_Create: look-at anchor (recorded for the camera)
+        case 253: {  // CamSubject_Create: photograph writes p0.
             thirdcams_.push_back({i, 0xFFFFFFFF});
+            const auto channel = uparam16(s, 0);
+            if (channel > 0 && channel < 256) photo_subjects_.push_back({i, channel});
             break;
         }
-        case 217: {  // SP_CreateScriptPlayer: hash = p0, auto = (p2 == 1), trigger = p6
+        case 217: {  // SP_CreateScriptPlayer: hash = p0, mode = p2, trigger = p6
+            // SP_CreateScriptPlayer (0x1db9a8), field for field.
             ScriptPlayerAnchor sp;
             sp.placement = i;
-            sp.hash = uparam(s, 0);
-            sp.auto_play = uparam(s, 2) == 1;
+            // Only tells the Action picker to measure to the lift's buttons.
+            sp.garage_lift = level_id_ == 0x07000009 && (uparam(s, 0) == 0x0600007d || uparam(s, 0) == 0x0600007e);
+            sp.flags = uparam16(s, 5);
+            const auto scale = uparam(s, 10);
+            sp.hashes = {uparam(s, 0), uparam(s, 1)};
+            sp.hash = sp.hashes[0];
+            sp.modes = {uparam16(s, 2), uparam16(s, 3)};
+            sp.remove_after = (uparam(s, 4) & 0xff) != 0;
             sp.trigger_channel = uparam16(s, 6);
+            sp.damage_threshold = float(uparam(s, 7));
+            sp.hit_filter = std::uint16_t(uparam(s, 8) & 0xff);
+            sp.enable_channel = uparam16(s, 9);
+            sp.translation_scale = scale != 0 ? float(scale) * 0.01f : 1.0f;
+            sp.state = sp.modes[0] == 1 ? 7 : sp.flags == 0 ? 6 : 0;
+            // Any other non-zero mode loads at creation; update_script_player does that from state 8.
+            if (sp.modes[0] != 1 && sp.modes[0] != 0) sp.state = 8;
             script_players_.push_back(sp);
             break;
         }
@@ -323,15 +589,16 @@ void SpObjects::build() {
             doors_.push_back(d);
             break;
         }
-        case 240: {  // Pickup_Create: kind = p0, id = p1, amount = p2, sound = p4, respawn = p6
+        case 240: {  // Pickup_Create: kind = p0, id = p1, amount = p2, channel = p3, sound = p4
             PickupObj pk;
             pk.placement = i;
             pk.kind = uparam16(s, 0);
             pk.arg0 = uparam(s, 1);
             pk.arg1 = uparam(s, 2);
+            pk.channel = uparam16(s, 3);
             pk.sound = uparam(s, 4);
             if (pk.sound == 0xFFFF) pk.sound = 245;
-            pk.respawn = uparam(s, 6);
+            if (pk.kind != 6) pk.respawn_units = uparam16(s, 5);
             pickups_.push_back(pk);
             break;
         }
@@ -340,24 +607,100 @@ void SpObjects::build() {
             break;
         }
     }
+    // Countdown's cabinet covers share the automatic-door class, but are
+    // opened with Action in the retail game.
+    if (!fuse_boxes_.empty()) {
+        for (auto& door : doors_) {
+            const Vec3 center = placement_pos(door.placement);
+            if (std::any_of(fuse_boxes_.begin(), fuse_boxes_.end(), [&](const FuseBox& fuse) {
+                    if (!fuse.wired) return false;
+                    const auto& pose = level_.placements()[fuse.placement].transform;
+                    return dist2(center, transform_point(pose, {0, 1.54f, .19f})) < .45f * .45f;
+                })) door.auto_door = false;
+        }
+    }
     // Breakable bounds for the damage tests.
     // Door spline tracks (`static_path_refs` by static index; swing otherwise).
     const std::vector<PathTrack> tracks = parse_path_data(*map);
     for (const StaticPathRef& ref : static_path_refs(*map)) {
         if (ref.count == 0 || ref.path_index >= tracks.size()) continue;
+        for (LaserTrip& beam : laser_trips_) {
+            if (level_.placements()[beam.placement].instance != ref.static_index ||
+                tracks[ref.path_index].keys.size() < 2) continue;
+            beam.path = tracks[ref.path_index].keys;
+            beam.duration = float(ref.aux == 0 ? 240 : ref.aux);
+        }
         for (DoorObject& d : doors_) {
             const Placement& dp = level_.placements()[d.placement];
             if (dp.instance == ref.static_index && tracks[ref.path_index].keys.size() >= 2) {
                 d.path = tracks[ref.path_index].keys;
                 d.has_path = true;
                 d.swing = false;
+                // Door_SetupSwing starts manual hinges at the midpoint. The tower's
+                // three keys describe two open sides with the closed pose between them.
+                d.swings_both_ways = ((level_id_ >= 0x07000009 && level_id_ <= 0x0700000b) || phoenix_upper) &&
+                    !d.signal_driven && d.flags == 0 && d.path.size() == 3;
+                if (d.signal_driven) d.rate = 1.0f / (ref.aux == 0 ? 75.0f : float(ref.aux));
+                if (d.signal_driven && !d.laser_lock) {
+                    // Sixteen barrel supports on 07000006 and one object on 0700000d are placed
+                    // leaning one way while their first key, read as the door tracks are, leans the
+                    // other: the x and z parts of the rotation come out negated. The original leaves
+                    // an object as placed until it is operated and then puts it on its first key, so
+                    // the two should agree. [INFERENCE: such a track is read with x and z negated.
+                    // Which reading the original's evaluator uses was not read.]
+                    const auto& placed = level_.placements()[d.placement].transform;
+                    float off[2] = {0, 0};
+                    for (int flip = 0; flip < 2; ++flip) {
+                        auto q = d.path[0].quat;
+                        if (flip) { q[0] = -q[0]; q[2] = -q[2]; }
+                        const Mat4 m = quat_trans_to_mat({q[0], q[1], q[2], q[3]}, d.path[0].pos);
+                        for (std::size_t k = 0; k < 11; ++k)
+                            if (k % 4 != 3) off[flip] = std::max(off[flip], std::abs(m[k] - placed[k]));
+                    }
+                    d.path_flip = off[1] < .02f && off[0] >= .02f;
+                }
+                if (d.signal_driven && d.ss_stop > 0) {
+                    // SS_Create rounds the stop time down to a whole number of updates' travel.
+                    const float count = float(d.path.size() - 1);
+                    const float step = count / (ref.aux == 0 ? 75.0f : float(ref.aux));
+                    d.ss_stop_progress = step * float(int(d.ss_stop / step)) / count;
+                }
             }
         }
     }
+    // These outputs are driven by the object circuit. The drone-side channel
+    // mirror must not latch a previous frame's trip or camera signal back on.
+    for (const Sensor& sensor : sensors_)
+        if (sensor.alarm_channel < 256) transient_channels_[sensor.alarm_channel] = true;
+    for (const TriggerObject& mux : multiplex_) {
+        if ((mux.type == 3 || mux.type == 12) && mux.out_channel < 256 &&
+            std::any_of(std::begin(mux.inputs), std::end(mux.inputs), [&](int input) {
+                return input != 0 && input < 256 && transient_channels_[std::size_t(input)];
+            })) transient_channels_[mux.out_channel] = true;
+    }
+    transient_channels_[0] = false;
+    for (Searchlight& light : searchlights_) {
+        float beam_distance = 9.0f, pool_distance = 9.0f;
+        for (std::size_t i = 0; i < level_.placements().size(); ++i) {
+            const StaticInstance* part = statics(i);
+            if (!part || part->object_class() != 222) continue;
+            const Vec3 delta = placement_pos(i) - placement_pos(light.head);
+            const float distance = dot(delta, delta);
+            if (uparam(*part, 0) == 3 && distance < beam_distance) {
+                light.beam = i;
+                beam_distance = distance;
+            } else if (uparam(*part, 0) == 2 && distance < pool_distance) {
+                light.pool = i;
+                pool_distance = distance;
+            }
+        }
+    }
+    trigger_meshes_.resize(level_.placements().size());
     // Cache world-space bounds per placement with collision (touch tests + movers run per tick).
     for (std::size_t i = 0; i < trigger_volumes_.solid_count(); ++i) {
         const auto solid = trigger_volumes_.solid(i);
         if (solid.collision.tris.empty()) continue;
+        trigger_meshes_[solid.placement] = true;
         const bool fresh = bounds_.count(solid.placement) == 0;
         auto& slot = bounds_[solid.placement];
         bool init = fresh;
@@ -499,7 +842,8 @@ void SpObjects::door_pose(DoorObject& d, std::array<float, 16>& out) const {
     // Framelist doors (`Door_Interp`): linear (`KeyFrame_Interp`) or spline (`Spline_Interp`)
     // over the path keys by open progress; rotation slerps (`Quat_Slerp_Acc`).
     const std::size_t n = d.path.size();
-    const float fi = std::clamp(d.progress, 0.0f, 1.0f) * float(n - 1);
+    const float opening = d.swings_both_ways ? .5f + d.progress * d.direction * .5f : d.progress;
+    const float fi = std::clamp(opening, 0.0f, 1.0f) * float(n - 1);
     const std::size_t i = std::min(n - 2, std::size_t(fi));
     const float f = fi - float(i);
     const PathKey& a = d.path[i];
@@ -516,7 +860,7 @@ void SpObjects::door_pose(DoorObject& d, std::array<float, 16>& out) const {
         for (int k = 0; k < 3; ++k) pos[std::size_t(k)] = a.pos[std::size_t(k)] * w0 + b.pos[std::size_t(k)] * f;
         q = slerp_acc(a.quat, b.quat, f);
     }
-    const float x = q[0], y = q[1], z = q[2], w = q[3];
+    const float x = d.path_flip ? -q[0] : q[0], y = q[1], z = d.path_flip ? -q[2] : q[2], w = q[3];
     Mat4 m = identity();
     m[0] = 1 - 2 * (y * y + z * z);
     m[1] = 2 * (x * y + z * w);
@@ -527,13 +871,17 @@ void SpObjects::door_pose(DoorObject& d, std::array<float, 16>& out) const {
     m[8] = 2 * (x * z + y * w);
     m[9] = 2 * (y * z - x * w);
     m[10] = 1 - 2 * (x * x + y * y);
+    // The left skybridge shutters slide with the orientation of their placements.
+    // The translation tracks' quaternions turn these meshes 90 degrees out of their frame.
+    if (level_id_ == 0x07000012 && d.open_signal == 88 && (p.instance == 657 || p.instance == 676))
+        m = p.transform;
     m[12] = pos[0];
     m[13] = pos[1];
     m[14] = pos[2];
     out = m;
 }
 
-void SpObjects::update_script_entities(const std::vector<ScriptEntity>& ents) {
+void SpObjects::update_script_entities(const std::vector<ScriptEntity>& ents, bool hide_templates) {
     // Script-driven solids (`SP_SetPosRot`): an entity pose whose model hash matches a
     // placement drives that placement's collision like a mover (`Door_Interp` poses do for
     // doors). Key poses are offsets composed with the placement transform.
@@ -558,6 +906,15 @@ void SpObjects::update_script_entities(const std::vector<ScriptEntity>& ents) {
                 }
             if (seen) continue;
             published.push_back(i);
+            // A placement flagged as a script template (0x2000 without 0x8000) is only the source of
+            // the model: Script_CreateEntity (0x1d8968) makes a new object, gives it the model by
+            // hash (Control_SetGList) and poses it from the script alone, never from the template's
+            // own position. The script draws and collides that copy where it plays
+            // (MissionSystem::update_script_models), so nothing is posed here.
+            if (hide_templates && (map->statics[p.instance].flags & 0xa000) == 0x2000) {
+                hides_.push_back(i);
+                continue;
+            }
             // Model-space solid leaves, parsed once (BVH leaves with non-pass-through
             // tris; `Collide_Filter` skips 0xC0 material the same way).
             auto sit = script_solids_.find(i);
@@ -685,25 +1042,205 @@ void SpObjects::update_script_entities(const std::vector<ScriptEntity>& ents) {
     }
 }
 
-bool SpObjects::use_door(DoorObject& d) {
+bool SpObjects::door_locked(const DoorObject& d) const {
+    if (level_id_ == kCountdownBase && d.lock_channel == kControlCenterReleased)
+        return (channels_.on(kControlCenterEntered) || channels_.on(kControlCenterSealed)) &&
+            !channels_.on(kControlCenterReleased);
+    return d.lock_channel != 0 && !channels_.on(d.lock_channel);
+}
+
+void SpObjects::set_door_target(DoorObject& door, bool open, const Vec3& from) {
+    if (open && door.swings_both_ways && door.progress == 0) {
+        const Vec3 local_center = (door.local_mn + door.local_mx) * .5f;
+        const auto center_at = [&](const PathKey& key) {
+            const auto& q = key.quat;
+            return transform_point(quat_trans_to_mat({q[0], q[1], q[2], q[3]}, key.pos), local_center);
+        };
+        const Vec3 closed = center_at(door.path[1]);
+        const Vec3 sweep = center_at(door.path.back()) - center_at(door.path.front());
+        door.direction = dot(sweep, from - closed) > 0 ? -1.0f : 1.0f;
+    }
+    door.opening = open;
+}
+
+bool SpObjects::use_door(DoorObject& d, const Vec3& from) {
+    if (d.drone_only) return false;
+    if (d.signal_driven) {
+        if (!d.action_opens || d.opening) return false;
+        if (d.open_signal != 0) {
+            channels_.set(d.open_signal, true);
+        } else {
+            // SS_Activate with no value channel: the mode goes to 1 and nothing else is told.
+            d.opening = true;
+            if (d.open_sound != 0 && d.open_sound != 0xffff)
+                sounds_.push_back({d.open_sound, placement_pos(d.placement), true});
+        }
+        return true;
+    }
+    if (d.player_blocked) return false;
     const auto center = placement_pos(d.placement);
-    if (d.lock_channel != 0 && channels_.on(int(d.lock_channel))) {
-        texts_.push_back({0x02000003, 180, 1});
-        if (d.locked_sound != 0) sounds_.push_back({d.locked_sound, center, true});
-        d.locked_shown = true;
+    // Door_Activate (0x135be0): a locked door that is shut only plays its p7 sound (the handle rattle on
+    // the hinged doors, a denied beep on the sliding ones). An open one can still be closed.
+    if (door_locked(d) && !d.opening && d.progress <= 0.0f) {
+        if (d.locked_sound != 0 && d.rattle_cooldown <= 0.0f) {
+            sounds_.push_back({d.locked_sound, center, true});
+            d.rattle_cooldown = 20.0f;
+        }
         return true;
     }
     d.locked_shown = false;
-    d.opening = !d.opening;  // `Door_Activate` toggles
+    set_door_target(d, !d.opening, from);
     return true;
+}
+
+bool SpObjects::sensor_enabled(const Sensor& sensor) const {
+    return sensor.gate_channel == 0 ||
+        (channels_.on(sensor.gate_channel) != (level_id_ == 0x07000014));
+}
+
+std::optional<SpObjects::SecurityFeed> SpObjects::security_feed() const {
+    if (!viewed_sensor_) return std::nullopt;
+    const Sensor& active = sensors_[*viewed_sensor_];
+    unsigned number = 0, count = 0;
+    for (const Sensor& sensor : sensors_) {
+        if (sensor.group != active.group || !sensor_enabled(sensor)) continue;
+        ++count;
+        if (&sensor == &active) number = count;
+    }
+    if (number == 0) return std::nullopt;
+    return SecurityFeed{active.eye, active.forward, number, count};
+}
+
+std::optional<std::size_t> SpObjects::security_monitor_at(const Vec3& center, float radius, const Vec3&) const {
+    std::optional<std::size_t> match;
+    float nearest = radius * radius;
+    for (const auto& monitor : monitors_) {
+        // Monitor_Activate (0x1b0058) has no facing test.
+        const Vec3 origin = placement_pos(monitor.placement);
+        const float distance = dist2(center, origin);
+        if (distance >= nearest) continue;
+        for (std::size_t i = 0; i < sensors_.size(); ++i) {
+            if (sensors_[i].group != monitor.group || !sensor_enabled(sensors_[i])) continue;
+            match = i;
+            nearest = distance;
+            break;
+        }
+    }
+    return match;
+}
+
+void SpObjects::advance_security_feed() {
+    if (!viewed_sensor_) return;
+    const auto group = sensors_[*viewed_sensor_].group;
+    for (std::size_t i = *viewed_sensor_ + 1; i < sensors_.size(); ++i) {
+        if (sensors_[i].group != group || !sensor_enabled(sensors_[i])) continue;
+        viewed_sensor_ = i;
+        return;
+    }
+    close_security_feed();
+}
+
+void SpObjects::add_fuse_colliders(CollisionWorld& collision) const {
+    for (const FuseBox& fuse : fuse_boxes_) {
+        const auto& p = level_.placements()[fuse.placement];
+        collision.add_model(level_, fuse.placement, p.chunk, p.model, p.transform);
+    }
+}
+
+void SpObjects::append_fuse_models(std::vector<Placement>& draws, const CharacterBank& bank) const {
+    for (const FuseBox& fuse : fuse_boxes_) {
+        if (!fuse.wired) continue;
+        const auto& pose = level_.placements()[fuse.placement].transform;
+        const auto& chunks = level_.chunks();
+        const std::array hashes{
+            fuse.green_cut ? 0x02000aa0u : 0x02000aa1u,
+            fuse.alarm_cut ? 0x02000aa3u : 0x02000aa4u};
+        for (const auto hash : hashes) {
+            const auto ref = bank.find_model(hash);
+            if (ref && ref->chunk < chunks.size() &&
+                chunks[ref->chunk].entry.hash == bank.chunks()[ref->chunk].entry.hash)
+                draws.push_back({ref->chunk, ref->model, fuse.placement, pose});
+        }
+    }
+}
+
+std::uint16_t SpObjects::alarm_switch_near(const Vec3& point) const {
+    std::uint16_t channel = 0;
+    float nearest = 3.0f * 3.0f;
+    for (const Switch& sw : switches_) {
+        const StaticInstance* s = statics(sw.placement);
+        if (!s || s->object_class() != 41 || sw.channel == 0 || uparam(*s, 6) != 0) continue;
+        const float d2 = dist2(placement_pos(sw.placement), point);
+        if (d2 >= nearest) continue;
+        nearest = d2;
+        channel = sw.channel;
+    }
+    return channel;
+}
+
+void SpObjects::update_switch(Switch& sw) {
+    // Switch_Update (0x1adea8). SP_UnPause lets the switch's looping script run to its next hold.
+    if (sw.one_shot && sw.moves != 0) return;
+    const auto let_go = [&] {
+        ++sw.moves;
+        if (sw.anchor < script_players_.size()) script_players_[sw.anchor].action_requested = true;
+    };
+    if (sw.channel != 0 && channels_.on(int(sw.channel)) != sw.state) {
+        sw.state = !sw.state;
+        let_go();
+    }
+    if (sw.delay == 0 || channels_.on(int(sw.channel)) == sw.initial) return;
+    if (sw.timer++ <= sw.delay) return;
+    let_go();
+    if (sw.channel != 0) channels_.set(int(sw.channel), !channels_.on(int(sw.channel)));
+    sw.timer = 0;
 }
 
 bool SpObjects::use_switch(Switch& sw) {
     const StaticInstance* s = statics(sw.placement);
     const std::uint32_t cls = s ? s->object_class() : 0;
     if (cls == 41) {  // `Switch_Activate`: use toggles the channel (gated)
+        {
+            // Switch_Activate (0x1b02a8): a spent one-shot, the player on channel 97, a switch whose
+            // script has not caught up with the channel, and a script still moving all refuse.
+            if (sw.one_shot && sw.moves != 0) return false;
+            if (sw.channel == 0 || sw.channel == 97 || channels_.on(int(sw.channel)) != sw.state) return false;
+            if (sw.anchor < script_players_.size()) {
+                const ScriptPlayerAnchor& anchor = script_players_[sw.anchor];
+                const CutscenePlayer* info = anchor.info[anchor.index];
+                if (info && !info->paused()) return false;  // SP_GetState (0x1dc900) != 0
+            }
+        }
         if (sw.gate != 0 && channels_.on(int(sw.gate))) return false;
-        channels_.set(int(sw.channel), !channels_.on(int(sw.channel)));
+        if (level_id_ == kOmegaSector && sw.channel == kKikoStop) {
+            if (!channels_.on(kKikoHandoff)) return false;
+            channels_.set(sw.channel, true);
+        } else if (level_id_ == 0x0700000b && sw.channel == 9) {
+            channels_.set(sw.channel, true);
+        } else if (level_id_ == 0x07000009 && sw.channel == kOfficeLaserTest) {
+            const bool start = !channels_.on(sw.channel);
+            laser_tests_.office_remaining = start ? kLaserTestDuration : 0;
+            channels_.set(sw.channel, start);
+            sounds_.push_back({start ? 0x2a2u : 0x2a4u, {}, false});
+        } else if (level_id_ == 0x0700000a && sw.channel == kExecutiveLaserTest) {
+            const bool start = !channels_.on(sw.channel);
+            channels_.set(sw.channel, start);
+            if (!start) {
+                laser_tests_.executive_remaining = laser_tests_.handover_remaining = 0;
+                sounds_.push_back({0x431, {}, false});
+            } else if (channels_.on(kOfficeLaserTest)) {
+                // SSys_Monitor cancels the earlier test before starting the next countdown.
+                laser_tests_.office_remaining = 0;
+                channels_.set(kOfficeLaserTest, false);
+                laser_tests_.handover_remaining = kLaserHandoverDelay;
+                sounds_.push_back({0x2a4, {}, false});
+            } else {
+                laser_tests_.executive_remaining = kLaserTestDuration;
+                sounds_.push_back({0x438, {}, false});
+            }
+        } else {
+            channels_.set(int(sw.channel), !channels_.on(int(sw.channel)));
+        }
         return true;
     }
     if (cls == 46 || cls == 48 || cls == 49) {  // Lock/Monitor/FuseBox: use sets out
@@ -714,7 +1251,25 @@ bool SpObjects::use_switch(Switch& sw) {
     return false;
 }
 
-bool SpObjects::activate_at(const Vec3& center, float radius) {
+const TriggerObject* SpObjects::load_door_at(const Vec3& center, float radius) const {
+    for (const auto& trigger : triggers_) {
+        if (trigger.type != 10 || !(trigger.touch_mask & 4)) continue;
+        Vec3 lo, hi;
+        object_bounds(trigger.placement, lo, hi);
+        if (center[0] >= lo[0] - radius && center[0] <= hi[0] + radius &&
+            center[1] >= lo[1] - radius && center[1] <= hi[1] + radius &&
+            center[2] >= lo[2] - radius && center[2] <= hi[2] + radius)
+            return &trigger;
+    }
+    return nullptr;
+}
+
+bool SpObjects::can_open_load_door(const Vec3& center, float radius) const {
+    return load_door_at(center, radius) != nullptr;
+}
+
+bool SpObjects::activate_at(const Vec3& center, float radius, std::optional<Vec3> actor_pos) {
+    if (mounted_gun_ || request_mounted_gun(center, actor_pos.value_or(center), radius)) return true;
     // The probe tests against object volumes (`Collide_SphereIntersect` radius 1.0), not centers.
     const std::array<float, 3> c{center[0], center[1], center[2]};
     auto dist_to = [&](std::size_t placement) {
@@ -729,16 +1284,147 @@ bool SpObjects::activate_at(const Vec3& center, float radius) {
         }
         return d2;
     };
+    if (level_id_ == 0x07000014 && actor_pos) {
+        for (auto& hatch : script_players_) {
+            if (hatch.hash != 0x06000a3b || hatch.started || hatch.action_requested ||
+                level_.placements()[hatch.placement].instance != 266) continue;
+            const Vec3 offset = *actor_pos - placement_pos(hatch.placement);
+            if (std::abs(offset[0]) < .65f && offset[1] > .40f && offset[1] < 1.45f &&
+                offset[2] > -.25f && offset[2] < 1.70f) {
+                hatch.action_requested = true;
+                return true;
+            }
+        }
+    }
+    if (viewed_sensor_) return true;
+    if (const auto monitor = security_monitor_at(center, radius, actor_pos.value_or(center))) {
+        viewed_sensor_ = monitor;
+        return true;
+    }
+    std::optional<std::size_t> closest_keypad;
+    float keypad_distance = radius * radius;
+    for (std::size_t i = 0; i < keypads_.size(); ++i) {
+        const auto& pad = keypads_[i];
+        const float dd = dist2(center, pad.face);
+        if (channels_.on(pad.unlock_channel) || dd >= keypad_distance) continue;
+        if (actor_pos && dot(*actor_pos - pad.face, Vec3{pad.pose[8], pad.pose[9], pad.pose[10]}) < -.05f)
+            continue;
+        closest_keypad = i;
+        keypad_distance = dd;
+    }
+    if (closest_keypad) {
+        active_keypad_ = closest_keypad;
+        keypad_actor_ = actor_pos.value_or(center);
+        return true;
+    }
+    for (const auto& reader : code_readers_) {
+        if (dist_to(reader.placement) != 0) continue;
+        const auto& code = keypad_codes_[reader.code_index];
+        keypad_hint_ = std::string(code.data(), code.size());
+        if ((level_id_ == 0x07000011 || level_id_ == 0x07000012) && reader.read_channel != 0)
+            channels_.set(reader.read_channel, true);
+        return true;
+    }
+    for (const auto& target : script_action_triggers_) {
+        const float reach = radius + target.reach;
+        if (channels_.on(target.channel) || dist2(center, target.center) > reach * reach) continue;
+        channels_.set(target.channel, true);
+        return true;
+    }
+    if (const auto* door = load_door_at(center, radius)) {
+        if (door->inputs[0] != 0) channels_.set(door->inputs[0], true);
+        else activate_load_level(*door, false);
+        return true;
+    }
+    for (auto& trigger : triggers_) {
+        if ((trigger.type != 1 && trigger.type != 2) || !(trigger.touch_mask & 4) ||
+            trigger.out_channel == 0 || trigger.once_fired || channels_.on(trigger.disable_channel) ||
+            (trigger.gate_channel != 0 && !channels_.on(trigger.gate_channel)) || dist_to(trigger.placement) != 0)
+            continue;
+        if (trigger.type == 1) trigger.once_fired = true;
+        channels_.set(int(trigger.out_channel), true);
+        // Trigger_Activate (0x1b2318) writes the channel and Trigger_Calc clears it on its next pass,
+        // so everything updated in between sees it once. The port's clear comes first in its update;
+        // this carries the press over it.
+        trigger.activated = true;
+        // The duplicated lift control volumes in the security room share one terminal.
+        if (level_id_ == 0x07000012 && (trigger.out_channel == 73 || trigger.out_channel == 89)) {
+            channels_.set(73, true);
+            channels_.set(89, true);
+        }
+        return true;
+    }
+    if (level_id_ == 0x0700000b) {
+        for (auto& sw : switches_) {
+            if (sw.channel == 9 && dist2(center, placement_pos(sw.placement)) < radius * radius)
+                return use_switch(sw);
+        }
+    }
+    if (level_id_ == kOmegaSector && channels_.on(kKikoHandoff)) {
+        // The final switch sits alongside a door. A probe aimed at the
+        // switch must reach it before the broad door query can take Action.
+        for (auto& sw : switches_) {
+            if (sw.channel == kKikoStop && dist2(center, placement_pos(sw.placement)) < radius * radius)
+                return use_switch(sw);
+        }
+    }
     DoorObject* best_door = nullptr;
     float best_d = radius * radius;
     for (DoorObject& d : doors_) {
-        const float dd = dist_to(d.placement);
+        if (d.drone_only || (d.signal_driven && (!d.action_opens || d.opening))) continue;
+        float dd = dist_to(d.placement);
+        if (d.swings_both_ways && d.has_local) {
+            Mat4 pose;
+            door_pose(d, pose);
+            const Vec3 delta = center - Vec3{pose[12], pose[13], pose[14]};
+            const Vec3 local{dot(delta, Vec3{pose[0], pose[1], pose[2]}),
+                             dot(delta, Vec3{pose[4], pose[5], pose[6]}),
+                             dot(delta, Vec3{pose[8], pose[9], pose[10]})};
+            // Pick the visible door leaf instead of the editor placement AABB.
+            Vec3 nearest;
+            for (std::size_t k = 0; k < 3; ++k)
+                nearest[k] = std::clamp(local[k], d.local_mn[k], d.local_mx[k]);
+            dd = dist2(local, nearest);
+        }
         if (dd < best_d) {
             best_d = dd;
             best_door = &d;
         }
     }
-    if (best_door) return use_door(*best_door);
+    ScriptPlayerAnchor* best_script = nullptr;
+    for (ScriptPlayerAnchor& script : script_players_) {
+        // SP_Activate (0x1dc338) has no state test: a player takes Action until it is removed.
+        if (script.state == 5 || script.action_requested ||
+            (script.flags & 4) == 0) continue;
+        // SP_Activate hands Action on a switch's player to Switch_Activate; the switch loop below does that.
+        if (script.switch_owned) continue;
+        if (script.garage_lift) {
+            // Only a lift standing at a hold takes Action.
+            if (!script.staged || !script.staged->paused()) continue;
+            for (const auto& part : script.staged->entities()) {
+                if (part.hash != 0x020006b2 && part.hash != 0x020006b3) continue;
+                const Vec3 button{part.transform[12], part.transform[13], part.transform[14]};
+                const float dd = dist2(center, button);
+                if (dd < best_d) {
+                    best_d = dd;
+                    best_script = &script;
+                }
+            }
+            continue;
+        }
+        if ((script.flags & 1) != 0 && script.trigger_channel != 0 && !channels_.on(script.trigger_channel))
+            continue;
+        const float dd = dist_to(script.placement);
+        if (dd < best_d) {
+            best_d = dd;
+            best_script = &script;
+        }
+    }
+    if (best_script) {
+        best_script->action_requested = true;
+        return true;
+    }
+    if (best_door) return use_door(*best_door, actor_pos.value_or(center));
     Switch* best_sw = nullptr;
     best_d = radius * radius;
     for (Switch& sw : switches_) {
@@ -754,6 +1440,165 @@ bool SpObjects::activate_at(const Vec3& center, float radius) {
     if (best_sw) return use_switch(*best_sw);
     return false;
 }
+void SpObjects::add_script_action_trigger(std::uint16_t channel, const Vec3& center, float reach) {
+    if (channel == 0 || channel >= 256 || std::any_of(script_action_triggers_.begin(), script_action_triggers_.end(),
+            [channel](const ScriptActionTrigger& target) { return target.channel == channel; })) return;
+    script_action_triggers_.push_back({channel, center, reach});
+}
+
+void SpObjects::unlock_keypad(const Keypad& pad, const Vec3& from) {
+    channels_.set(pad.unlock_channel, true);
+    sounds_.push_back({0x5da, pad.face, false});
+    // Lock_Unlock opens the associated door from Bond's side.
+    for (auto& door : doors_) {
+        if (door.lock_channel == pad.unlock_channel)
+            set_door_target(door, true, from);
+    }
+}
+
+bool SpObjects::submit_keypad(std::string_view code) {
+    const auto selection = std::exchange(active_keypad_, std::nullopt);
+    if (!selection) return false;
+    const auto& pad = keypads_[*selection];
+    const auto& expected = keypad_codes_[pad.code_index];
+    if (code != std::string_view(expected.data(), expected.size())) return false;
+    unlock_keypad(pad, keypad_actor_);
+    return true;
+}
+
+std::string SpObjects::decryptor_display() const {
+    if (!decryptor_target_) return {};
+    const auto& pad = keypads_[*decryptor_target_];
+    std::string display(4, '*');
+    std::copy_n(keypad_codes_[pad.code_index].begin(), pad.digits, display.begin());
+    if (pad.digits < int(display.size()))
+        display[pad.digits] = char('0' + int(pad.progress / 4) % 10);
+    return display;
+}
+
+std::optional<std::string> SpObjects::take_keypad_hint() {
+    return std::exchange(keypad_hint_, std::nullopt);
+}
+
+void SpObjects::restore_laser_tests(const LaserTestState& state) {
+    if (level_id_ < 0x07000009 || level_id_ > 0x0700000b) return;
+    laser_tests_ = state;
+    if (level_id_ == 0x0700000b) laser_tests_.office_remaining = 0;
+    channels_.set(kOfficeLaserTest, laser_tests_.office_remaining > 0);
+    channels_.set(kExecutiveLaserTest, laser_tests_.executive_remaining > 0 ||
+                                        laser_tests_.handover_remaining > 0);
+}
+
+void SpObjects::update_laser_tests(float frames) {
+    auto tick_test = [&](float& remaining, std::uint16_t channel, std::uint32_t completion_sound) {
+        if (remaining <= 0) return;
+        constexpr std::array<std::pair<float, std::uint32_t>, 4> announcements{{
+            {180, 0x295}, {120, 0x296}, {60, 0x297}, {10, 0x298},
+        }};
+        const float next = std::max(0.0f, remaining - frames);
+        for (const auto& [seconds, sound] : announcements) {
+            const float threshold = seconds * FrameTiming::kReferenceHz;
+            if (remaining > threshold && next <= threshold) sounds_.push_back({sound, {}, false});
+        }
+        remaining = next;
+        if (remaining == 0) {
+            channels_.set(channel, false);
+            sounds_.push_back({completion_sound, {}, false});
+        }
+    };
+    tick_test(laser_tests_.office_remaining, kOfficeLaserTest, 0x2a3);
+    tick_test(laser_tests_.executive_remaining, kExecutiveLaserTest, 0x43d);
+    if (laser_tests_.handover_remaining > 0) {
+        laser_tests_.handover_remaining = std::max(0.0f, laser_tests_.handover_remaining - frames);
+        if (laser_tests_.handover_remaining == 0) {
+            laser_tests_.executive_remaining = kLaserTestDuration;
+            sounds_.push_back({0x438, {}, false});
+        }
+    }
+}
+
+void SpObjects::update_keypads(const WeaponEvents& weapons, float frames) {
+    decryptor_target_.reset();
+    for (std::size_t i = 0; i < keypads_.size(); ++i) {
+        auto& pad = keypads_[i];
+        const auto& placed = level_.placements()[pad.placement];
+        if (!channels_.on(pad.unlock_channel)) {
+            const WeaponEvents::DecryptorUse* aimed = nullptr;
+            const Vec3 normal{pad.pose[8], pad.pose[9], pad.pose[10]};
+            const Vec3 right{pad.pose[0], pad.pose[1], pad.pose[2]};
+            const Vec3 up{pad.pose[4], pad.pose[5], pad.pose[6]};
+            for (const auto& shot : weapons.decryptor_uses) {
+                const Vec3 ray = shot.to - shot.from;
+                const float span = length(ray);
+                if (span < 1e-4f) continue;
+                const Vec3 direction = ray * (1.0f / span);
+                const float approach = -dot(normal, direction);
+                const float front = dot(normal, shot.from - pad.face);
+                if (approach < .05f || front <= 0) continue;
+                const float distance = front / approach;
+                // Target the faceplate instead of its individual collision triangles.
+                // The trace is clipped to obstructions, with a small tolerance for
+                // the wall immediately behind the keypad.
+                if (distance > span + .045f) continue;
+                const Vec3 offset = shot.from + direction * distance - pad.face;
+                if (std::abs(dot(offset, right)) > .14f || std::abs(dot(offset, up)) > .16f) continue;
+                aimed = &shot;
+                break;
+            }
+            if (aimed) {
+                decryptor_target_ = i;
+                pad.aim_grace = .25f * FrameTiming::kReferenceHz;
+                pad.progress += float(aimed->weapon == 87 ? 3 : 1) * frames;
+                if (pad.progress > 40.0f * float(4 - pad.digits)) {
+                    ++pad.digits;
+                    if (pad.digits == 4) unlock_keypad(pad, aimed->from);
+                    else sounds_.push_back({0x5db, pad.face, false});
+                    pad.progress = 5;
+                }
+            } else if (pad.aim_grace > 0) {
+                // Brief reticle slips pause the scan rather than eating work.
+                pad.aim_grace -= frames;
+            } else {
+                pad.progress = std::max(0.0f, pad.progress - 4.0f * frames);
+                if (pad.progress == 0) pad.digits = 0;
+            }
+        }
+        std::size_t unlocked_model = SIZE_MAX;
+        if (channels_.on(pad.unlock_channel)) {
+            const auto& models = level_.chunks()[placed.chunk].chunk.models;
+            const auto open = std::find_if(models.begin(), models.end(), [](const Model& model) {
+                return model.hash == 0x02000378;
+            });
+            if (open != models.end()) unlocked_model = std::size_t(open - models.begin());
+        }
+        hides_.push_back(pad.placement);
+        draws_.push_back({.placement = pad.placement, .transform = pad.pose, .model = unlocked_model});
+    }
+}
+
+void SpObjects::register_photos(const WeaponEvents& events) {
+    if (photo_subjects_.empty()) return;
+    for (const auto& photo : events.photos) {
+        for (const auto& hit : trigger_volumes_.ray_hits(photo.from, photo.to, pick::kIgnoreGhost)) {
+            const auto subject = std::find_if(photo_subjects_.begin(), photo_subjects_.end(),
+                [&](const PhotoSubject& target) { return target.placement == hit.placement; });
+            if (subject == photo_subjects_.end()) continue;
+            channels_.set(subject->channel, true);
+        }
+    }
+}
+
+std::uint16_t SpObjects::q_worm_target(const Vec3& from, const Vec3& to) const {
+    if (q_worm_computers_.empty()) return 0;
+    for (const auto& hit : trigger_volumes_.ray_hits(from, to, pick::kIgnoreGhost)) {
+        const auto pc = std::find_if(q_worm_computers_.begin(), q_worm_computers_.end(),
+                                     [&](const QWormComputer& target) { return target.placement == hit.placement; });
+        if (pc != q_worm_computers_.end())
+            return channels_.on(pc->install_channel) ? 0 : pc->install_channel;
+    }
+    return 0;
+}
+
 std::size_t SpObjects::door_count() const { return doors_.size(); }
 
 bool SpObjects::any_door_open() const {
@@ -762,13 +1607,53 @@ bool SpObjects::any_door_open() const {
     return false;
 }
 
+void SpObjects::smash(Breakable& b, WeaponSystem* weapons) {
+    b.broken = true;
+    if (b.signal_frames <= 0) channels_.set(b.out_channel, true);
+    if (b.is_break) {
+        // Break_Kill (0x12b970): glass always plays 46; anything else draws one of two smash sounds.
+        const std::uint32_t sound = b.break_type == 2 ? 46u : game_rng().random() % 100 < 41 ? 1522u : 1523u;
+        sounds_.push_back({sound, b.center, true});
+        if (b.break_type == 2) {
+            shattered_.push_back(b.placement);
+        } else {
+            // Debris_Create_Loop (0x1ed548): a chunk leaves every third collision triangle along that
+            // triangle's normal. The original takes the material from the hit that broke the object
+            // (16 when it has none); the triangle's own material stands in for it here.
+            const Placement& p = level_.placements()[b.placement];
+            const Bytes data = level_.chunks()[p.chunk].chunk.models[p.model].collision;
+            if (!data.empty()) {
+                const Collision shape = parse_collision(data);
+                for (std::size_t i = 0; i < shape.tris.size() && break_debris_.size() < 96; i += 3) {
+                    const CollisionTri& tri = shape.tris[i];
+                    const Vec3 middle = (tri.v[0] + tri.v[1] + tri.v[2]) * (1.0f / 3.0f);
+                    const Mat4& m = p.transform;
+                    const Vec3 n = tri.normal;
+                    const Vec3 world_normal{m[0] * n[0] + m[4] * n[1] + m[8] * n[2], m[1] * n[0] + m[5] * n[1] + m[9] * n[2],
+                                            m[2] * n[0] + m[6] * n[1] + m[10] * n[2]};
+                    const int surface = (tri.material & 0x3F) != 0 ? tri.material & 0x3F : 16;
+                    break_debris_.push_back({transform_point(m, middle), normalised(world_normal), surface});
+                }
+            }
+        }
+    }
+    if (b.sound != 0 && b.sound != 0xFFFF) sounds_.push_back({b.sound, b.center, true});
+    if (weapons && b.blast_power != 0) {
+        WeaponDef blast;
+        blast.blast_radius = b.blast_radius;
+        blast.damage = float(b.blast_power) * 10.0f;
+        constexpr std::uint32_t kSmallBlast = 0x06000027;
+        constexpr std::uint32_t kElectricalBlast = 0x0600004f;
+        constexpr std::uint32_t kLargeBlast = 0x06000052;
+        const auto script = b.blast_power == 1 ? kSmallBlast : b.blast_power == 2 ? kElectricalBlast : kLargeBlast;
+        weapons->explode_at(b.center, blast, -1, 1.0f, script);
+    }
+}
+
 void SpObjects::break_near(const std::array<float, 3>& pos) {
     for (Breakable& b : breakables_) {
         if (b.broken) continue;
-        if (dist2(b.center, pos) < (b.radius + 1.0f) * (b.radius + 1.0f)) {
-            b.broken = true;
-            if (b.sound != 0) sounds_.push_back({b.sound, b.center, true});
-        }
+        if (dist2(b.center, pos) < (b.radius + 1.0f) * (b.radius + 1.0f)) smash(b);
     }
 }
 
@@ -777,6 +1662,7 @@ void SpObjects::set_link_byte(const std::array<float, 3>& pos, std::uint8_t valu
     DoorObject* best = nullptr;
     float best_d = 0;
     for (DoorObject& d : doors_) {
+        if (d.ss_shot) continue;  // a lamp or barrel that shares the list, not a door
         const auto pp = placement_pos(d.placement);
         const float dd = dist2(pp, pos);
         if (!best || dd < best_d) {
@@ -791,6 +1677,33 @@ void SpObjects::set_link_byte(const std::array<float, 3>& pos, std::uint8_t valu
     } else {
         best->locked_shown = false;
     }
+}
+
+bool SpObjects::activate_load_level(const TriggerObject& trigger, bool signalled) {
+    const auto requirement = trigger.out_channel;
+    if (requirement != 0 && !channels_.on(int(requirement))) {
+        // Bond can reach the Delta vestibule without crossing the A5 plate.
+        // After Rook's deployment scene, trying the hatch calls him over too.
+        if (level_id_ == kCountdownBase && trigger.level_id == kDeltaSector) {
+            if (channels_.on(kRookDeployment)) channels_.set(kRookApproach, true);
+            else if (channels_.on(kControlCenterReleased)) channels_.set(kRookScene, true);
+        }
+        texts_.push_back({0x02000021, 180, 1});  // "you can't leave yet"
+        return false;
+    }
+    exit_channel_ = trigger.inputs[signalled ? 2 : 1];
+    // Several sections end on an objective that nothing placed in the map completes, and the next
+    // section's opening objective waits for exactly that channel (Night Shift 75, Chain Reaction 35,
+    // Phoenix Fire 77 and 74, Countdown 142). Leaving through the load point is what completes it.
+    // [INFERENCE: the routine that sets it in the original was not found.]
+    if (exit_channel_ == 0) {
+        if (const auto handoff = section_handoffs_.find(trigger.level_id); handoff != section_handoffs_.end())
+            exit_channel_ = handoff->second;
+    }
+    if (exit_channel_ != 0) channels_.set(exit_channel_, true);
+    consumed_exit_channel_ = signalled ? trigger.inputs[0] : 0;
+    load_level_ = trigger.level_id;
+    return true;
 }
 
 std::uint32_t SpObjects::take_load_level() {
@@ -844,7 +1757,7 @@ SpObjects::Census SpObjects::census() const {
 
 void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<bool>& use_pressed,
                      const WeaponEvents& weapon_events, float dt_frames, WeaponSystem* weapons,
-                     const HurtSink& hurt) {
+                     const HurtSink& hurt, const CollisionWorld* world, const CollisionWorld* moving) {
     movers_.clear();
     draws_.clear();
     hides_.clear();
@@ -857,6 +1770,42 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
         }
         return false;
     };
+    update_laser_tests(dt_frames);
+    for (LaserTrip& beam : laser_trips_) {
+        channels_.set(beam.output, false);
+        const bool active = !channels_.on(beam.disable);
+        trigger_volumes_.set_model_enabled(beam.placement, active);
+        hides_.push_back(beam.placement);
+        if (!active) continue;
+        Mat4 pose = level_.placements()[beam.placement].transform;
+        if (beam.duration > 0) {
+            const auto last = beam.path.size() - 1;
+            const float key = beam.phase / beam.duration * float(last);
+            beam.phase = std::fmod(beam.phase + dt_frames, beam.duration);
+            const auto index = std::min(std::size_t(key), last - 1);
+            const PathKey& a = beam.path[index];
+            const PathKey& b = beam.path[index + 1];
+            const float t = key - float(index);
+            const Vec3 pos = spline_eval3d(beam.path[index > 0 ? index - 1 : 0].pos, a.pos, b.pos,
+                                           beam.path[std::min(index + 2, last)].pos, t);
+            const auto q = slerp_acc(a.quat, b.quat, t);
+            pose = quat_trans_to_mat({q[0], q[1], q[2], q[3]}, pos);
+            trigger_volumes_.move_model(beam.placement, pose);
+        }
+        draws_.push_back({.placement = beam.placement, .transform = pose,
+                          .tint = {3.5f, 1, 1}, .night_sight_only = true});
+    }
+    std::vector<bool> touched_meshes(trigger_meshes_.size());
+    bool has_capsule = false;
+    for (const Toucher& t : touchers) {
+        if (!t.is_player || !t.capsule) continue;
+        has_capsule = true;
+        CylinderQuery capsule = *t.capsule;
+        capsule.pick = 0;
+        capsule.hit = hitflag::kNoPushOut;
+        for (const auto& hit : trigger_volumes_.cylinder(capsule).hits)
+            touched_meshes[hit.placement] = true;
+    }
     auto use_near = [&](std::size_t placement, float radius) {
         const auto pp = placement_pos(placement);
         for (const Toucher& t : touchers) {
@@ -866,38 +1815,157 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
         }
         return false;
     };
+    update_keypads(weapon_events, dt_frames);
     // ---- doors (`Door_Update`) ----
     for (DoorObject& d : doors_) {
         const auto center = placement_pos(d.placement);
         // Proximity scan (`Door_Update` sphere test): anyone within ~3 m of the panel.
         bool near = false;
         for (const Toucher& t : touchers) {
+            // Match the guard standing behind this floor's panels, at z=-0.9.
+            if (d.drone_only && (t.is_player || t.pos[2] < center[2] - .9f ||
+                                 std::abs(t.pos[1] - center[1] - 1.15f) > 1.5f)) continue;
             if (dist2(center, t.pos) < (3.0f + t.radius) * (3.0f + t.radius)) {
                 near = true;
                 break;
             }
         }
-        if (d.rate > 0) {
-            if (d.locked_shown) {  // frozen by the denied path; the unlock channel releases it
+        if (d.signal_driven) {
+            if (!d.opening && d.laser_lock) {
+                bool heated = false;
+                for (const ImpactEvent& impact : weapon_events.impacts) {
+                    if (impact.on_body || (impact.weapon != 0x4e && impact.weapon != 0x4f)) continue;
+                    if (impact.placement != d.placement) {
+                        // At the seam the frame or door can win the ray by a few centimeters.
+                        // Only accept a contact immediately beside this hinge's authored bounds.
+                        const auto bounds = bounds_.find(d.placement);
+                        if (bounds == bounds_.end()) continue;
+                        const auto& [lo, hi] = bounds->second;
+                        Vec3 nearest;
+                        for (std::size_t axis = 0; axis < 3; ++axis)
+                            nearest[axis] = std::clamp(impact.point[axis], lo[axis], hi[axis]);
+                        if (dist2(impact.point, nearest) > .07f * .07f) continue;
+                    }
+                    d.lock_heat += (impact.weapon == 0x4e ? 3.0f : 10.0f) * dt_frames;
+                    d.cooling_delay = 2;
+                    heated = true;
+                }
+                if (!heated && d.cooling_delay <= 0) d.lock_heat = std::max(0.0f, d.lock_heat - dt_frames);
+                if (!heated) d.cooling_delay -= dt_frames;
+                if (d.lock_heat >= 252) {
+                    d.opening = true;
+                    if (d.cut_signal != 0) channels_.set(d.cut_signal, true);
+                    sounds_.push_back({0x249, center, true});
+                }
+            }
+            // SS_Update (0x1a9948): operated by a bullet on the object (mask 2) or by its value
+            // channel being on; an operated object whose mask lacks bit 1 turns the channel on, which
+            // is how one shot barrel sets off the rest of its rack.
+            bool shot = false;
+            if (d.ss_shot && d.has_path) {
+                std::array<float, 3> lo{}, hi{};
+                object_bounds(d.placement, lo, hi);
+                for (const ImpactEvent& impact : weapon_events.impacts) {
+                    if (impact.on_body) continue;
+                    // [INFERENCE: the original takes the bullet from the object's own contact list.
+                    // Here a hit on the placement counts, or one within 10 cm of its box for the
+                    // objects that have no collision mesh of their own.]
+                    bool inside = impact.placement == d.placement;
+                    if (!inside && !d.ss_solid) {
+                        inside = true;
+                        for (std::size_t k = 0; k < 3; ++k)
+                            inside = inside && impact.point[k] >= lo[k] - .1f && impact.point[k] <= hi[k] + .1f;
+                    }
+                    shot = shot || inside;
+                }
+            }
+            if (shot && d.ss_writes_channel && !channels_.on(d.open_signal)) channels_.set(d.open_signal, true);
+            const bool operated = shot || (d.open_signal != 0 && channels_.on(d.open_signal));
+            if (!d.opening && operated && !d.laser_lock) {
+                if (std::exchange(d.ss_rewind, false)) d.progress = 0;
+                d.opening = true;
+                if (d.open_sound != 0 && d.open_sound != 0xffff) sounds_.push_back({d.open_sound, center, true});
+            }
+            if (d.opening) {
+                const float before = d.progress;
+                d.progress = std::min(1.0f, d.progress + d.rate * dt_frames);
+                d.lock_heat = std::max(0.0f, d.lock_heat - 2.0f * dt_frames);
+                if (d.ss_stop_progress > 0 && before < d.ss_stop_progress && d.progress >= d.ss_stop_progress) {
+                    // The stop time: it waits there, in mode 64, to be operated again.
+                    d.progress = d.ss_stop_progress;
+                    d.opening = false;
+                } else if (d.progress >= 1.0f && d.ss_replay && !d.laser_lock) {
+                    d.opening = false;
+                    d.ss_rewind = true;
+                }
+            }
+        } else if (d.rate > 0) {
+            d.rattle_cooldown = std::max(0.0f, d.rattle_cooldown - dt_frames);
+            if (d.swings_both_ways && d.has_local && !door_locked(d)) {
+                const auto& closed = d.path[1];
+                const auto& q = closed.quat;
+                const Mat4 m = quat_trans_to_mat({q[0], q[1], q[2], q[3]}, closed.pos);
+                const Vec3 side{m[0], m[1], m[2]}, norm{m[8], m[9], m[10]};
+                for (const Toucher& actor : touchers) {
+                    if (!actor.move_target || std::abs(actor.pos[1] - center[1]) > 1.65f) continue;
+                    const Vec3 from = actor.pos - closed.pos;
+                    const Vec3 segment = *actor.move_target - actor.pos;
+                    const float depth = dot(from, norm), step = dot(segment, norm);
+                    if (std::abs(step) < 1e-5f) continue;
+                    const float t = -depth / step;
+                    if (t < 0 || t > 1 || std::hypot(segment[0] * t, segment[2] * t) > 2.0f) continue;
+                    const float crossing = dot(from + segment * t, side);
+                    if (crossing < d.local_mn[0] - actor.radius || crossing > d.local_mx[0] + actor.radius) continue;
+                    set_door_target(d, true, actor.pos);
+                    break;
+                }
+            }
+            if (level_id_ == kCountdownBase && d.lock_channel == kControlCenterReleased &&
+                (channels_.on(kControlCenterEntered) || channels_.on(kControlCenterSealed))) {
+                // Kiko seals both leaves. The last generator failure opens the
+                // exit automatically, even if Bond is still across the room.
+                d.opening = !door_locked(d);
+                if (d.opening) d.idle_frames = 0;
+            } else if (d.lock_channel != 0) {
+                const bool locked = door_locked(d);
+                if (locked) d.opening = false;
+                else {
+                    d.locked_shown = false;
+                    if (d.lock_known && d.was_locked) {
+                        // Door_Update: the unlock edge announces itself and opens the door towards Bond.
+                        // The original skips the text on these two maps.
+                        if (level_id_ != kCountdownBase && level_id_ != 0x0700004a)
+                            texts_.push_back({0x02000003, 180, 1});  // "Door Unlocked"
+                        Vec3 from = center;
+                        for (const Toucher& t : touchers)
+                            if (t.is_player) from = t.pos;
+                        if (!d.drone_only) set_door_target(d, true, from);
+                    }
+                    // Both secure-room leaves are linked to the card reader and
+                    // share a channel even though their authored origins are zero.
+                    const bool control_exit = level_id_ == kOmegaSector && d.lock_channel == kOmegaControlConsole;
+                    if (d.auto_door && (near || control_exit || (!d.drone_only && d.group == 1))) d.opening = true;
+                }
+                d.was_locked = locked;
+                d.lock_known = true;
+                if (use_near(d.placement, 2.5f)) use_door(d, center);
+            } else if (d.locked_shown) {  // frozen by the denied path; the unlock channel releases it
                 if (d.unlock_channel != 0 && channels_.on(int(d.unlock_channel))) {
                     d.locked_shown = false;
                     d.opening = true;
                 }
-            } else if (d.lock_channel != 0 && rising(int(d.lock_channel))) {
-                // Lock edge: "locked" message + denied freeze (`Door_Update` LABEL_34).
-                texts_.push_back({0x02000003, 180, 1});
-                if (d.locked_sound != 0) sounds_.push_back({d.locked_sound, center, true});
-                d.locked_shown = true;
-                d.opening = false;
             } else {
                 if (d.unlock_channel != 0 && channels_.on(int(d.unlock_channel))) {
                     d.locked_shown = false;
                     d.opening = true;
+                } else if (d.unlock_channel != 0 && d.progress >= 1.0f && !near) {
+                    // A script may clear an already-open door's channel to close it once clear.
+                    d.opening = false;
                 } else if (d.auto_door && near) {
                     d.locked_shown = false;
                     d.opening = true;
                 }
-                if (use_near(d.placement, 2.5f)) use_door(d);
+                if (use_near(d.placement, 2.5f)) use_door(d, center);
             }
             const bool was_open = d.progress > 0.02f;
             d.progress = std::clamp(d.progress + (d.opening ? d.rate * dt_frames : -d.rate * dt_frames), 0.0f, 1.0f);
@@ -905,13 +1973,16 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
             if (is_open && !was_open && d.open_sound != 0) sounds_.push_back({d.open_sound, center, true});
             if (!is_open && was_open && d.close_sound != 0) sounds_.push_back({d.close_sound, center, true});
             if (is_open && !near) {
-                d.idle_frames += 1.0f;  // auto-close after ~6 s clear (`Door_Update` 6*FRAME_RATE_INT)
-                if (d.auto_door && d.idle_frames > 180.0f) d.opening = false;
+                d.idle_frames += dt_frames;
+                // Door_Update checks the six-second timer even for a manual hinge.
+                if ((d.auto_door || d.swings_both_ways) && !d.hold_open &&
+                    d.idle_frames > 6 * FrameTiming::kReferenceHz) d.opening = false;
             } else {
                 d.idle_frames = 0;
             }
-            // `Door_SetState` reports the open state back on the unlock channel.
-            if (d.unlock_channel != 0) channels_.set(int(d.unlock_channel), is_open);
+            // `Door_SetState` reports a change. Reasserting on every tick masks scripted clears.
+            if (d.unlock_channel != 0 && was_open != is_open)
+                channels_.set(d.unlock_channel, is_open);
         }
         // Publish the solid: the model-space box posed by the live matrix (correct for both
         // sliders and swung panels); falls back to the shifted closed box without local bounds.
@@ -952,13 +2023,68 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
         DrawOverride dr;
         dr.placement = d.placement;
         dr.transform = pose;
+        const float heat = d.lock_heat / 255.0f;
+        dr.tint = {1.0f + heat, 1.0f - heat, 1.0f - heat};
         draws_.push_back(dr);
         hides_.push_back(d.placement);
     }
+    // Clear before sampling so paired volumes on the same channel OR together.
+    // Returning through them after the sabotage produces a fresh edge.
+    for (const auto& trigger : triggers_)
+        if (trigger.momentary) channels_.set(int(trigger.out_channel), false);
     // ---- touch triggers ----
+    // Trigger_Calc (0x1b1900) updates every type-2 trigger in one pass of its own, straight after
+    // clearing their outputs, so every other trigger reads the channels with all touches ORed in
+    // whatever the order of the objects (the exit on 07000001 is placed before its touch volume).
+    for (int pass = 0; pass < 2; ++pass)
     for (TriggerObject& t : triggers_) {
+        if ((t.type == 2) != (pass == 0)) continue;
         if (t.gate_channel != 0 && !channels_.on(int(t.gate_channel))) continue;
-        const bool touch = touching(t.placement, true);
+        if (channels_.on(t.disable_channel)) continue;
+        const bool mesh_trigger = (t.type == 1 || t.type == 2) && trigger_meshes_[t.placement];
+        const auto inside_volume = [&](const Toucher& actor) {
+            const auto& [lo, hi] = bounds_.at(t.placement);
+            const auto& p = actor.pos;
+            return p[0] >= lo[0] && p[0] <= hi[0] && p[1] >= lo[1] && p[1] <= hi[1] &&
+                   p[2] >= lo[2] && p[2] <= hi[2];
+        };
+        bool player_touch = (t.touch_mask & 8) != 0 &&
+            (mesh_trigger && has_capsule ? touched_meshes[t.placement] : touching(t.placement, true));
+        if (!player_touch && (t.touch_mask & 8) != 0 &&
+            (t.type == 2 || level_id_ == 0x0700004a || level_id_ == kCountdownBase ||
+             level_id_ == kDeltaSector || level_id_ == kOmegaSector) && mesh_trigger) {
+            // A capsule wholly inside a touch volume may miss every boundary triangle.
+            player_touch = std::any_of(touchers.begin(), touchers.end(), [&](const Toucher& actor) {
+                return actor.is_player && inside_volume(actor);
+            });
+        }
+        const auto drone_at_trigger = [&](const Toucher& actor) {
+            if (actor.is_player || !touch_test(t.placement, actor)) return false;
+            if (!mesh_trigger || !actor.capsule) return true;
+            auto capsule = *actor.capsule;
+            capsule.hit = hitflag::kNoPushOut;
+            const auto hits = trigger_volumes_.cylinder(capsule).hits;
+            if (std::any_of(hits.begin(), hits.end(),
+                    [&](const CollisionHit& hit) { return hit.placement == t.placement; })) return true;
+            return t.type == 2 && inside_volume(actor);
+        };
+        const bool drone_touch = (t.touch_mask & 0x10) != 0 &&
+            std::any_of(touchers.begin(), touchers.end(), drone_at_trigger);
+        bool touch = player_touch || drone_touch;
+        // Trigger_Hit uses the extra actor list for combined touch masks. Each listed
+        // requirement must be present in the same volume (Bond, any drone, or a skin ID).
+        if ((t.touch_mask & 0x18) == 0x18) {
+            for (const std::uint16_t actor : t.inputs) {
+                if (!touch || actor == 0) break;
+                if (actor == 0x0e) touch = player_touch;
+                else if (actor == 0x0b) touch = drone_touch;
+                else touch = std::any_of(touchers.begin(), touchers.end(), [&](const Toucher& candidate) {
+                    return candidate.skin_hash != 0 && std::uint16_t(candidate.skin_hash) == actor &&
+                           drone_at_trigger(candidate);
+                });
+            }
+        }
+        if (std::exchange(t.activated, false) && t.momentary) touch = true;
         const bool was = t.touched;
         t.touched = touch;
         switch (t.type) {
@@ -984,22 +2110,12 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
                 t.cooldown--;
                 break;
             }
-            if (!touch) break;
-            const std::uint16_t need = t.out_channel;  // editor param 1 (blocker A)
-            if (need != 0 && !channels_.on(int(need))) {
-                texts_.push_back({0x0200021, 180, 1});  // "you can't leave yet"
-                t.cooldown = 90;
-                break;
-            }
-            const std::uint16_t cond = t.inputs[0];  // editor param 2 (branch B)
-            if (cond != 0 && channels_.on(int(cond))) {
-                const std::uint16_t done = t.inputs[2];  // editor param 4 (D)
-                if (done != 0) channels_.set(int(done), true);
-            } else {
-                const std::uint16_t out = t.inputs[1];  // editor param 3 (C)
-                if (out != 0) channels_.set(int(out), true);
-            }
-            load_level_ = t.level_id;
+            // Trigger_Update also activates the exit when its p2 channel goes high.
+            // This is the only activation path for load points without a touch volume.
+            const std::uint16_t cond = t.inputs[0];
+            const bool signalled = channels_.on(cond);
+            if (!signalled && (!touch || (cond != 0 && !trigger_meshes_[t.placement]))) break;
+            if (!activate_load_level(t, signalled)) t.cooldown = 90;
             break;
         }
         case 13:  // MoviePlayer: touch or gate edge plays the script
@@ -1010,6 +2126,10 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
         default:
             break;
         }
+    }
+    for (const LaserTrip& beam : laser_trips_) {
+        if (!channels_.on(beam.disable) && touched_meshes[beam.placement])
+            channels_.set(beam.output, true);
     }
     // ---- multiplex logic (no volumes) ----
     for (TriggerObject& m : multiplex_) {
@@ -1038,33 +2158,207 @@ void SpObjects::tick(const std::vector<Toucher>& touchers, const std::vector<boo
                 channels_.set(int(ch), m.out_channel != 0 && channels_.on(int(m.out_channel)));
             }
             break;
-        case 4: {  // sequence: inputs in order inside a 4-tick window
-            for (int k = 0; k < 8; ++k) {
-                const std::uint16_t ch = m.inputs[std::size_t(k)];
-                if (ch == 0) continue;
-                if (rising(int(ch))) {
-                    if (k == m.seq_pos && float(tick_) - m.seq_tick <= 4.0f) {
-                        m.seq_pos++;
-                        m.seq_tick = float(tick_);
-                    } else if (k == 0) {
-                        m.seq_pos = 1;
-                        m.seq_tick = float(tick_);
-                    }
+        case 4: {  // Trigger_MultiplexSIn: all on, each input may precede its predecessor by at most four ticks.
+            if (level_id_ == kCountdownBase && (m.out_channel == kRookScene || m.out_channel == kRookApproach) &&
+                channels_.on(int(m.out_channel))) break;  // one-shot encounter stages, including hatch Action
+            bool ordered = m.inputs[0] != 0;
+            std::uint64_t previous = 0;
+            for (const std::uint16_t ch : m.inputs) {
+                if (!ordered || ch == 0) break;
+                if (!channels_.on(ch)) {
+                    ordered = false;
+                    break;
                 }
+                const auto activated = rising(ch) ? tick_ : channel_activated_[ch];
+                ordered = activated + 4 >= previous;
+                previous = activated;
             }
-            int need = 0;
-            for (std::uint16_t ch : m.inputs)
-                if (ch != 0) need++;
-            if (need > 0 && m.seq_pos >= need && m.out_channel != 0) channels_.set(int(m.out_channel), true);
+            channels_.set(int(m.out_channel), ordered);
             break;
         }
         default:
             break;
         }
     }
+    for (const auto& [gate, out] : channel_clears_)
+        if (channels_.on(gate)) channels_.set(out, false);
+    // Tower C's Trigger_Calc starts the roof scene once the two files
+    // objectives are complete and Bond uses the west stairwell door.
+    if (level_id_ == 0x0700000b && channels_.on(52)) channels_.set(45, true);
+    // The same routine's other level case: on The Exchange's first map channel 164 (the alarm) sets 111.
+    if (level_id_ == 0x07000005 && channels_.on(164)) channels_.set(111, true);
     tick_switches(touchers, use_pressed);
-    tick_damage(touchers, weapon_events, dt_frames, weapons, hurt);
+    for (MusicTrigger& trigger : music_triggers_) {
+        if (trigger.retired) continue;
+        if (channels_.on(trigger.stop_channel)) trigger.retired = true;
+        if (channels_.on(trigger.channel)) trigger.remaining = 30.0f;
+        if (trigger.remaining <= 0.0f) continue;
+        trigger.remaining -= dt_frames;
+        music_.push_back(trigger.event);
+        if (trigger.once) trigger.retired = true;
+    }
+    for (auto& blocker : dynamic_blockers_) {
+        if (!blocker.removed && (blocker.show_channel == 0 || channels_.on(blocker.show_channel))) {
+            const bool hide = channels_.on(blocker.hide_channel);
+            blocker.removed = hide && !blocker.reversible;
+            blocker.visible = !hide;
+        }
+        if (!blocker.visible || blocker.pose) hides_.push_back(blocker.placement);
+        if (blocker.visible && blocker.pose) draws_.push_back({blocker.placement, *blocker.pose});
+    }
+    tick_damage(touchers, weapon_events, dt_frames, weapons, hurt, world, moving);
 }
+namespace {
+
+// Height of a model's origin above the plane its box rests on, for the rotation in `m`.
+float support_height(const Mat4& m, const Vec3& min, const Vec3& max) {
+    float lowest = 0.0f;
+    for (int corner = 0; corner < 8; ++corner) {
+        const float x = corner & 1 ? max[0] : min[0], y = corner & 2 ? max[1] : min[1], z = corner & 4 ? max[2] : min[2];
+        lowest = std::min(lowest, m[1] * x + m[5] * y + m[9] * z);
+    }
+    return -lowest;
+}
+
+// Turns the rotation part of `m` by `angle` about the unit world axis `axis`, keeping the translation.
+void rotate_about(Mat4& m, const Vec3& axis, float angle) {
+    const float c = std::cos(angle), s = std::sin(angle);
+    for (int column = 0; column < 3; ++column) {
+        const Vec3 v{m[column * 4], m[column * 4 + 1], m[column * 4 + 2]};
+        const Vec3 turned = v * c + cross(axis, v) * s + axis * (dot(axis, v) * (1.0f - c));
+        std::copy(turned.begin(), turned.end(), m.begin() + column * 4);
+    }
+}
+
+}  // namespace
+
+void SpObjects::add_weapon_drop(const Placement& model, int weapon, int rounds) {
+    if (rounds <= 0) return;
+    const auto& chunk = level_.chunks()[model.chunk].chunk;
+    const auto& mesh = chunk.models[model.model];
+    const Vec3 center = transform_point(model.transform, {mesh.params[0], mesh.params[1], mesh.params[2]});
+    WeaponDrop drop{model, center, mesh.params[3] + 1.1f, weapon, rounds, 120.0f * FrameTiming::kReferenceHz};
+    const ModelBox box = model_box(chunk, model.model);
+    drop.min = box.min;
+    drop.max = box.max;
+    for (int axis = 0; axis < 3; ++axis)
+        if (box.max[axis] - box.min[axis] < box.max[drop.flat_axis] - box.min[drop.flat_axis]) drop.flat_axis = axis;
+    weapon_drops_.push_back(drop);
+}
+
+void SpObjects::fall_weapon_drop(WeaponDrop& drop, float dt, const CollisionWorld& world,
+                                 const CollisionWorld* moving) const {
+    constexpr unsigned floor_mask = 0x50d;  // Pickup_Update state 0
+    constexpr float gravity = 9.8f;         // WldGravity
+    constexpr float turn_rate = 7.0f;       // rad/s
+    Mat4& m = drop.model.transform;
+    Vec3 pos{m[12], m[13], m[14]};
+    const auto floor_under = [&](const Vec3& from, const Vec3& to) {
+        auto hit = world.ray(from, to, floor_mask);
+        if (moving) {
+            const auto other = moving->ray(from, to, floor_mask);
+            if (other && (!hit || other->dist < hit->dist)) hit = other;
+        }
+        return hit;
+    };
+
+    // The original keeps the hand's orientation. Tipping the thinnest side down while it falls leaves
+    // the gun lying flat instead of balanced on its muzzle or grip.
+    Vec3 up{0, 1, 0};
+    bool turning = false;
+    {
+        const int a = drop.flat_axis * 4;
+        Vec3 axis{m[a], m[a + 1], m[a + 2]};
+        const float scale = length(axis);
+        if (scale > 1e-5f) {
+            axis = axis * (1.0f / scale);
+            if (axis[1] < 0.0f) up = {0, -1, 0};
+            const Vec3 hinge = cross(axis, up);
+            const float sine = length(hinge);
+            const float angle = std::atan2(sine, dot(axis, up));
+            if (sine > 1e-4f && angle > 1e-3f) {
+                rotate_about(m, hinge * (1.0f / sine), std::min(angle, turn_rate * dt));
+                turning = angle > turn_rate * dt;
+            }
+        }
+    }
+    const float rest = support_height(m, drop.min, drop.max);
+
+    if (!drop.grounded) {
+        drop.velocity = drop.velocity + Vec3{0, -gravity * dt, 0};
+        const Vec3 next = pos + drop.velocity * dt;
+        // Start a little above the origin so a drop that begins touching the floor still finds it.
+        if (const auto hit = floor_under(pos + Vec3{0, 0.05f, 0}, next - Vec3{0, rest, 0})) {
+            pos = {next[0], hit->point[1] + rest, next[2]};
+            drop.velocity = {};
+            drop.grounded = true;
+        } else {
+            pos = next;
+        }
+    } else if (const auto hit = floor_under(pos + Vec3{0, 0.05f, 0}, pos - Vec3{0, rest + 0.5f, 0})) {
+        pos[1] = hit->point[1] + rest;   // the resting height changes while the gun tips over
+    }
+    std::copy(pos.begin(), pos.end(), m.begin() + 12);
+    const auto& mesh = level_.chunks()[drop.model.chunk].chunk.models[drop.model.model];
+    drop.center = transform_point(m, {mesh.params[0], mesh.params[1], mesh.params[2]});
+    drop.settled = drop.grounded && !turning;
+}
+
+void SpObjects::update_weapon_drops(const std::vector<Toucher>& touchers, float dt_frames, WeaponSystem& weapons,
+                                    const CollisionWorld& world, const CollisionWorld* moving) {
+    constexpr unsigned pickup_los_mask = 0x721;  // Pickup_Update
+    std::erase_if(weapon_drops_, [&](WeaponDrop& drop) {
+        drop.remaining -= dt_frames;
+        if (drop.remaining <= 0.0f) return true;
+        if (!drop.settled) fall_weapon_drop(drop, dt_frames / FrameTiming::kReferenceHz, world, moving);
+        for (const Toucher& t : touchers) {
+            if (!t.is_player || t.slot < 0 || dist2(drop.center, t.pos) > drop.reach * drop.reach) continue;
+            if (!world.line_of_sight(t.pos, drop.center, pickup_los_mask) ||
+                (moving && !moving->line_of_sight(t.pos, drop.center, pickup_los_mask))) continue;
+            if (collect_arms_pickup(weapons, t.slot, false, drop.weapon, drop.rounds)) {
+                sounds_.push_back({245, drop.center, false});
+                return true;
+            }
+            break;
+        }
+        return false;
+    });
+}
+
+std::vector<SpObjects::PickupInfo> SpObjects::pickup_info() const {
+    std::vector<PickupInfo> out;
+    for (const PickupObj& p : pickups_) {
+        const auto pos = placement_pos(p.placement);
+        out.push_back({{pos[0], pos[1], pos[2]}, p.kind, p.arg0, p.arg1, p.taken, false});
+    }
+    for (const WeaponDrop& d : weapon_drops_)
+        out.push_back({d.center, 0, std::uint32_t(d.weapon), std::uint32_t(d.rounds), false, true});
+    return out;
+}
+
+void SpObjects::append_weapon_drops(std::vector<Placement>& models) const {
+    for (const WeaponDrop& drop : weapon_drops_) models.push_back(drop.model);
+}
+
+bool SpObjects::collect_arms_pickup(WeaponSystem& weapons, int slot, bool ammo_only, int id, int rounds) {
+    const WeaponTable& table = weapons.table();
+    if (!ammo_only) id = table.upgrade(id);
+    if (id <= 0 || id >= WeaponTable::kWeaponCount) return false;
+    const WeaponDef& def = table.weapon(id);
+    if (!ammo_only && !weapons.owns(slot, id)) {
+        if (!weapons.give_weapon(slot, id, rounds)) return false;
+        if (def.name_label != 0 && def.name_label != 0xFFFFFFFF)
+            texts_.push_back({0x0200000d, 180, kPickupTextType, def.name_label});
+        return true;
+    }
+
+    const int before = weapons.ammo_pool(slot, def.ammo_type) + weapons.clip(slot, id);
+    if (!weapons.give_ammo(slot, id, rounds)) return false;
+    const int count = weapons.ammo_pool(slot, def.ammo_type) + weapons.clip(slot, id) - before;
+    if (count > 0) texts_.push_back({0x0200000e, 180, kPickupTextType, table.ammo(def.ammo_type).name_label, count});
+    return true;
+}
+
 void SpObjects::tick_switches(const std::vector<Toucher>& touchers, const std::vector<bool>& use_pressed) {
     auto use_near = [&](std::size_t placement, float radius) {
         const auto pp = placement_pos(placement);
@@ -1079,6 +2373,7 @@ void SpObjects::tick_switches(const std::vector<Toucher>& touchers, const std::v
         const StaticInstance* s = statics(sw.placement);
         const std::uint32_t cls = s ? s->object_class() : 0;
         if (cls == 41) {  // Switch_Activate: use toggles the channel (gated)
+            update_switch(sw);
             if (!use_near(sw.placement, 2.0f)) continue;
             use_switch(sw);
             continue;
@@ -1088,8 +2383,12 @@ void SpObjects::tick_switches(const std::vector<Toucher>& touchers, const std::v
             use_switch(sw);
             continue;
         }
-        if (cls == 51) {  // Hint: gate edge shows the text once
-            if (sw.gate != 0 && channels_.on(int(sw.gate)) && !sw.fired) {
+        if (cls == 51) {  // Hint: a player touching the volume sees the text once
+            if (channels_.on(sw.disable)) sw.fired = true;
+            if (!sw.fired && (sw.gate == 0 || channels_.on(sw.gate)) &&
+                std::any_of(touchers.begin(), touchers.end(), [&](const Toucher& t) {
+                    return t.is_player && touch_test(sw.placement, t);
+                })) {
                 sw.fired = true;
                 texts_.push_back({sw.label, 180, 1});
                 if (sw.sound != 0 && sw.sound != 0xFFFF) {
@@ -1097,7 +2396,6 @@ void SpObjects::tick_switches(const std::vector<Toucher>& touchers, const std::v
                     sounds_.push_back({sw.sound, pp, false});
                 }
             }
-            if (sw.gate != 0 && !channels_.on(int(sw.gate))) sw.fired = false;
             continue;
         }
         if (cls == 249) {  // SoundTrigger: rising edge on either channel plays once
@@ -1106,89 +2404,207 @@ void SpObjects::tick_switches(const std::vector<Toucher>& touchers, const std::v
             if ((a || b) && !sw.fired && sw.sound != 0 && sw.sound != 0xFFFF) {
                 sw.fired = true;
                 const auto pp = placement_pos(sw.placement);
-                sounds_.push_back({sw.sound, pp, true});
+                sounds_.push_back({sw.sound, pp, uparam(*s, 3) == 0});
             }
             if (!channels_.on(int(sw.channel)) && !channels_.on(int(sw.gate))) sw.fired = false;
-            continue;
-        }
-        if (cls == 251) {  // MusicTrigger: held gate holds Music_Event(event, 2)
-            const bool active = (sw.channel != 0 && channels_.on(int(sw.channel))) ||
-                                (sw.gate != 0 && channels_.on(int(sw.gate)));
-            if (active && sw.event != 0 && sw.event != 0xFFFF) music_.push_back(sw.event);
             continue;
         }
     }
 }
 
+std::optional<Vec3> SpObjects::update_searchlights(const std::vector<Toucher>& touchers,
+                                                  const CollisionWorld& world, float frames,
+                                                  const CollisionWorld* moving) {
+    std::optional<Vec3> detected;
+    const auto orient = [](const Vec3& forward, const Vec3& up, const Vec3& pos, float reach = 1.0f) {
+        Vec3 lateral = cross(up, forward);
+        if (length(lateral) < 0.001f) lateral = cross(Vec3{0, 0, 1}, forward);
+        const Vec3 right = normalised(lateral);
+        const Vec3 vertical = cross(forward, right);
+        const Vec3 span = forward * reach;
+        return Mat4{right[0], right[1], right[2], 0, vertical[0], vertical[1], vertical[2], 0,
+                    span[0], span[1], span[2], 0, pos[0], pos[1], pos[2], 1};
+    };
+    const auto viewer = std::find_if(touchers.begin(), touchers.end(), [](const Toucher& p) { return p.is_player; });
+    for (Searchlight& light : searchlights_) {
+        if (light.beam != SIZE_MAX) hides_.push_back(light.beam);
+        if (light.pool != SIZE_MAX) hides_.push_back(light.pool);
+        if ((light.on != 0 && !channels_.on(light.on)) || (light.off != 0 && channels_.on(light.off))) continue;
+        const Vec3 origin = placement_pos(light.head);
+        if (light.hold <= 0) {
+            const float phase = light.phase * 0.013089971f;
+            light.yaw = light.base_yaw + std::cos(phase) * light.amp;
+            light.pitch = light.base_pitch - std::sin(phase) * light.amp;
+            light.phase = std::fmod(light.phase + frames, 480.0f);
+        }
+        const Vec3 dir{std::sin(light.yaw) * std::cos(light.pitch), std::sin(light.pitch),
+                       std::cos(light.yaw) * std::cos(light.pitch)};
+        const Vec3 beam_start = origin + dir * 0.15f, beam_end = origin + dir * 100.0f;
+        auto impact = world.ray(beam_start, beam_end, pick::kIgnoreGhost);
+        if (moving) {
+            const auto hit = moving->ray(beam_start, beam_end, pick::kIgnoreGhost);
+            if (hit && (!impact || hit->dist < impact->dist)) impact = hit;
+        }
+        bool was_lit = false;
+        if (impact) {
+            for (const Toucher& p : touchers) {
+                if (!p.is_player || length(p.pos - impact->point) > 2.0f) continue;
+                if (!world.line_of_sight(beam_start, p.pos, pick::kIgnoreGhost) ||
+                    (moving && !moving->line_of_sight(beam_start, p.pos, pick::kIgnoreGhost))) continue;
+                detected = p.pos;
+                was_lit = true;
+                const Vec3 to = p.pos - Vec3{0, 1, 0} - origin;
+                const float target_yaw = light.base_yaw + std::clamp(std::remainder(
+                    std::atan2(to[0], to[2]) - light.base_yaw, 6.2831853f), -light.amp, light.amp);
+                const float target_pitch = std::clamp(std::atan2(to[1], std::hypot(to[0], to[2])),
+                                                      light.base_pitch - light.amp, light.base_pitch + light.amp);
+                light.yaw += (target_yaw - light.yaw) * 0.15f * frames;
+                light.pitch += (target_pitch - light.pitch) * 0.15f * frames;
+                break;
+            }
+        }
+        light.hold = was_lit ? 900.0f : std::max(0.0f, light.hold - frames);
+        if (light.hold > 0 && light.alarm != 0) channels_.set(light.alarm, true);
+        if (light.beam != SIZE_MAX) {
+            const auto& p = level_.placements()[light.beam];
+            const auto& mesh = level_.mesh(p.chunk, p.model);
+            const Vec3 end = impact ? impact->point : origin + dir * 100.0f;
+            const float beam_length = std::max(1.0f, mesh.bbox_max[2] - mesh.bbox_min[2]);
+            const Vec3 up = viewer == touchers.end() ? Vec3{0, 1, 0} : viewer->pos - origin;
+            draws_.push_back({light.beam, orient(dir, up, origin, length(end - origin) / beam_length)});
+        }
+        if (light.pool != SIZE_MAX && impact) {
+            const Vec3 normal = impact->normal;
+            const Vec3 axis = std::fabs(normal[2]) > 0.9f ? Vec3{1, 0, 0} : Vec3{0, 0, 1};
+            const Vec3 tangent = normalised(axis - normal * dot(axis, normal));
+            draws_.push_back({light.pool, orient(tangent, normal, impact->point + normal * 0.015f)});
+        }
+    }
+    return detected;
+}
+
 void SpObjects::tick_damage(const std::vector<Toucher>& touchers, const WeaponEvents& weapon_events,
-                            float dt_frames, WeaponSystem* weapons, const HurtSink& hurt) {
+                            float dt_frames, WeaponSystem* weapons, const HurtSink& hurt,
+                            const CollisionWorld* world, const CollisionWorld* moving) {
+    for (FuseBox& fuse : fuse_boxes_) {
+        if (fuse.green_cut && (fuse.alarm_cut || !fuse.wired)) continue;
+        const Mat4& pose = level_.placements()[fuse.placement].transform;
+        const Vec3 origin{pose[12], pose[13], pose[14]};
+        const Vec3 right{pose[0], pose[1], pose[2]};
+        const Vec3 up{pose[4], pose[5], pose[6]};
+        const Vec3 normal{pose[8], pose[9], pose[10]};
+        for (const auto& impact : weapon_events.impacts) {
+            if (impact.shooter != 0 || impact.on_body || impact.placement != fuse.placement ||
+                (impact.weapon != 0x4e && impact.weapon != 0x4f)) continue;
+            bool green = true;
+            if (fuse.wired) {
+                const Vec3 local = impact.point - origin;
+                const float x = dot(local, right);
+                const float y = dot(local, up);
+                const float z = dot(local, normal);
+                if (y < 1.46f || y > 1.76f || z < -.025f || z > .17f || x < -.19f || x > .18f) continue;
+                green = x < -.04f;
+            }
+            bool& cut = green ? fuse.green_cut : fuse.alarm_cut;
+            if (cut) continue;
+            cut = true;
+            for (const auto channel : {green ? fuse.green : fuse.alarm, green ? fuse.green_done : fuse.alarm_done})
+                if (channel != 0) channels_.set(channel, true);
+            if (!fuse.wired) sounds_.push_back({0x249, {origin[0], origin[1], origin[2]}, true});
+        }
+    }
     // Breakables from bullets and blasts (`Break_Kill` / `Destroy_Smash` essence).
     for (Breakable& b : breakables_) {
-        if (b.broken) continue;
+        if (b.broken) {
+            if (b.signal_frames > 0) {
+                b.signal_frames -= dt_frames;
+                if (b.signal_frames <= 0) channels_.set(b.out_channel, true);
+            }
+            continue;
+        }
         if (b.gate != 0) {  // Destroy: smash when the gate channel is set
             if (channels_.on(int(b.gate))) {
-                b.broken = true;
-                if (b.sound != 0 && b.sound != 0xFFFF) sounds_.push_back({b.sound, b.center, true});
+                smash(b, weapons);
+            } else if (b.mounted_laser_gate && weapons) {
+                constexpr int laser = 103;
+                b.laser_scorch = std::max(0.0f, b.laser_scorch - dt_frames / 127.0f);
+                for (const auto& hit : weapon_events.impacts) {
+                    if (hit.on_body || hit.weapon != laser || hit.placement != b.placement) continue;
+                    b.hp -= weapons->table().weapon(laser).damage;
+                    // The retail collision handler subtracts a laser hit's damage
+                    // from the green and blue channels and restores them on intervening ticks.
+                    b.laser_scorch = std::min(1.0f, b.laser_scorch + weapons->table().weapon(laser).damage / 127.0f);
+                    if (b.hp >= 0) continue;
+                    smash(b);
+                    auto blast = weapons->table().weapon(laser);
+                    blast.blast_radius = b.radius * 3.0f;
+                    blast.damage = 10.0f;
+                    weapons->explode_at(b.center, blast, hit.shooter);
+                    break;
+                }
             }
             continue;
         }
         for (const ImpactEvent& im : weapon_events.impacts) {
-            if (dist2(im.point, b.center) < (b.radius + 0.5f) * (b.radius + 0.5f)) b.hp -= 25.0f;
+            if (im.on_body || im.weapon == 0x4e || im.weapon == 0x4f) continue;
+            const bool hit = b.precise_hits
+                ? im.placement == b.placement
+                : dist2(im.point, b.center) < (b.radius + .5f) * (b.radius + .5f);
+            if (!hit) continue;
+            float damage = 25.0f;
+            if (b.is_break && weapons && im.weapon > 0 && im.weapon < WeaponTable::kWeaponCount)
+                damage = weapons->table().weapon(im.weapon).damage;
+            b.hp -= damage;
         }
         for (const ExplosionEvent& ex : weapon_events.explosions) {
             if (dist2(ex.position, b.center) < (b.radius + ex.radius) * (b.radius + ex.radius)) b.hp -= 100.0f;
         }
-        if (b.hp <= 0) {
-            b.broken = true;
-            if (b.sound != 0 && b.sound != 0xFFFF) sounds_.push_back({b.sound, b.center, true});
+        if (b.is_break ? b.hp < 0 : b.hp <= 0) smash(b);
+    }
+    for (const Breakable& b : breakables_) {
+        if (b.damaged_placement != SIZE_MAX) hides_.push_back(b.damaged_placement);
+        if (!b.broken) {
+            if (b.laser_scorch > 0) {
+                hides_.push_back(b.placement);
+                const float tint = 1.0f - b.laser_scorch;
+                draws_.push_back({.placement = b.placement, .transform = level_.placements()[b.placement].transform,
+                                  .tint = {1.0f + b.laser_scorch, tint, tint}});
+            }
+            continue;
         }
+        hides_.push_back(b.placement);
+        if (b.damaged_model != SIZE_MAX)
+            draws_.push_back({b.placement, level_.placements()[b.placement].transform, false, b.damaged_model});
     }
-    for (Breakable& b : breakables_) {
-        if (b.broken) hides_.push_back(b.placement);
-    }
-    // Sensors and searchlights: cone trip raises the alarm channel.
+    // Fixed sensors: cone trip raises the alarm channel.
     for (Sensor& se : sensors_) {
-        if (se.gate_channel != 0 && !channels_.on(int(se.gate_channel))) {
+        if (!sensor_enabled(se)) {
             if (se.tripped && se.alarm_channel != 0) channels_.set(int(se.alarm_channel), false);
             se.tripped = false;
             continue;
         }
-        const Placement& p = level_.placements()[se.placement];
-        std::array<float, 3> dir{p.transform[8], p.transform[9], p.transform[10]};
-        const float dl = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
-        if (dl > 1e-6f) {
-            dir[0] /= dl;
-            dir[1] /= dl;
-            dir[2] /= dl;
-        }
-        if (se.sweep) {
-            // `Searchlight_Update` case 0: sinusoidal pan (cos via sin(+pi/2), same assoc).
-            se.phase += 1.0f;  // `FRAME_RATE_MUL`; the discarded `fmodf` is not replicated
-            const float a = se.phase * 0.013089971f;
-            const float yaw = std::sin(a) * se.amp + se.base_yaw;
-            const float pitch = std::sin(a + 1.5707964f) * se.amp + se.base_pitch;
-            const float cy = std::cos(yaw), sy = std::sin(yaw);
-            const float cp = std::cos(pitch), sp = std::sin(pitch);
-            dir = {sy * cp, sp, cy * cp};  // `Vec_Spherical_2_Cartesian` convention
-        }
-        const auto origin = placement_pos(se.placement);
+        const Vec3 origin = placement_pos(se.placement);
         bool trip = false;
         for (const Toucher& t : touchers) {
             if (!t.is_player) continue;
-            std::array<float, 3> to{t.pos[0] - origin[0], t.pos[1] + 0.5f - origin[1], t.pos[2] - origin[2]};
-            const float dist = std::sqrt(to[0] * to[0] + to[1] * to[1] + to[2] * to[2]);
+            const Vec3 target = t.pos + Vec3{0, .5f, 0};
+            const Vec3 to = target - origin;
+            const float dist = length(to);
             if (dist > se.range || dist < 1e-6f) continue;
-            const float dot = (to[0] * dir[0] + to[1] * dir[1] + to[2] * dir[2]) / dist;
-            if (dot >= std::sqrt(std::max(0.0f, 1.0f - se.half_sin * se.half_sin))) {
-                trip = true;
-                break;
-            }
+            const float angle_cos = dot(to, se.forward) / dist;
+            if (angle_cos < std::sqrt(std::max(0.0f, 1.0f - se.half_sin * se.half_sin))) continue;
+            if (level_id_ == 0x07000014 &&
+                ((world && !world->line_of_sight(se.eye, target, pick::kIgnoreGhost)) ||
+                 (moving && !moving->line_of_sight(se.eye, target, pick::kIgnoreGhost)))) continue;
+            trip = true;
+            break;
         }
         if (trip && !se.tripped) sounds_.push_back({1194, origin, true});  // trip beep
         if (!trip && se.tripped) sounds_.push_back({1245, origin, true});  // clear
         se.tripped = trip;
         if (se.alarm_channel != 0) channels_.set(int(se.alarm_channel), trip);
     }
+    if (viewed_sensor_ && !sensor_enabled(sensors_[*viewed_sensor_])) close_security_feed();
     // Scripted shooters: range check, then hurt the player on a timer (no LOS yet [INFERENCE]).
     for (Turret& t : turrets_) {
         t.timer -= 1.0f;
@@ -1213,26 +2629,59 @@ void SpObjects::tick_damage(const std::vector<Toucher>& touchers, const WeaponEv
     }
     // Hurt volumes and mines.
     for (Volume& v : volumes_) {
-        if (v.kind == 254 && v.spent) continue;
+        if (v.kind == 254 && v.spent) {
+            hides_.push_back(v.placement);
+            continue;
+        }
         if (v.gate_channel != 0 && !channels_.on(int(v.gate_channel))) continue;
         const auto pp = placement_pos(v.placement);
+        const auto detonate = [&](int attacker) {
+            v.spent = true;
+            hides_.push_back(v.placement);
+            if (mine_targets_) mine_targets_->set_model_enabled(v.placement, false);
+            if (weapons) {
+                // Use the shared blast visual, sound and chain reaction.
+                WeaponDef def = weapons->table().weapon(55);
+                def.blast_radius = v.radius;
+                def.damage = v.damage;
+                weapons->explode_at(pp, def, attacker, 1.0f, v.script);
+            }
+        };
+        if (v.kind == 254 && v.uses_trigger_mesh && weapons) {
+            const auto shot = std::ranges::find_if(weapon_events.impacts, [&](const ImpactEvent& hit) {
+                return hit.placement == v.placement && !hit.on_body &&
+                    hit.weapon > 0 && hit.weapon < WeaponTable::kWeaponCount &&
+                    weapons->table().weapon(hit.weapon).damage > 0.0f;
+            });
+            if (shot != weapon_events.impacts.end()) {
+                detonate(shot->shooter);
+                continue;
+            }
+            if (std::ranges::any_of(weapon_events.explosions, [&](const ExplosionEvent& e) {
+                    return dist2(e.position, pp) < e.radius * e.radius;
+                })) {
+                detonate(-1);
+                continue;
+            }
+        }
         for (const Toucher& t : touchers) {
             if (!t.is_player || t.slot < 0) continue;
-            if (dist2(pp, t.pos) > v.radius * v.radius) continue;
-            if (v.kind == 254) {  // mine: one blast through the shared path, then gone
-                // `Mine_Update` ~ `Explode_Create`: authored radius/damage with falloff,
-                // shake, boom and chain-detonation; Remote Mine row for the sound flag and
-                // kill credit, world attacker (an environment kill in MP).
-                v.spent = true;
-                hides_.push_back(v.placement);
-                if (weapons) {
-                    WeaponDef def = weapons->table().weapon(55);
-                    def.blast_radius = v.radius;
-                    def.damage = v.damage;
-                    weapons->explode_at(pp, def, -1, 1.0f, v.script);
-                } else if (hurt) {
-                    hurt(t.slot, v.damage, DamageType::Bullet, pp);
+            if (v.uses_trigger_mesh) {
+                if (t.capsule && trigger_meshes_[v.placement]) {
+                    auto capsule = *t.capsule;
+                    capsule.hit = hitflag::kNoPushOut;
+                    const auto hits = trigger_volumes_.cylinder(capsule).hits;
+                    if (std::ranges::none_of(hits, [&](const auto& hit) { return hit.placement == v.placement; }))
+                        continue;
+                } else if (!touch_test(v.placement, t)) {
+                    continue;
                 }
+            } else if (dist2(pp, t.pos) > v.radius * v.radius) {
+                continue;
+            }
+            if (v.kind == 254) {  // mine: one blast through the shared path, then gone
+                detonate(-1);
+                if (!weapons && hurt) hurt(t.slot, v.damage, DamageType::Bullet, pp);
                 break;  // one blast per mine (`Mine_Update` dies with obj+254 |= 1)
             } else {  // hurt volume: damage per tick while inside
                 if (!hurt) continue;
@@ -1242,9 +2691,10 @@ void SpObjects::tick_damage(const std::vector<Toucher>& touchers, const WeaponEv
     }
     // Pickups: walk-over grants with respawn.
     for (PickupObj& pk : pickups_) {
+        if (pk.kind == 4 && pk.channel != 0 && channels_.on(pk.channel)) pk.taken = true;
         if (pk.taken) {
-            if (pk.respawn != 0) {
-                pk.respawn_in -= 1.0f;
+            if (pk.respawn_units != 0) {
+                pk.respawn_in -= dt_frames;
                 if (pk.respawn_in <= 0) pk.taken = false;
                 else hides_.push_back(pk.placement);
             } else {
@@ -1259,16 +2709,34 @@ void SpObjects::tick_damage(const std::vector<Toucher>& touchers, const WeaponEv
             if (!t.is_player || t.slot < 0) continue;
             if (dist2(pp, t.pos) > 1.5f * 1.5f) continue;
             const int id = int(pk.arg0), rounds = int(pk.arg1);
-            if (pk.kind == 1) granted = weapons->give_weapon(t.slot, id, rounds);
-            else if (pk.kind == 3) granted = weapons->give_ammo(t.slot, id, rounds);
-            else if (pk.kind == 6) granted = weapons->give_weapon(t.slot, id, 0);
+            if (pk.kind <= 1) granted = collect_arms_pickup(*weapons, t.slot, pk.kind == 1, id, rounds);
+            else if (pk.kind == 3) granted = weapons->give_armour(t.slot, 50.0f);
+            else if (pk.kind == 4) granted = true;
+            else if (pk.kind == 6) {
+                granted = true;
+                ++bond_pickups_;
+                texts_.push_back({0x0200004a, 180, 1});
+            }
             else granted = weapons->give_weapon(t.slot, id, rounds) || weapons->give_ammo(t.slot, id, rounds);
             if (granted) {
-                if (pk.sound != 0 && pk.sound != 0xFFFF) sounds_.push_back({pk.sound, pp, false});
-                pk.taken = true;
-                pk.respawn_in = float(pk.respawn);
+                if (pk.channel != 0) channels_.set(int(pk.channel), true);
+                const auto sound = pk.kind == 6 ? 0x14cu : pk.sound;
+                if (sound != 0 && sound != 0xFFFF) sounds_.push_back({sound, pp, false});
+                pk.taken = pk.respawn_units != 0xFFFF;
+                pk.respawn_in = float(pk.respawn_units) * 10.0f * FrameTiming::kReferenceHz;
             }
             break;
+        }
+        if (pk.kind == 6) {
+            hides_.push_back(pk.placement);
+            if (!pk.taken) {
+                const float angle = float(tick_ % 180) * 0.03490659f;
+                const float c = std::cos(angle), s = std::sin(angle);
+                const Mat4 spin{c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1};
+                draws_.push_back({pk.placement, mul(level_.placements()[pk.placement].transform, spin)});
+            }
+        } else if (pk.taken) {
+            hides_.push_back(pk.placement);
         }
     }
     // Rotors spin for the renderer.
@@ -1288,7 +2756,11 @@ void SpObjects::tick_damage(const std::vector<Toucher>& touchers, const WeaponEv
         hides_.push_back(r.placement);
     }
     // Snapshot channels for next tick's rising edges.
-    for (int i = 0; i < 256; ++i) prev_[std::size_t(i)] = channels_.on(i) ? 1 : 0;
+    for (std::size_t i = 0; i < prev_.size(); ++i) {
+        const bool on = channels_.on(int(i));
+        if (on && !prev_[i]) channel_activated_[i] = tick_;
+        prev_[i] = on;
+    }
 }
 
 }  // namespace nf

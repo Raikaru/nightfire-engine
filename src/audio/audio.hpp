@@ -90,6 +90,7 @@ public:
     // --- sound banks (SFXLoadSoundBank / SFXReset) ----------------------------------------------
     void load_bank(int slot);
     void load_bank_hash(std::uint32_t hash);  // the number the game passes to SFXLoadSoundBank
+    void load_fallback_bank_hash(std::uint32_t hash); // used for missing effects after a map transition
     void unload_all_banks();                  // SFXReset: also stops every effect
     // Sound_Ready: SFXReset, then load the level's bank (SoundArchive::level_bank_hash). Returns false for
     // levels without one. Level 0x07000048 alternates its bank on every call, as the original does.
@@ -105,6 +106,15 @@ public:
     // short list of water sounds is halved.
     static constexpr int kUnderwaterRoom = -26472;
     void set_environment(int room, bool indoors);
+    // Occlusion, not in the original (which plays a sound two rooms away as clearly as one beside you).
+    // With a query set, every effect that has a place in the world is low-pass filtered and turned
+    // down by how blocked its path to the listener is: the query returns 0 (clear) to 1 (fully
+    // blocked) and is asked when an effect starts and a few times a second after. Effects marked
+    // as outdoor ones are also muffled while the listener is indoors. An empty query (the default)
+    // leaves the mix exactly as the original's. The query runs with the internal lock held, from
+    // play_sfx and update(), and MUST NOT call back into the AudioSystem.
+    using OcclusionQuery = std::function<float(const Vec3& listener, const Vec3& source)>;
+    void set_occlusion_query(OcclusionQuery query);
     void set_stereo(bool stereo);                             // false: SFXSetMode mono (channels averaged)
 
     // SFXStart3D/Sound_ReqestPlaySfx. Looks the id up in the loaded banks. Returns 0 if it is
@@ -157,7 +167,7 @@ public:
     // --- global controls --------------------------------------------------------------------
     void set_sfx_volume(int percent);    // SFXSetVolume, default 100
     void set_music_volume(int percent);  // SFXMusicSetVolume, default 70
-    void fade_down();                    // SFXFadeDown: all sound to silence over 2 s
+    void fade_down(bool include_music = true);  // SFXFadeDown: fade over 2 s
     void fade_up();                      // SFXFadeUp
     void pause_sfx(bool paused);         // SFXPause / SFXUnPause
     void pause_music(bool paused);       // SFXPauseAllStreams / SFXUnPauseAllStreams

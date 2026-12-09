@@ -28,7 +28,8 @@ namespace nf::driving {
 // (SFX_HMachGun1, SFX_RocketTrans, SFX_UMissileTrans, SFX_htorpedofire, SFX_BoosterFire...).
 // Audio stays outside: update() emits SoundEvents the app turns into DrivingAudio voices.
 
-enum class SecondaryKind : std::uint8_t { None, Missiles, Rockets, Torpedoes, Cannon, Mines };
+enum class SecondaryKind : std::uint8_t { None, Missiles, Rockets, Torpedoes, Cannon, Mines, RemoteTorpedoes };
+inline constexpr float kRemoteTorpedoLifetime = 18.0f;
 enum class GadgetKind : std::uint8_t { None, Smoke, Oil, Emp, Boost, Shield, Mine };
 
 // The weapon fit of one vehicle, from its (already overlaid) attributes.
@@ -37,6 +38,7 @@ struct WeaponSpec {
     bool missiles = false;
     bool rockets = false;
     bool torpedoes = false;
+    bool remote_torpedoes = false;
     bool cannons = false;
     bool turret = false;
     int simultaneous = 1;        // MISSILES_FIRED_SIMULTANEOUSLY
@@ -51,6 +53,12 @@ struct SoundEvent {
     std::string name;  // bank sound, e.g. "SFX_RocketTrans" (role Generic)
     Vec3 pos{};
     float volume = 1.0f;
+    bool speech = false;  // mission speech stream, played in cue order
+    std::string bank;     // set for a mission script's sound: the bank it names, e.g. "snox/g3_snomb.bnk"
+
+    SoundEvent() = default;
+    SoundEvent(std::string name_, Vec3 pos_ = {}, float volume_ = 1.0f, bool speech_ = false, std::string bank_ = {})
+        : name(std::move(name_)), pos(pos_), volume(volume_), speech(speech_), bank(std::move(bank_)) {}
 };
 
 struct Projectile {
@@ -61,6 +69,10 @@ struct Projectile {
     bool from_player = false;
     bool homing = false;
     SecondaryKind kind = SecondaryKind::None;
+    int lock_target = -1;          // index into the mission's AI roster
+    bool island_guidance = false;
+    int sentinel_target = -1;
+    float loft_time = -1.0f;       // negative uses the default projectile flight
 };
 
 // A lingering hazard: smoke cloud (blinds AI: accuracy/range collapse while inside,
@@ -94,6 +106,7 @@ public:
     void select_prev();
     int ammo(SecondaryKind k) const;
     int gadget_count(GadgetKind k) const;
+    bool gadget_ready(float now) const { return now >= gadget_cooldown_; }
 
     // Pickups (EPowerUpAmmo/Health/Shield...): rockets/missiles/torpedoes/cannon/mines ammo,
     // gadget charges, repairs, shield/invulnerability timers.
@@ -101,13 +114,15 @@ public:
     void add_gadget(GadgetKind k);
     void repair(float amount);
     void shield(float seconds);
+    void grant_armor() { armor_ = max_health_ * 0.5f; }
+    float armor_fraction() const { return armor_ / (max_health_ * 0.5f); }
 
     // Fire lines. primaria aims along `forward` with spread; AI callers pass their accuracy.
     // Returns false on dry fire (SFX_DryFire equivalent: caller plays the click).
     bool fire_primary(float now, const Vec3& muzzle, const Vec3& forward, float spread,
                       std::vector<SoundEvent>& sfx);
     bool fire_secondary(float now, const Vec3& muzzle, const Vec3& forward, bool from_player,
-                        std::vector<Projectile>& out, std::vector<SoundEvent>& sfx);
+                        std::vector<Projectile>& out, std::vector<SoundEvent>& sfx, float launch_offset = 3.0f);
     // L1 gadget line: mines drop behind, smoke/oil lay a zone at `at`, emp bursts around the
     // car, boost/shield are self effects reported through boost_now()/shielded().
     bool fire_gadget(float now, GadgetKind k, const Vec3& at, const Vec3& forward, bool from_player,
@@ -141,10 +156,11 @@ private:
     std::array<int, 4> tyre_points_{};  // hits until blowout (TYRE_DAMAGE_POINTS)
     float visual_ = 0;
     SecondaryKind selected_ = SecondaryKind::None;
-    std::array<int, 6> ammo_{};         // indexed by SecondaryKind
+    std::array<int, std::size_t(SecondaryKind::RemoteTorpedoes) + 1> ammo_{};
     std::array<int, 7> gadgets_{};      // indexed by GadgetKind
     float primary_cooldown_ = 0, secondary_cooldown_ = 0, gadget_cooldown_ = 0;
     float clock_ = 0;
+    float armor_ = 0.0f;
     float boost_timer_ = 0, shield_timer_ = 0, invuln_timer_ = 0, emp_timer_ = 0;
 };
 

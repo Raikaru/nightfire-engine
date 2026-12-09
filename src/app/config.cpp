@@ -54,6 +54,7 @@ void set_key(AppConfig& c, const std::string& key, const std::string& value) {
     else if (key == "music_volume") c.music_volume = std::clamp(n, 0, 100);
     else if (key == "controller_style") c.controller_style = n;
     else if (key == "invert_y") c.invert_y = b;
+    else if (key == "mouse_look_sensitivity") c.mouse_look_sensitivity = ((std::clamp(n, 50, 400) + 25) / 50) * 50;
     else if (key == "vibration") c.vibration = b;
     else if (key == "auto_aim") c.auto_aim = b;
     else if (key == "crosshairs") c.crosshairs = b;
@@ -68,6 +69,16 @@ void set_key(AppConfig& c, const std::string& key, const std::string& value) {
     else if (key == "screen_y") c.screen_y = n;
     else if (key == "fullscreen") c.fullscreen = b;
     else if (key == "vsync") c.vsync = b;
+    else if (key == "msaa_samples") c.msaa_samples = n == 2 || n == 4 ? n : 0;
+    else if (key == "texture_filtering") c.texture_filtering = n <= 0 ? 0 : n == 1 ? 1 : n >= 16 ? 16 : n >= 8 ? 8 : 4;
+    else if (key == "texture_mods") c.texture_mods = b;
+    else if (key == "enhanced_lighting") c.enhanced_lighting = b;
+    else if (key == "ambient_occlusion") c.ambient_occlusion = b;
+    else if (key == "fxaa") c.fxaa = b;
+    else if (key == "dynamic_lights") c.dynamic_lights = b;
+    else if (key == "surface_detail") c.surface_detail = b;
+    else if (key == "sound_occlusion") c.sound_occlusion = b;
+    else if (key == "impact_effects") c.impact_effects = b;
     else if (key == "crosshair_style") c.crosshair_style = std::clamp(n, 0, 4);
     else if (key == "high_contrast") c.high_contrast = b;
     else if (key == "colorblind_teams") c.colorblind_teams = b;
@@ -86,12 +97,22 @@ void set_key(AppConfig& c, const std::string& key, const std::string& value) {
 bool load_config(const std::filesystem::path& path, AppConfig& cfg) {
     std::ifstream in(path);
     if (!in) return false;
+    bool old_driving_gadget = false, old_driving_look_back = false;
     std::string line;
     while (std::getline(in, line)) {
         if (const auto hash = line.find('#'); hash != std::string::npos) line.resize(hash);
         const auto eq = line.find('=');
         if (eq == std::string::npos) continue;
-        set_key(cfg, line.substr(0, eq), line.substr(eq + 1));
+        const std::string key = line.substr(0, eq), value = line.substr(eq + 1);
+        if (key == "bind_driving_l1") old_driving_gadget = value == "Mouse Right,G";
+        if (key == "bind_driving_l2") old_driving_look_back = value == "Q";
+        set_key(cfg, key, value);
+    }
+    // Older builds wrote every default binding to disk, so Q otherwise stays
+    // on look-back across an upgrade. Preserve any personalized pair.
+    if (old_driving_gadget && old_driving_look_back) {
+        input_bindings().set("bind_driving_l1", "Q,Mouse Right,G");
+        input_bindings().set("bind_driving_l2", "V");
     }
     return true;
 }
@@ -105,6 +126,7 @@ bool save_config(const std::filesystem::path& path, const AppConfig& c) {
     out << "# nightfire settings (options pages write this back on change)\n";
     out << "sfx_volume=" << c.sfx_volume << "\nmusic_volume=" << c.music_volume << "\n";
     out << "controller_style=" << c.controller_style << "\ninvert_y=" << (c.invert_y ? 1 : 0) << "\n";
+    out << "mouse_look_sensitivity=" << c.mouse_look_sensitivity << "\n";
     out << "vibration=" << (c.vibration ? 1 : 0) << "\nauto_aim=" << (c.auto_aim ? 1 : 0) << "\n";
     out << "crosshairs=" << (c.crosshairs ? 1 : 0) << "\ncrouch_toggle=" << (c.crouch_toggle ? 1 : 0) << "\n";
     out << "manual_aim=" << (c.manual_aim ? 1 : 0) << "\nweapon_auto_switch=" << (c.weapon_auto_switch ? 1 : 0) << "\n";
@@ -113,6 +135,13 @@ bool save_config(const std::filesystem::path& path, const AppConfig& c) {
     out << "pillarbox=" << (c.pillarbox ? 1 : 0) << "\n";
     out << "screen_x=" << c.screen_x << "\nscreen_y=" << c.screen_y << "\n";
     out << "fullscreen=" << (c.fullscreen ? 1 : 0) << "\nvsync=" << (c.vsync ? 1 : 0) << "\n";
+    out << "msaa_samples=" << c.msaa_samples << "\ntexture_filtering=" << c.texture_filtering << "\n";
+    out << "enhanced_lighting=" << (c.enhanced_lighting ? 1 : 0) << "\nambient_occlusion=" << (c.ambient_occlusion ? 1 : 0) << "\n";
+    out << "texture_mods=" << (c.texture_mods ? 1 : 0) << "\n";
+    out << "fxaa=" << (c.fxaa ? 1 : 0) << "\n";
+    out << "dynamic_lights=" << (c.dynamic_lights ? 1 : 0) << "\nsurface_detail=" << (c.surface_detail ? 1 : 0) << "\n";
+    out << "sound_occlusion=" << (c.sound_occlusion ? 1 : 0) << "\n";
+    out << "impact_effects=" << (c.impact_effects ? 1 : 0) << "\n";
     out << "crosshair_style=" << c.crosshair_style << "\nhigh_contrast=" << (c.high_contrast ? 1 : 0) << "\n";
     out << "colorblind_teams=" << (c.colorblind_teams ? 1 : 0) << "\n";
     for (const std::string& server : c.favourite_servers) out << "favourite_server=" << server << "\n";

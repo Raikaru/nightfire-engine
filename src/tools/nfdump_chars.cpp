@@ -182,7 +182,8 @@ std::size_t validate_chars(GameFiles& gf, const std::filesystem::path& gamedir) 
             for (std::size_t m = 0; m < bank.chunks()[c].chunk.models.size(); ++m) {
                 const ModelRef ref{c, m};
                 if (!model_envmapped(bank.model(ref))) continue;
-                ++env_models;
+                // Imported chunks are also decoded, but counted only in their source bin.
+                if (c < bank.local_chunk_count()) ++env_models;
                 try {
                     if (is_skinned_gfx(bank.model(ref).gfx)) bank.skinned_mesh(ref);
                     else bank.static_mesh(ref);
@@ -619,10 +620,11 @@ std::size_t validate_chars(GameFiles& gf, const std::filesystem::path& gamedir) 
         std::printf("FAIL unexpected script header flags present\n");
         ++failures;
     }
-    // 876 environment-mapped models on the disc (weapons/characters/glass); the count pins the box-flag parser.
+    // 803 environment-mapped models on the disc (weapons/characters/glass); the count pins the box-flag parser.
+    // (876 have the bit on box 0; 73 of those have it on a root that is not a leaf, with plain leaves below.)
     std::printf("            %zu environment-mapped models decoded\n", env_models);
-    if (env_models != 876) {
-        std::printf("FAIL envmapped model count %zu, want 876\n", env_models);
+    if (env_models != 803) {
+        std::printf("FAIL envmapped model count %zu, want 803\n", env_models);
         ++failures;
     }
     std::printf("            %zu frames sampled; %zu sequences for skeletons absent from their bin, %zu script sequence refs absent from their bin\n",

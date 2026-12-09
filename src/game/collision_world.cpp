@@ -10,6 +10,8 @@
 #include <span>
 #include <utility>
 
+#include "game/player_water.hpp"
+
 namespace nf {
 
 namespace {
@@ -295,6 +297,8 @@ void cyl_geom(const Collision& c, Local& h, Found& d, Vec3& delta, std::size_t& 
             ++tested;
             const CollisionTri& tri = c.tris[t];
             const Vec3 &v0 = tri.v[0], &v1 = tri.v[1], &v2 = tri.v[2];
+            // Water surfaces can report ray hits without pushing back the swimmer's capsule.
+            if ((h.pick & pick::kIgnoreMaterials0D0E) && ((tri.material & 0x3F) - 0x0Du) < 2u) continue;
             // Triangle bounds vs the capsule bounds (which move with every push).
             if (qmax[0] - v0[0] < 0.0f) continue;
             const Vec3 tmin = {std::min({v0[0], v1[0], v2[0]}), std::min({v0[1], v1[1], v2[1]}),
@@ -496,9 +500,11 @@ struct CollisionWorld::Item {
     Mat4 model{};                           // model -> world
     Mat4 inverse{};                         // world -> model
     Vec3 wmin{}, wmax{};                    // world bounds of the root box
+    bool enabled = true;
 };
 
 CollisionWorld::CollisionWorld(Level& level) : CollisionWorld(level, std::nullopt) {}
+CollisionWorld::CollisionWorld() = default;
 
 CollisionWorld CollisionWorld::of_objects(Level& level, std::span<const std::uint32_t> classes) {
     return CollisionWorld(level, classes);
@@ -522,28 +528,101 @@ CollisionWorld::CollisionWorld(Level& level, std::optional<std::span<const std::
         if (model.collision.empty()) continue;
         auto& slot = cache[{p.chunk, p.model}];
         if (!slot) slot = std::make_shared<const Collision>(parse_collision(model.collision));
-        if (slot->boxes.empty() || slot->tris.empty()) continue;
-
-        Item item;
-        item.placement = i;
-        item.coll = slot;
-        item.model = p.transform;
-        if (!invert_affine(item.model, item.inverse)) continue;
-        const CollisionBox& root = slot->boxes.front();
-        constexpr float inf = std::numeric_limits<float>::infinity();
-        item.wmin = {inf, inf, inf};
-        item.wmax = {-inf, -inf, -inf};
-        for (int corner = 0; corner < 8; ++corner) {
-            const Vec3 q = {corner & 1 ? root.max[0] : root.min[0], corner & 2 ? root.max[1] : root.min[1],
-                            corner & 4 ? root.max[2] : root.min[2]};
-            const Vec3 w = transform_point(item.model, q);
-            for (int k = 0; k < 3; ++k) {
-                item.wmin[k] = std::min(item.wmin[k], w[k]);
-                item.wmax[k] = std::max(item.wmax[k], w[k]);
-            }
-        }
-        items_.push_back(std::move(item));
+        add_solid(i, p.transform, slot);
     }
+}
+
+void CollisionWorld::add_solid(std::size_t placement, const Mat4& transform, std::shared_ptr<const Collision> collision) {
+    if (collision->boxes.empty() || collision->tris.empty()) return;
+    Item item;
+    item.placement = placement;
+    item.coll = std::move(collision);
+    if (set_transform(item, transform)) items_.push_back(std::move(item));
+}
+
+bool CollisionWorld::set_transform(Item& item, const Mat4& transform) {
+    if (!invert_affine(transform, item.inverse)) return false;
+    item.model = transform;
+    const CollisionBox& root = item.coll->boxes.front();
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    item.wmin = {inf, inf, inf};
+    item.wmax = {-inf, -inf, -inf};
+    for (int corner = 0; corner < 8; ++corner) {
+        const Vec3 q = {corner & 1 ? root.max[0] : root.min[0], corner & 2 ? root.max[1] : root.min[1],
+                        corner & 4 ? root.max[2] : root.min[2]};
+        const Vec3 w = transform_point(item.model, q);
+        for (int k = 0; k < 3; ++k) {
+            item.wmin[k] = std::min(item.wmin[k], w[k]);
+            item.wmax[k] = std::max(item.wmax[k], w[k]);
+        }
+    }
+    return true;
+}
+
+void CollisionWorld::set_object_model(const Level& level, std::size_t placement, std::size_t model) {
+    std::erase_if(items_, [placement](const Item& item) { return item.placement == placement; });
+    const Placement& p = level.placements().at(placement);
+    add_model(level, placement, p.chunk, model, p.transform);
+}
+
+void CollisionWorld::add_model(const Level& level, std::size_t handle, std::size_t chunk, std::size_t model,
+                               const Mat4& transform, std::optional<std::uint8_t> material) {
+    const Bytes data = level.chunks().at(chunk).chunk.models.at(model).collision;
+    if (data.empty()) return;
+    auto collision = std::make_shared<Collision>(parse_collision(data));
+    if (material && !collision->boxes.empty()) {
+        std::erase_if(collision->tris, [&](const CollisionTri& tri) { return tri.material != *material; });
+        const auto root = collision->boxes.front();
+        collision->boxes = {{root.min, root.max, true, -1, -1, 0, std::uint16_t(collision->tris.size())}};
+    }
+    add_solid(handle, transform, std::move(collision));
+}
+
+void CollisionWorld::add_two_sided_model(const Level& level, std::size_t handle, std::size_t chunk, std::size_t model,
+                                         const Mat4& transform) {
+    const Bytes data = level.chunks().at(chunk).chunk.models.at(model).collision;
+    if (data.empty()) return;
+    auto collision = std::make_shared<Collision>(parse_collision(data));
+    if (collision->boxes.empty()) return;
+    const std::size_t count = collision->tris.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        CollisionTri back = collision->tris[i];
+        std::swap(back.v[1], back.v[2]);
+        back.normal = back.normal * -1.0f;
+        back.plane_d = -back.plane_d;
+        collision->tris.push_back(back);
+    }
+    const auto root = collision->boxes.front();
+    collision->boxes = {{root.min, root.max, true, -1, -1, 0, std::uint16_t(collision->tris.size())}};
+    add_solid(handle, transform, std::move(collision));
+}
+
+void CollisionWorld::add_floor(std::size_t handle, const Mat4& transform, const Vec3& min, const Vec3& max) {
+    const Vec3 a = min;
+    const Vec3 b{max[0], min[1], min[2]};
+    const Vec3 c{max[0], min[1], max[2]};
+    const Vec3 d{min[0], min[1], max[2]};
+    auto collision = std::make_shared<Collision>();
+    collision->boxes.push_back({a, c, true, -1, -1, 0, 2});
+    collision->tris.push_back({{a, d, b}, {0, 1, 0}, -a[1], 0});
+    collision->tris.push_back({{b, d, c}, {0, 1, 0}, -a[1], 0});
+    add_solid(handle, transform, std::move(collision));
+}
+
+void CollisionWorld::move_model(std::size_t handle, const Mat4& transform) {
+    for (Item& item : items_)
+        if (item.placement == handle) { set_transform(item, transform); return; }
+}
+
+void CollisionWorld::set_model_enabled(std::size_t handle, bool enabled) {
+    for (Item& item : items_)
+        if (item.placement == handle) item.enabled = enabled;
+}
+
+Vec3 CollisionWorld::carry_point(std::size_t handle, const Mat4& next, const Vec3& point) const {
+    for (const Item& item : items_)
+        if (item.placement == handle) return transform_point(next, transform_point(item.inverse, point));
+    return point;
 }
 
 CollisionWorld::~CollisionWorld() = default;
@@ -577,7 +656,7 @@ bool finish_hit(const Found& d, unsigned pick, std::uint8_t flags, float& dist) 
 }  // namespace
 
 std::vector<CollisionHit> CollisionWorld::ray_hits(const Vec3& from, const Vec3& to, unsigned pick,
-                                                   unsigned hit) const {
+                                                   unsigned hit, bool use_portals) const {
     ++stats_.rays;
     std::vector<CollisionHit> hits;
     if (pick & pick::kSkipStatics) return hits;
@@ -588,10 +667,13 @@ std::vector<CollisionHit> CollisionWorld::ray_hits(const Vec3& from, const Vec3&
     const Vec3 lo = {std::min(from[0], to[0]), std::min(from[1], to[1]), std::min(from[2], to[2])};
     const Vec3 hi = {std::max(from[0], to[0]), std::max(from[1], to[1]), std::max(from[2], to[2])};
 
+    const auto blocked = rooms_ && use_portals ? rooms_->blocked_geometry(*this, from, to, 0)
+                                               : std::vector<std::size_t>{};
     // Candidates are visited last-registered first (the original pushes each node on the list head).
     for (std::size_t k = items_.size(); k-- > 0;) {
         const Item& item = items_[k];
-        if (!box_box(lo, hi, item.wmin, item.wmax)) continue;
+        if (!item.enabled || !box_box(lo, hi, item.wmin, item.wmax)) continue;
+        if (std::binary_search(blocked.begin(), blocked.end(), item.placement)) continue;
         float t;
         if (!ray_box(from, dir, radius, item.wmin, item.wmax, t)) continue;
 
@@ -648,9 +730,12 @@ CylinderResult CollisionWorld::cylinder(const CylinderQuery& q) const {
     const Vec3 hi = {std::max(q.a[0], q.b[0]) + reach, std::max(q.a[1], q.b[1]) + reach,
                      std::max(q.a[2], q.b[2]) + reach};
 
+    const auto blocked = rooms_ ? rooms_->blocked_geometry(*this, q.b, q.a, q.radius, q.tracked_room)
+                                : std::vector<std::size_t>{};
     for (std::size_t k = items_.size(); k-- > 0;) {
         const Item& item = items_[k];
-        if (!box_box(lo, hi, item.wmin, item.wmax) || item.placement == q.ignore) continue;
+        if (!item.enabled || !box_box(lo, hi, item.wmin, item.wmax) || item.placement == q.ignore) continue;
+        if (std::binary_search(blocked.begin(), blocked.end(), item.placement)) continue;
 
         Local h;
         h.a = transform_point(item.inverse, res.a);
@@ -689,10 +774,10 @@ CylinderResult CollisionWorld::cylinder(const CylinderQuery& q) const {
 }
 
 FeetResult CollisionWorld::feet_on_point(const Vec3& pos, const Vec3& top, const Vec3& up, float stand_height,
-                                         unsigned contact) const {
+                                         unsigned contact, unsigned extra_pick) const {
     FeetResult r;
     const Vec3 to = top + up * -(stand_height + std::bit_cast<float>(0x3F19999Au));
-    const auto hits = ray_hits(pos, to, 0xC, 8);
+    const auto hits = ray_hits(pos, to, 0xC | extra_pick, 8);
     if (!hits.empty()) {
         const CollisionHit& nearest = hits.front();
         r.nearest = nearest;
@@ -729,7 +814,7 @@ PlaceResult CollisionWorld::place_object(const Vec3& pos_in, const PlaceFrame& f
                      std::max(r.pos[2], rear[2]) + 2 * extent};
     for (std::size_t k = items_.size(); k-- > 0;) {
         const Item& item = items_[k];
-        if (!box_box(lo, hi, item.wmin, item.wmax)) continue;
+        if (!item.enabled || !box_box(lo, hi, item.wmin, item.wmax)) continue;
         collect_triangles(*item.coll, item.model, transform_point(item.inverse, r.pos),
                           transform_point(item.inverse, rear), extent, 0xD, 1, soup);
     }
@@ -778,9 +863,10 @@ PlaceResult CollisionWorld::place_object(const Vec3& pos_in, const PlaceFrame& f
     return r;
 }
 
-std::optional<Vec3> CollisionWorld::point_on_floor(const Vec3& pos, float range, const Vec3& dir) const {
+std::optional<Vec3> CollisionWorld::point_on_floor(const Vec3& pos, float range, const Vec3& dir,
+                                                  unsigned extra_pick) const {
     const Vec3 to = pos + dir * range;
-    auto hit = ray(pos, to, 0x70C, 0);
+    auto hit = ray(pos, to, 0x70C | extra_pick, 0);
     if (!hit) return std::nullopt;
     return hit->point;
 }

@@ -23,8 +23,7 @@ constexpr int kNoWeapon = 71;       // Player_WeaponNone
 constexpr int kFists = 1;
 // Player_Init replaces weapon_data[1].model_gfx with the default Bond fist skin before creating the anim object.
 constexpr std::uint32_t kFistsModelGfx = 0x050000B0;
-constexpr int kFidgetDeep = 600;      // +2362 frames for the +204 path (20 s at 30 Hz logic)
-constexpr int kFidgetHold = 600;      // +2366 = 20 s at 30 Hz once a +212 starts
+constexpr int kWeaponIdleSeconds = 20;
 
 bool is_gadget(int id) { return id >= 74 && id < 95; }
 
@@ -174,6 +173,18 @@ bool WeaponSystem::give_armour(int slot, float amount) {
     return true;
 }
 
+bool WeaponSystem::spend_ronin(int slot) {
+    constexpr int ronin = 82;
+    PlayerWeapons* p = state(slot);
+    if (!p || p->dead || p->current != ronin || !has_ammo(*p, ronin)) return false;
+    const auto& def = table_.weapon(ronin);
+    if (!round_to_fire(*p, ronin, 1, 1)) --p->pool[def.ammo_type];
+    set_firing_anim(*p, def);
+    p->bullet_spawned = true;
+    if (!has_ammo(*p, ronin)) best_weapon(*p);
+    return true;
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Players
 
@@ -204,6 +215,9 @@ int WeaponSystem::clip(int slot, int weapon_id) const {
     return state(slot) ? state(slot)->weapon[std::size_t(ammo_index(weapon_id))].clip : 0;
 }
 int WeaponSystem::ammo_pool(int slot, int ammo_type) const { return state(slot) ? state(slot)->pool.at(std::size_t(ammo_type)) : 0; }
+void WeaponSystem::restore_clip(int slot, int weapon_id, int rounds) {
+    if (auto* p = state(slot)) p->weapon[std::size_t(ammo_index(weapon_id))].clip = std::int16_t(rounds);
+}
 bool WeaponSystem::aiming(int slot) const { return state(slot) && state(slot)->aim; }
 float WeaponSystem::zoom(int slot) const { return state(slot) ? state(slot)->zoom : 1.0f; }
 
@@ -285,7 +299,7 @@ void WeaponSystem::best_weapon(PlayerWeapons& p) {   // Player_GetBestWeapon
     }
 }
 
-void WeaponSystem::handle_no_ammo(PlayerWeapons& p) {   // Player_HandleHasNoAmmo (guns and gadgets; the Ronin is not modelled)
+void WeaponSystem::handle_no_ammo(PlayerWeapons& p) {   // Player_HandleHasNoAmmo (guns and gadgets)
     const int w = p.current;
     if (w >= 50 && w < 52) return;
     const WeaponDef& d = table_.weapon(w);
@@ -366,7 +380,11 @@ void WeaponSystem::weapon_select(PlayerWeapons& p) {   // Player_WeaponSelect
             p.anim_state = WeaponAnim::ModeSwitch;
             p.weapon[table_.weapon(p.current).base].upgrade_off = std::int8_t(p.current - table_.weapon(p.current).base);
             const WeaponDef& now = table_.weapon(p.current);
-            play_script(p, now.anim_draw ? now.anim_draw : now.anim_idle, false);   // must terminate: ModeSwitch ends on stop
+            // Player_WeaponSelect (0x1a2cc0): the new mode's own switch script (def+200) at 1.3 speed,
+            // e.g. screwing the PP7's silencer on or off. [The fallbacks are the port's, for a
+            // mode without one: the state ends when the script stops, so it must be one that ends.]
+            if (now.anim_mode_switch) play_script(p, now.anim_mode_switch, false, 1.3f);
+            else play_script(p, now.anim_draw ? now.anim_draw : now.anim_idle, false);
             return;
         }
     }
@@ -429,6 +447,12 @@ void WeaponSystem::update_datum0(PlayerWeapons& p) {   // Player_WeaponFiring da
         } else return;   // the override does not run: leave every part alone
     } else return;
     if (gfx == 0) return;
+    // While the mode's switch script plays (the silencer being screwed on or off), datum 0 carries
+    // nothing (Player_WeaponFiring 0x1a5534 clears it in anim state 8) and the hand works the skin's
+    // own copy of the part, so that copy is left showing. [INFERENCE: where the original hides the
+    // skin's copy the rest of the time was not found, so neither was the exception for this state.]
+    if (p.anim_state == WeaponAnim::ModeSwitch && cur.anim_mode_switch != 0 && p.anim_script == cur.anim_mode_switch)
+        return;
     p.datum0_part = gfx;
     if (show && p.anim_state != WeaponAnim::ModeSwitch) p.datum0_entity = gfx;
 }
@@ -461,6 +485,19 @@ float WeaponSystem::script_frame(const PlayerWeapons& p) const {
     return p.anim && p.anim_script != 0 ? p.anim->frame() : 0.0f;
 }
 
+// AnimProcessScriptCmds (0x1c1ff8): a script's sound command names one effect, and the weapon in
+// the owner's hands (collbody+98) swaps it for the other fire mode's. The PP7 and P2K fire scripts
+// are shared by both modes, so this is what makes the silenced modes sound silenced.
+static int anim_sound_for_weapon(int id, int weapon) {
+    if (id == 1 && (weapon == 7 || weapon == 9)) return 2;        // P2K silenced
+    if (id == 1027 && (weapon == 3 || weapon == 5)) return 2;     // PP7 silenced
+    if (id == 250 && weapon == 20) return 507;
+    if (id == 262 && weapon >= 30 && weapon <= 35) return 644;    // sniper rifle unsilenced
+    if (id == 481 && weapon == 16) return 1538;
+    if (id == 4 && (weapon == 22 || weapon == 23)) return 1540;
+    return id;
+}
+
 // One logic frame of the anim object: FRAME_RATE_MUL script frames; script sound commands (op 1) fire when the
 // script passes their frame (AnimProcessScriptCmds).
 void WeaponSystem::advance_anim(int slot, PlayerWeapons& p, const World& world) {
@@ -483,7 +520,7 @@ void WeaponSystem::advance_anim(int slot, PlayerWeapons& p, const World& world) 
                 const float f = c.words[0];
                 if (f > before && f <= after) {
                     const Player* pl = world.player(slot);
-                    sound(c.words[1], pl ? pl->pos : Vec3{}, false, slot);
+                    sound(anim_sound_for_weapon(int(c.words[1]), p.current), pl ? pl->pos : Vec3{}, false, slot);
                 }
             }
         }
@@ -531,17 +568,18 @@ void WeaponSystem::reset_zoom_for_weapon(PlayerWeapons& p) {
 }
 
 void WeaponSystem::anim_update(int slot, PlayerWeapons& p, World& world, FrameTiming timing) {
-    (void)timing;
     const ActionInput& in = world.input(slot);
     const WeaponDef& cur = table_.weapon(p.current);
     const WeaponDef& prev = table_.weapon(p.previous);
-    const bool fire_held = in.held(kActFire) && !p.fire_blocked;
-    (void)fire_held;
+    const int idle_delay = kWeaponIdleSeconds * timing.FRAME_RATE_INT;
     auto to_idle = [&](std::uint32_t script) {
         if (script) play_script(p, script, true);
         p.anim_state = WeaponAnim::Idle;
     };
-    if (p.anim_state != WeaponAnim::Idle) { p.idle_frames = 0; p.fidget_frames = kFidgetHold; }   // +2362=0, +2366 pinned (decomp state!=0 branch)
+    if (p.anim_state != WeaponAnim::Idle) {
+        p.idle_frames = 0;
+        p.fidget_frames = idle_delay;
+    }
     switch (p.anim_state) {
         case WeaponAnim::Lower:
         case WeaponAnim::LowerAlt: {
@@ -694,21 +732,22 @@ void WeaponSystem::anim_update(int slot, PlayerWeapons& p, World& world, FrameTi
             break;
         case WeaponAnim::Idle:
         default: {
-            // Idle fidget machine (spec 760, Player_SetWeaponAnimObj state 0): +2362 counts Idle frames
-            // (cleared on state/phase change, pinned by PlayerSetting[340]); +2366 spaces +212 repeats.
-            if (world.settings(slot).idle_count_hold) p.idle_frames = 0;   // PlayerSetting[340]: pin +2362
-            else if (p.idle_frames < kFidgetDeep) p.idle_frames++;   // +2362 counts Idle frames
-            // Quiet = no aim and sticks in the deadzone (cursor proxy: the original tests BLData+288/292,
-            // which only move outside the stick deadzone; uncompensated centred sticks read ~0.008 here).
+            // A ready weapon also uses the Idle state while the player moves. Count uninterrupted quiet
+            // time for inspection, using a deadzone that covers the compensated stick's centre bias.
             const auto centred = [&](int a) { return std::fabs(in.actionf(a)) < 0.05f; };
             const bool quiet =
-                !p.aim && centred(kActTurn) && centred(kActStrafe) && centred(kActForward) &&
+                !in.held(kActAim) && !in.held(kActFire) &&
+                centred(kActTurn) && centred(kActStrafe) && centred(kActForward) &&
                 centred(kActLookX) && centred(kActLookY) && centred(kActLookPitch);
+            if (!quiet || world.settings(slot).idle_count_hold) p.idle_frames = 0;
+            else if (p.idle_frames < idle_delay) ++p.idle_frames;
             // Threat blocks +208 and triggers +212 (spec polarity).
             const bool threat = drones_ && drones_->any_visible_threat();
             if (p.fidget_frames > 0) p.fidget_frames--;
-            // +204 first per state-0 frame (count only — fires even aiming, any phase).
-            if (p.idle_frames >= kFidgetDeep && cur.anim_deepidle != 0) {
+            if (p.idle_phase == 1 && !quiet && cur.anim_deepidle != 0 && p.anim_script == cur.anim_deepidle) {
+                to_idle(cur.anim_idle);
+                p.idle_phase = 0;
+            } else if (p.idle_frames >= idle_delay && cur.anim_deepidle != 0) {
                 play_script(p, cur.anim_deepidle, false);
                 if (p.anim_script == cur.anim_deepidle) {
                     p.idle_phase = 1;
@@ -729,7 +768,7 @@ void WeaponSystem::anim_update(int slot, PlayerWeapons& p, World& world, FrameTi
                             if (p.anim_script == cur.anim_misc) {
                                 p.idle_phase = 1;
                                 p.idle_frames = 0;
-                                p.fidget_frames = kFidgetHold;
+                                p.fidget_frames = idle_delay;
                             }
                         }
                     }
@@ -868,8 +907,41 @@ void WeaponSystem::weapon_firing(int slot, PlayerWeapons& p, World& world, Frame
     // handler): 3 frames of flicker per shot (7 for id 51), each drawing 3 shared-stream flicker values.
     if (p.muzzle_frames > 0) --p.muzzle_frames;
     if (p.current == kNoWeapon) return;
+    if (!world.player(slot)->water.surfaced && !d.has(wf1::kFireUnderwater)) held = pressed = false;
 
+    if (d.id == 82 && tuning_.mode == GameMode::SinglePlayer) {
+        if (pressed && p.anim_state == WeaponAnim::Idle && has_ammo(p, d.id)) events_.ronin_deploys.push_back(slot);
+        return;
+    }
+    if ((d.id == 86 || d.id == 87) && tuning_.mode == GameMode::SinglePlayer) {
+        if (held && (p.anim_state == WeaponAnim::Idle || p.anim_state == WeaponAnim::Firing)) {
+            const Player& player = *world.player(slot);
+            const Vec3 from = player.eye();
+            const Vec3 end = from + player.view_direction() * d.range;
+            const auto hit = trace_segment(world, from, end, slot, collect_victims(world));
+            events_.decryptor_uses.push_back({from, hit.world || hit.victim >= 0 ? hit.point : end, d.id});
+        }
+        return;
+    }
+    if (d.base == 84 && tuning_.mode == GameMode::SinglePlayer) {
+        if (pressed && p.anim_state == WeaponAnim::Idle) {
+            const Player& player = *world.player(slot);
+            const Vec3 from = player.eye();
+            const Vec3 end = from + player.view_direction() * d.range;
+            const auto hit = trace_segment(world, from, end, slot, collect_victims(world));
+            events_.photos.push_back({from, hit.world || hit.victim >= 0 ? hit.point : end});
+        }
+        return;
+    }
     const int need = d.rounds_per_shot;
+    // The command detonates the projectile already in flight, including the last round.
+    if (pressed) {
+        if (const Projectile* g = guided_projectile(slot)) {
+            detonate_owned(slot, g->weapon);
+            p.cooldown = 30.0f;
+            return;
+        }
+    }
     auto try_reload = [&](bool edge) {
         if (p.anim_state != WeaponAnim::Idle) return false;
         if (edge && p.aim && d.has(wf1::kScope)) return false;
@@ -890,13 +962,6 @@ void WeaponSystem::weapon_firing(int slot, PlayerWeapons& p, World& world, Frame
     }
 
     if (pressed && gate && p.cooldown <= 0.0f) {
-        // Guided missile in flight (F2 & 0x4, owner in substate 10): the trigger blows it up in the air
-        // (Bullet_handle_object_destruction) instead of firing a new one.
-        if (Projectile* g = find_guided(slot)) {
-            detonate_owned(slot, g->weapon);
-            p.cooldown = 30.0f;
-            return;
-        }
         p.cooldown = 1.0f;
         p.shots_left = d.fire_count[std::size_t(std::min<int>(p.weapon[std::size_t(p.current)].mode_index, 3))];
         p.cycle_start = p.shots_left;
@@ -933,8 +998,10 @@ Vec3 WeaponSystem::aim_direction(int slot, const World& world) const {
     const PlayerWeapons* p = state(slot);
     // Player_GetAimingPoint: while hip-firing with a lock, the shot follows the auto-aim cursor
     // (Check_AutoAim steers BLData+288/+292, lock_yaw/lock_pitch here); aiming or unlocked = body forward.
-    if (!p || p->aim || p->lock_victim < 0) return view_forward(pl->yaw, pl->view_pitch());
-    return view_forward(pl->yaw + p->lock_yaw, pl->view_pitch() + p->lock_pitch);
+    // In zero gravity the view comes from the full body rotation. The scalar yaw
+    // tracks turns about the body's up axis and can differ greatly from the view heading.
+    if (!p || p->aim || p->lock_victim < 0) return pl->view_direction();
+    return view_forward(pl->view_yaw() + p->lock_yaw, pl->view_pitch() + p->lock_pitch);
 }
 
 void WeaponSystem::update_autoaim(int slot, PlayerWeapons& p, World& world) {
@@ -960,12 +1027,13 @@ void WeaponSystem::update_autoaim(int slot, PlayerWeapons& p, World& world) {
     else if (tuning_.difficulty == 3 || tuning_.difficulty == 4) diff_mul = autoaim_.hard;
     if (grapple) diff_mul = 1.0f;
     const Vec3 eye = pl->eye();
-    const float yaw = pl->yaw, pitch = pl->view_pitch();
+    const float yaw = pl->view_yaw(), pitch = pl->view_pitch();
     float best = autoaim_.range;   // Check_AutoAim scans under the range; nearer wins, ties re-tested
     int best_id = -1;
     float best_yaw = 0, best_pitch = 0;
     for (const Victim& v : collect_victims(world)) {
         if (v.id == slot) continue;
+        if (v.target && !v.target->autoaim_target()) continue;
         if (rules_ && rules_->teammates(slot, v.id)) continue;   // MP_areObjectsOnSameTeam
         // Check_AutoAim aims at the torso-bone world pos (AnimGetBoneWorldTrans bone 0x80000002) for live
         // combatants: the capsule centre for registered targets, eye height minus chest drop for players
@@ -1013,7 +1081,7 @@ void WeaponSystem::update_target(int slot, PlayerWeapons& p, World& world) {
     Player* pl = world.player(slot);
     if (!pl || !pl->alive()) return;
     const Vec3 head = pl->eye();
-    const Vec3 fwd = view_forward(pl->yaw, pl->view_pitch());
+    const Vec3 fwd = pl->view_direction();
     const SegmentHit hit = trace_segment(world, head, head + fwd * 50.0f, slot, collect_victims(world));
     if (hit.victim < 0) return;
     // Enemy gate (MP_areObjectsOnSameTeam / hostile flag). The original also consults friendly fire and
@@ -1021,7 +1089,7 @@ void WeaponSystem::update_target(int slot, PlayerWeapons& p, World& world) {
     if (rules_ && rules_->teammates(slot, hit.victim)) return;
     p.target_id = hit.victim;
     p.target_valid = true;
-    p.target_kind = hit.victim < World::kMaxPlayers ? 3 : 2;
+    p.target_kind = hit.target ? 2 : 3;
 }
 
 // Player_WeaponInitBullet
@@ -1031,7 +1099,17 @@ void WeaponSystem::init_bullet(int slot, PlayerWeapons& p, World& world) {
     const Player* pl = world.player(slot);
     if (!pl) return;
     const Vec3 head = pl->eye();
-    const Vec3 fwd = aim_direction(slot, world);
+    if (d.id == 88 && tuning_.mode == GameMode::SinglePlayer) {
+        // PCQWorm_Update reacts to this gadget only. Use its stock two-metre range and clip
+        // the interaction to the nearest wall, moving object, or character.
+        const Vec3 end = head + pl->view_direction() * d.range;
+        const auto hit = trace_segment(world, head, end, slot, collect_victims(world));
+        events_.q_worm_uses.push_back({head, hit.world || hit.victim >= 0 ? hit.point : end});
+        return;
+    }
+    // The watch follows the reticle when cutting small targets and ignores combat auto-aim.
+    const bool cutting_beam = (d.flags2 & wf2::kLaserBeam) != 0;
+    const Vec3 fwd = cutting_beam ? pl->view_direction() : aim_direction(slot, world);
     const float reach = 1000.0f;
     Vec3 origin = head;
     // Launcher midpoint (Player_WeaponInitBullet): haveModel starts as def+220 != 0 and is cleared for base
@@ -1040,9 +1118,10 @@ void WeaponSystem::init_bullet(int slot, PlayerWeapons& p, World& world) {
     const bool launcher = d.model_gfx != 0 && d.has(wf1::kLauncherOrigin) && !(p.aim && d.has(wf1::kScope)) &&
                           d.base != 1 && d.base != 82 && d.base != 84 && d.base != 88 && d.base != 89 &&
                           d.base != 91;
-    if (launcher) {   // midpoint of the head and the gun bone: about half a metre ahead and below the eye
-        const Vec3 left = {std::cos(pl->yaw), 0.0f, -std::sin(pl->yaw)};
-        origin = head + fwd * 0.5f + left * -0.1f + Vec3{0, -0.15f, 0};
+    if (launcher && !cutting_beam) {   // midpoint of the head and the gun bone
+        const auto axes = pl->view_axes();
+        const Vec3 up = pl->matrix_driven() ? axes[1] : Vec3{0, 1, 0};
+        origin = head + fwd * 0.5f - axes[0] * 0.1f - up * 0.15f;
     }
     // Taser gate (ids 74/76): the ray must strike a combatant within range or the shot never spawns: the
     // round is refunded (clamped to the clip) instead of leaking a projectile into the air. Valid shots
@@ -1057,7 +1136,18 @@ void WeaponSystem::init_bullet(int slot, PlayerWeapons& p, World& world) {
     }
     // Player_GetAimingPoint: the crosshair point (world hit, else far along the view axis).
     Vec3 aim = head + fwd * reach;
-    if (auto h = world.collision().ray(head, aim, pick::kIgnoreGhost | pick::kIgnoreMaterial10)) aim = h->point;
+    constexpr unsigned aim_mask = pick::kIgnoreGhost | pick::kIgnoreMaterial10;
+    if (auto h = world.collision().ray(head, aim, aim_mask)) aim = h->point;
+    if (launcher && pl->matrix_driven()) {
+        if (const auto* moving = world.objects().moving_meshes()) {
+            if (auto h = moving->ray(head, aim, pick::kIgnoreGhost)) aim = h->point;
+        }
+    }
+    // Converge the muzzle on small mission targets that are under the reticle.
+    if (mission_targets_) {
+        if (auto h = mission_targets_->ray(head, aim, aim_mask)) aim = h->point;
+    }
+    if (launcher && pl->matrix_driven() && dot(aim - origin, fwd) <= 0.0f) origin = head;
     Shooter s;
     s.id = slot;
     s.origin = origin;
@@ -1065,6 +1155,8 @@ void WeaponSystem::init_bullet(int slot, PlayerWeapons& p, World& world) {
     s.owner_aiming = p.aim;
     s.shots_in_burst = std::max(0, p.cycle_start - p.shots_left);   // fired_in_cycle; spawn clamps by clipSize
     fire(s, d.id);
+    if (!cutting_beam && (d.flags3 & wf3::kGrapple) == 0 && d.base != 1)
+        events_.player_shots.push_back(slot);
     if (d.model_gfx != 0 && d.muzzle_script != 0) p.muzzle_frames = d.id == 51 ? 7 : 3;
     p.rumble = d.rumble;
 }
@@ -1111,6 +1203,14 @@ void WeaponSystem::tick_player(int slot, World& world, FrameTiming timing) {
         else rules_->player_killed(slot, pl.last_hit.attacker, pl.last_hit.weapon);
     }
     if (p.dead) {
+        active_lag_comp_ = {};
+        return;
+    }
+    if (!pl.enabled() || pl.substate == SubState::Creep || pl.vehicle().kind == VehicleKind::Car) {
+        p.aim = p.aim_latched = false;
+        p.zoom = p.zoom_target = pl.zoom = 1.0f;
+        p.muzzle_frames = 0;
+        pl.body_flags &= std::uint16_t(~body::kZoomed);
         active_lag_comp_ = {};
         return;
     }

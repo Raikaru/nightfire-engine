@@ -44,6 +44,7 @@ bool WeaponSpec::has_secondary(SecondaryKind k) const {
         case SecondaryKind::Missiles: return missiles;
         case SecondaryKind::Rockets: return rockets;
         case SecondaryKind::Torpedoes: return torpedoes;
+        case SecondaryKind::RemoteTorpedoes: return remote_torpedoes;
         case SecondaryKind::Cannon: return cannons;
         case SecondaryKind::Mines: return true;  // any car can drop what it picks up (EDropMine)
         case SecondaryKind::None: return false;
@@ -64,7 +65,8 @@ WeaponSet::WeaponSet(const WeaponSpec& spec, float max_health) : spec_(spec), ma
 std::vector<SecondaryKind> WeaponSet::secondaries() const {
     std::vector<SecondaryKind> out;
     for (SecondaryKind k :
-         {SecondaryKind::Missiles, SecondaryKind::Rockets, SecondaryKind::Torpedoes, SecondaryKind::Cannon})
+         {SecondaryKind::Missiles, SecondaryKind::Rockets, SecondaryKind::Torpedoes,
+          SecondaryKind::RemoteTorpedoes, SecondaryKind::Cannon})
         if (spec_.has_secondary(k)) out.push_back(k);
     return out;
 }
@@ -115,7 +117,7 @@ bool WeaponSet::fire_primary(float now, const Vec3& muzzle, const Vec3& forward,
 }
 
 bool WeaponSet::fire_secondary(float now, const Vec3& muzzle, const Vec3& forward, bool from_player,
-                               std::vector<Projectile>& out, std::vector<SoundEvent>& sfx) {
+                               std::vector<Projectile>& out, std::vector<SoundEvent>& sfx, float launch_offset) {
     if (selected_ == SecondaryKind::None || !alive()) return false;
     if (ammo_[index_of(selected_)] <= 0) return false;  // dry fire
     if (now < secondary_cooldown_) return true;
@@ -138,7 +140,7 @@ bool WeaponSet::fire_secondary(float now, const Vec3& muzzle, const Vec3& forwar
                 p.damage = kMissileDamage;
                 p.blast = kMissileBlast;
                 p.life = 6.0f;
-                sfx.push_back({"SFX_UMissileTrans", muzzle, 1.0f});
+                if (i == 0) sfx.push_back({"SFX_UMissileTrans", muzzle, 1.0f});
                 break;
             case SecondaryKind::Rockets:
                 p.vel = dir * kRocketSpeed;
@@ -152,7 +154,14 @@ bool WeaponSet::fire_secondary(float now, const Vec3& muzzle, const Vec3& forwar
                 p.damage = kTorpedoDamage;
                 p.blast = kTorpedoBlast;
                 p.life = 10.0f;
-                sfx.push_back({"SFX_htorpedofire", muzzle, 1.0f});
+                sfx.push_back({from_player ? "SFX_iap_vtorpedoFire" : "SFX_iap_HtorpedoFire", muzzle, 1.0f});
+                break;
+            case SecondaryKind::RemoteTorpedoes:
+                p.vel = dir * 8.0f;
+                p.damage = 35.0f;
+                p.blast = 4.0f;
+                p.life = kRemoteTorpedoLifetime;
+                sfx.push_back({"SFX_iap_vtorpedoFire", muzzle, 1.0f});
                 break;
             case SecondaryKind::Cannon:
                 p.vel = dir * kCannonSpeed;
@@ -164,7 +173,7 @@ bool WeaponSet::fire_secondary(float now, const Vec3& muzzle, const Vec3& forwar
             case SecondaryKind::Mines:
             case SecondaryKind::None: break;
         }
-        p.pos = muzzle + dir * 3.0f;
+        p.pos = muzzle + dir * launch_offset;
         out.push_back(p);
     }
     return true;
@@ -174,7 +183,7 @@ bool WeaponSet::fire_gadget(float now, GadgetKind k, const Vec3& at, const Vec3&
                              std::vector<HazardZone>& zones, std::vector<SoundEvent>& sfx) {
     if (k == GadgetKind::None || !alive()) return false;
     if (gadgets_[index_of(k)] <= 0 && k != GadgetKind::Boost) return false;
-    if (now < gadget_cooldown_) return true;
+    if (!gadget_ready(now)) return true;
     gadget_cooldown_ = now + kGadgetCooldown;
     if (k != GadgetKind::Boost) --gadgets_[index_of(k)];
     HazardZone z;
@@ -232,6 +241,10 @@ void WeaponSet::emp_hit(float seconds) { emp_timer_ = std::max(emp_timer_, secon
 
 bool WeaponSet::apply_damage(float amount, int zone) {
     if (!alive() || shielded()) return false;
+    const float absorbed = std::min(armor_, amount);
+    armor_ -= absorbed;
+    amount -= absorbed;
+    if (amount <= 0.0f) return false;
     DamageZone* z = &body_;
     if (zone >= 1 && zone <= 4) z = &wheels_[std::size_t(zone - 1)];
     z->health -= amount;

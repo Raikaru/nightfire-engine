@@ -36,6 +36,7 @@
 #include "ui/hud_overlay.hpp"
 #include "ui/mp_feed.hpp"
 #include "ui/prompts.hpp"
+#include "render/post_fx.hpp"
 #include "render/level_renderer.hpp"
 #include "render/weather_renderer.hpp"
 
@@ -92,6 +93,8 @@ MpDirect MpSession::from_launch(const MpLaunch& launch) {
     d.bot_characters = chars;
     d.options.time_limit = float(launch.settings.duration);
     d.options.friendly_fire = launch.settings.friendly_fire != 0;
+    d.options.explosive_scenery = launch.settings.explosive_scenery != 0;
+    d.options.mini_vehicles = launch.settings.mini_vehicles;
     d.options.weapon_set = launch.settings.weapon_set;
     return d;
 }
@@ -123,6 +126,7 @@ struct MpSession::Impl {
     SpriteLibrary fx_sprites;
     std::unique_ptr<WeaponEffects> effects;
     std::unique_ptr<LevelRenderer> renderer;
+    std::unique_ptr<PostFx> postfx;   // enhanced lighting (AppConfig::enhanced_lighting), else null
     std::unique_ptr<WeatherRenderer> weather;
     std::unique_ptr<CharacterRenderer> chars;
     std::unique_ptr<WeaponView> weapon_view;
@@ -239,8 +243,22 @@ struct MpSession::Impl {
             overlays.emplace_back();
         }
 
+        gl::set_texture_filtering(user_config.use_texture_filtering());
+        gl::set_texture_mod_dir(user_config.texture_mods ? std::filesystem::path(ctx.gamedir) / "texture-overrides" : std::filesystem::path());
         renderer = std::make_unique<LevelRenderer>(*level);
         renderer->set_level(level_id);
+        if (user_config.use_enhanced_lighting()) postfx = std::make_unique<PostFx>(window.msaa_samples());
+        {
+            std::vector<WorldLight> radiators;
+            for (const MapLight& l : bank->lights())
+                radiators.push_back({l.position, l.radius, {l.color[0], l.color[1], l.color[2]}});
+            renderer->set_radiators(std::move(radiators));
+            // Walls stop muzzle flashes and explosions (see LevelRenderer::light_mask).
+            if (postfx)
+                renderer->set_light_occlusion([this](const Vec3& from, const Vec3& to) {
+                    return world->collision().line_of_sight(from, to, pick::kIgnoreGhost);
+                });
+        }
         weather = std::make_unique<WeatherRenderer>(*level);
         weather->set_level(level_id);
         chars = std::make_unique<CharacterRenderer>(*bank);
@@ -296,7 +314,9 @@ struct MpSession::Impl {
         for (const SoundEvent& e : session->weapons().events().sounds) {
             if (e.exclude == 0 || (e.listener >= 0 && e.listener != 0)) continue;
             audio::PlayOptions o;
+            // A player's own weapon sounds play at his gun (see the same loop in session_sp.cpp).
             if (e.positional) o.position = e.position;
+            else if (const Player* owner = e.listener >= 0 ? world->player(e.listener) : nullptr) o.position = owner->pos;
             audio->play_sfx(std::uint32_t(e.id), o);
         }
         session->weapons().events().sounds.clear();
@@ -311,6 +331,12 @@ struct MpSession::Impl {
         l.position = p.eye();
         l.dir = {std::sin(p.yaw) * c, std::sin(p.view_pitch()), std::cos(p.yaw) * c};
         l.norm = {std::cos(p.yaw), 0.0f, -std::sin(p.yaw)};
+        if (const auto tank = session->mini_tanks().view(0)) {
+            l.position = tank->eye;
+            l.dir = tank->direction;
+            l.norm = normalised(cross(Vec3{0, 1, 0}, l.dir));
+            l.up = cross(l.dir, l.norm);
+        }
         audio->set_listener(l);
         music->update();
         audio->update();
@@ -493,6 +519,12 @@ struct MpSession::Impl {
         const int humans = session->humans();
         int width = 0, height = 0;
         window.begin_frame(width, height);
+        renderer->set_hidden_placements(session->scenery_hides());
+        std::vector<LevelRenderer::ObjectDraw> scenery_draws;
+        for (const Placement& wreck : session->scenery_wrecks())
+            scenery_draws.push_back({wreck.chunk, wreck.model, wreck.transform});
+        for (const Placement& car : session->cable_cars())
+            scenery_draws.push_back({car.chunk, car.model, car.transform});
         glDisable(GL_SCISSOR_TEST);
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -510,6 +542,7 @@ struct MpSession::Impl {
             if (!view_player) continue;
             const Player& p = *view_player;
             Camera cam = camera_for_eye_yaw_pitch(p.eye(), p.yaw, p.view_pitch());
+            const auto tank_view = session->mini_tanks().view(i);
             float zoom = session->weapons().zoom(i);
             if (network && i >= int(network->slot()) &&
                 i < int(network->slot() + network->local_players())) {
@@ -518,26 +551,76 @@ struct MpSession::Impl {
                     zoom = previous_viewmodels[local].zoom + (zoom - previous_viewmodels[local].zoom) * interpolation;
             }
             cam.fovy = kViewFovY / std::max(1.0f, zoom);
+            if (tank_view) {
+                const Vec3& dir = tank_view->direction;
+                cam = {tank_view->eye, std::atan2(-dir[0], -dir[2]), std::asin(std::clamp(dir[1], -1.0f, 1.0f)), kViewFovY};
+            }
+            renderer->options.hdr = bool(postfx);
+            renderer->options.surface_detail = postfx && user_config.surface_detail;
+            renderer->set_lights(postfx && user_config.dynamic_lights ? effects->world_lights() : std::vector<WorldLight>{});
+            if (postfx) {  // one pass per view: its HUD below goes straight to the back buffer
+                postfx->settings.ambient_occlusion = user_config.ambient_occlusion;
+                postfx->settings.fxaa = user_config.fxaa;
+                gl::set_alpha_to_coverage(window.msaa_samples() > 0);
+                gl::set_enhanced_pass(true);
+                postfx->begin(width, height);
+            }
             glViewport(r.x, gl_y, r.w, r.h);
             glScissor(r.x, gl_y, r.w, r.h);
             const auto clear = renderer->clear_color();
             glClearColor(clear[0], clear[1], clear[2], 1);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
             renderer->draw(cam, r.aspect(), false);
-            if (weather && weather->active()) weather->draw(cam, renderer->view_projection(cam, r.aspect()));
+            if (!scenery_draws.empty()) renderer->draw_objects(cam, r.aspect(), scenery_draws);
+            std::vector<LevelRenderer::ObjectDraw> tank_draws;
+            for (const Placement& tank : session->mini_tanks().draw_placements(i))
+                tank_draws.push_back({tank.chunk, tank.model, tank.transform});
+            if (!tank_draws.empty()) renderer->draw_objects(cam, r.aspect(), tank_draws);
+            const Mat4 world_projection = renderer->view_projection(cam, r.aspect());
+            // World only: low-poly characters facet under depth-derived AO, so they are drawn after it.
+            if (postfx) {
+                // Characters are drawn after the AO pass; two spheres each (feet, torso) shade the ground under them.
+                std::vector<std::array<float, 4>> occluders;
+                const Mat4 view = cam.view();
+                const auto stand_in = [&](const Vec3& feet) {
+                    if (length(feet - cam.eye) > 40.0f || occluders.size() + 2 > PostFx::kMaxOccluders) return;
+                    for (const auto& [height, radius] : {std::pair{0.24f, 0.30f}, std::pair{0.95f, 0.46f}}) {
+                        const Vec3 p = transform_point(view, feet + Vec3{0, height, 0});
+                        occluders.push_back({p[0], p[1], p[2], radius});
+                    }
+                };
+                if (drone_renderer && bot_match)
+                    for (const auto& dp : bot_match->drones().drones()) {
+                        if (!dp->character || dp->hidden) continue;
+                        const auto pose = drone_renderer->interpolated_pose(*dp, interpolation);
+                        stand_in(pose.origin - Vec3{0, dp->stand_height, 0});
+                    }
+                for (int j = 0; j < int(session->arena().settings().slot_count); ++j) {
+                    if (j == i || !network_body_visible[std::size_t(j)] || !bodies[std::size_t(j)]) continue;
+                    const Player* remote = world->player(j);
+                    if (remote && remote->alive()) stand_in(remote->pos - Vec3{0, 1.03f, 0});
+                }
+                postfx->ambient_occlusion({r.x, gl_y, r.w, r.h}, cam.fovy, renderer->near_plane(), renderer->far_plane(),
+                                          occluders);
+            }
+            if (weather && weather->active()) weather->draw(cam, world_projection);
             // Bots, remote players, then effects and the viewer's own gun.
             if (drone_renderer && bot_match)
-                drone_renderer->draw(cam, r.aspect(), bot_match->drones(), interpolation);
+                drone_renderer->draw(cam, world_projection, bot_match->drones(), interpolation);
             for (int j = 0; j < int(session->arena().settings().slot_count); ++j) {
                 if (j == i || !network_body_visible[std::size_t(j)] || !bodies[std::size_t(j)]) continue;
                 const Player* remote = world->player(j);
                 if (!remote || !remote->alive()) continue;
                 const Player& q = *remote;
                 const auto& anim = bodies[std::size_t(j)]->character();
-                chars->draw(cam, r.aspect(), anim.skin(), anim.palette(), player_model_matrix(q), 0, anim.facial(), {});
+                const Vec3 right = cam.right();
+                chars->draw_projected(world_projection, right, cross(right, cam.forward()), anim.skin(),
+                                      anim.palette(), player_model_matrix(q), 0, anim.facial());
             }
             effects->draw(cam, r.aspect(), *chars,
                           network ? network_projectiles : session->weapons().projectiles(), interpolation);
+            renderer->draw_objects(cam, r.aspect(), effects->projectile_draws(
+                network ? network_projectiles : session->weapons().projectiles(), interpolation));
             renderer->draw_objects(cam, r.aspect(), effects->take_blast_draws(interpolation));
             glClear(GL_DEPTH_BUFFER_BIT);
             ViewModel vm = session->weapons().viewmodel(i);
@@ -552,13 +635,16 @@ struct MpSession::Impl {
                 vm.muzzle_flash = previous.muzzle_flash +
                                   (vm.muzzle_flash - previous.muzzle_flash) * interpolation;
             }
-            if (vm.visible && vm.skin && vm.anim) {
+            if (!tank_view && vm.visible && vm.skin && vm.anim) {
                 const WeaponDef& def = session->weapons().table().weapon(vm.weapon);
                 const Vec3 muzzle =
                     weapon_view->draw(cam, r.aspect(), vm, def, effects->lighting_at(cam.eye, 2.0f),
                                       &world->collision());
                 if (vm.muzzle_flash > 0.0f && muzzle != Vec3{0, 0, 0}) effects->muzzle_flash(muzzle, def, i);
             }
+            gl::set_alpha_to_coverage(false);
+            gl::set_enhanced_pass(false);
+            if (postfx) postfx->end({r.x, gl_y, r.w, r.h});
             glEnable(GL_DEPTH_TEST);
             glDisable(GL_BLEND);
             // Draw the source-coordinate HUD on a full-window canvas, then clip it to this player's view.
@@ -568,6 +654,12 @@ struct MpSession::Impl {
             // Local play has a HUD per human slot; a network client one per local player (its views are the
             // consecutive global slots from network->slot()).
             const std::size_t h = network ? std::size_t(view) : std::size_t(i);
+            if (huds[h]->enabled(HudPane::RcCar) != bool(tank_view)) huds[h]->enable(HudPane::RcCar, bool(tank_view));
+            if (tank_view) {
+                hs.player_state = int(SubState::Car);
+                hs.cam_mode = std::uint8_t(p.cam_mode());
+                hs.vehicle_counts = {tank_view->rockets, tank_view->heat};
+            }
             for (const PendingMessage& pm : pending_messages) {
                 if (pm.message.slot != -1 && pm.message.slot != i) continue;
                 huds[h]->add_message(HudMessage{static_cast<HudMsgType>(int(pm.message.type)), 0xFFFFFFFF,
@@ -710,6 +802,12 @@ struct MpSession::Impl {
         if (debrief) {
             background.emplace(ctx.gamedir);
             background->advance();
+        } else {
+            draw_views();
+            int w, h;
+            window.begin_frame(w, h);
+            const GameView view = game_view(config, w, h);
+            ui.capture_backdrop(view.x, h - view.y - view.h, view.w, view.h);
         }
         PadHistory hist;
         bool wait_release = true;
@@ -733,6 +831,7 @@ struct MpSession::Impl {
             window.begin_frame(w, h);
             ui.begin(w, h);
             if (background) background->draw(ui);
+            else ui.draw_backdrop();
             ui::select_prompts(pauser, InputContext::Menu);
             menu.draw(ui, text);
             ui.end();
@@ -768,6 +867,7 @@ MpResult MpSession::run_interactive() {
     const bool claimed = std::any_of(s.direct.devices.begin(), s.direct.devices.end(),
                                      [](const SlotDevice& d) { return !d.empty(); });
     s.pads = claimed ? open_local_pads(s.direct.devices, s.session->humans()) : open_local_pads(s.session->humans());
+    for (auto& pad : s.pads) pad.set_mouse_sensitivity(s.config.mouse_look_sensitivity);
     assign_prompt_devices(s.pads);
     for (std::size_t i = 0; i < s.pads.size(); ++i) {
         const SlotDevice d = s.pads[i].device();
@@ -817,7 +917,8 @@ MpResult MpSession::run_interactive() {
         last = now;
         while (accumulator >= kStep) {
             PadInputs pads{};
-            for (int i = 0; i < s.session->humans(); ++i) pads[std::size_t(i)] = s.pads[std::size_t(i)].sample();
+            for (int i = 0; i < s.session->humans(); ++i)
+                pads[std::size_t(i)] = s.pads[std::size_t(i)].sample(s.world->settings(i).invert_look);
             int pauser = -1;   // the first local player whose start button is down opens their pause menu
             for (int i = 0; i < s.session->humans() && pauser < 0; ++i)
                 if (pads[std::size_t(i)].buttons & kPadStart) pauser = i;
@@ -838,6 +939,7 @@ MpResult MpSession::run_interactive() {
             if (has_audio) s.audio_frame();
             s.effects->consume(s.session->weapons().events());
             s.effects->tick(timing.mul(), s.session->weapons().projectiles());
+            if (s.bot_match) s.effects->track_drone_shots(s.bot_match->drones());
             s.session->weapons().events().clear();
             accumulator -= kStep;
             ++ticks;
@@ -874,6 +976,7 @@ MpResult MpSession::run_network_interactive(NetworkSession& network, long frames
     Impl& s = *impl_;
     s.network = &network;
     s.pads = open_local_pads(nf::net::kMaxLocalPlayers);
+    for (auto& pad : s.pads) pad.set_mouse_sensitivity(s.config.mouse_look_sensitivity);
     assign_prompt_devices(s.pads);
     int gamepad_count = 0;
     if (SDL_JoystickID* ids = SDL_GetGamepads(&gamepad_count)) {
@@ -961,7 +1064,7 @@ MpResult MpSession::run_network_interactive(NetworkSession& network, long frames
     };
     auto input_for_frame = [&](long frame, std::size_t local) {
         if (use_script) return local == 0 ? scripted_pad(frame) : PadState{};
-        return local < s.pads.size() ? s.pads[local].sample() : PadState{};
+        return local < s.pads.size() ? s.pads[local].sample(local == 0 && s.config.invert_y) : PadState{};
     };
     std::uint8_t viewer = 0;
     const double kStep = s.timing.rec();
@@ -1343,6 +1446,7 @@ MpResult MpSession::run_network_interactive(NetworkSession& network, long frames
             if (has_audio) s.audio_frame();
             s.effects->consume(s.session->weapons().events());
             s.effects->tick(s.timing.mul(), s.session->weapons().projectiles());
+            if (s.bot_match) s.effects->track_drone_shots(s.bot_match->drones());
             s.session->weapons().events().clear();
             accumulator -= kStep;
             ++input_frames;

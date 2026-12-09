@@ -630,6 +630,8 @@ CharacterBank::CharacterBank(std::vector<std::uint8_t> world_bin, std::vector<st
         } else if (e.type == EntryType::Skeleton) {
             Skeleton s = parse_skeleton(e.data);
             skeletons_.emplace(s.id, std::move(s));
+        } else if (e.type == EntryType::Script) {
+            cutscenes_.try_emplace(e.hash, e.data);
         }
     }
     for (const auto& e : entries) {
@@ -677,6 +679,9 @@ CharacterBank::CharacterBank(std::vector<std::uint8_t> world_bin, std::vector<st
             if (z.ambient == std::array<std::uint8_t, 3>{0, 0, 0}) z.ambient = {60, 60, 60};   // parseentity_fixup_entity default
             z.ambient_off = {byte(6), byte(7), byte(8)};
             z.channel = st.object_class() == 0xC047 ? std::uint8_t(st.param(5) & 31) : 0;
+            z.enclosed = st.param(3) != 0;
+            z.water = st.object_class() == 0xC023;
+            z.reverb = z.water ? std::int16_t(0) : std::int16_t(st.param(9) & 0xffff);
             z.chunk = c;
             z.instance = s;
             zones_.push_back(z);
@@ -746,11 +751,25 @@ const SkinDef* CharacterBank::find_skin(std::string_view key) const {
 }
 
 bool model_envmapped(const Model& model) {
+    // DrawThisBox (0x1230d8) hands FillMatrixChainRot (0x122310) the box it is drawing, and that box's
+    // flag (+0x34 bit 0) is the one tested: the flag belongs to each drawn (leaf) box, not to the
+    // model. A one-box model such as a suppressor is its own leaf. The covert sniper rifle's body
+    // has the bit on its root box only, with three plain leaves under it, and is not environment
+    // mapped. [The mesh carries one flag here, so a model counts only when every leaf has the bit;
+    // none was seen with some leaves set and others not.]
     if (model.gfx.size() <= 0x20) return false;
     const auto info = load<std::uint32_t>(model.gfx, 4);
-    const std::size_t box = load<std::uint32_t>(model.gfx, info + 4);
-    if (box + 0x38 > model.gfx.size()) return false;
-    return (load<std::uint32_t>(model.gfx, box + 0x34) & 1) != 0;
+    const std::size_t count = load<std::uint32_t>(model.gfx, info);
+    const std::size_t boxes = load<std::uint32_t>(model.gfx, info + 4);
+    bool any = false;
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::size_t box = boxes + i * 0x38;
+        if (box + 0x38 > model.gfx.size()) return false;
+        if (load<std::int32_t>(model.gfx, box + 0x18) != -1) continue;  // not a leaf: nothing is drawn for it
+        if ((load<std::uint32_t>(model.gfx, box + 0x34) & 1) == 0) return false;
+        any = true;
+    }
+    return any;
 }
 
 const SkinnedMesh& CharacterBank::skinned_mesh(ModelRef r) {
@@ -763,7 +782,6 @@ const SkinnedMesh& CharacterBank::skinned_mesh(ModelRef r) {
             if (blocks[i].data.data() == model(r).gfx.data() && blocks[i - 1].id == std::uint8_t(BlockId::MorphData))
                 morph = blocks[i - 1].data;
         slot = std::make_unique<SkinnedMesh>(decode_skinned_gfx(model(r).gfx, morph));
-        slot->envmap = model_envmapped(model(r));
     }
     return *slot;
 }
@@ -827,13 +845,11 @@ const AnimSeq* layer_sequence(const CharacterBank& bank, const AnimScript* scrip
     if (!script) return seq;
     const AnimSeq* found = nullptr;
     for (const auto& c : script->cmds) {
-        if (c.op != 0) continue;
+        if (c.op != kScriptSequence || !(frame >= float(c.words[0]) && frame <= float(c.words[1]))) continue;
         const AnimSeq* s = bank.sequence(0x04000000u | c.words[2]);
         if (!s || s->facial() != facial || (!facial && !seq_fits_rig(bank, s->skeleton, skeleton))) continue;
-        if (frame >= float(c.words[0]) && frame <= float(c.words[1])) {
-            found = s;
-            seq_frame = frame - float(c.words[0]) + 1;
-        }
+        found = s;
+        seq_frame = frame - float(c.words[0]) + 1;
     }
     return found ? found : seq;
 }
@@ -876,6 +892,12 @@ bool CharacterInstance::play(std::uint32_t clip, bool loop, float speed) {
     l.id = next_id_++;
     layers_.push_back(l);
     dirty_ = true;
+    return true;
+}
+
+bool CharacterInstance::play_cutscene(std::uint32_t clip) {
+    if (!play(clip, false)) return false;
+    layers_.back().cutscene = true;
     return true;
 }
 
@@ -1452,6 +1474,17 @@ const Palette& CharacterInstance::palette() const {
         if (v > 0.01f) facial_[11] = v;
         if (1.0f - v > 0.01f) facial_[12] = 1.0f - v;
     }
+    // Cutscene scripts start facial and skeletal sequences on the same clock.
+    // AnimFacialBlend takes the complete authored expression while the scene camera is active.
+    if (!active.empty() && active.back()->cutscene && !facial_.empty()) {
+        const Layer& l = *active.back();
+        float seq_frame;
+        if (const AnimSeq* seq = layer_sequence(bank_, l.script, nullptr, l.frame, true, skin_.skeleton, seq_frame)) {
+            const Pose p = sample_seq(*seq, skeleton_, &skin_, int(seq_frame));
+            std::fill(facial_.begin(), facial_.end(), 0.0f);
+            std::copy_n(p.facial.begin(), std::min(p.facial.size(), facial_.size()), facial_.begin());
+        }
+    }
     dirty_ = false;
     return palette_;
 }
@@ -1472,6 +1505,35 @@ std::uint32_t CharacterInstance::datum_entity(std::int32_t id) const {
     return it == datum_slots_.end() ? 0 : it->second.entity;
 }
 
+void CharacterBank::add_shared_skin(Bytes source, std::uint32_t skin_hash, std::uint32_t model_chunk) {
+    if (skin(skin_hash)) return;
+    const auto entries = parse_bin_archive(source);
+    const auto find = [&](std::uint32_t hash) {
+        return std::find_if(entries.begin(), entries.end(), [hash](const BinEntry& entry) { return entry.hash == hash; });
+    };
+    const auto skin_entry = find(skin_hash), mesh_entry = find(model_chunk);
+    if (skin_entry == entries.end() || mesh_entry == entries.end() ||
+        skin_entry->type != EntryType::Anim3 || !is_map_chunk_file(mesh_entry->type)) return;
+    const auto* sk = skeleton(load<std::uint8_t>(skin_entry->data, 20));
+    if (!sk) return;
+    SkinDef skin_def = parse_skin(skin_entry->data, *sk);
+    if (skin_def.hash != skin_hash) return;
+
+    if (std::none_of(chunks_.begin(), chunks_.end(), [model_chunk](const ChunkFile& file) {
+            return file.entry.hash == model_chunk;
+        })) {
+        shared_meshes_.emplace_back(mesh_entry->data.begin(), mesh_entry->data.end());
+        BinEntry owned_mesh = *mesh_entry;
+        owned_mesh.data = Bytes(shared_meshes_.back());
+        const std::size_t index = chunks_.size();
+        chunks_.push_back({owned_mesh, parse_map_chunk(owned_mesh.data)});
+        const auto& models = chunks_.back().chunk.models;
+        for (std::size_t m = 0; m < models.size(); ++m)
+            if (models[m].hash != -1) by_hash_.try_emplace(std::uint32_t(models[m].hash), ModelRef{index, m});
+    }
+    skins_.try_emplace(skin_hash, std::move(skin_def));
+}
+
 std::unique_ptr<CharacterBank> open_character_bank(GameFiles& files, const std::string& world_bin) {
     const GameFile* world = files.find(world_bin);
     if (!world) throw FormatError("no such level .bin: " + world_bin);
@@ -1480,7 +1542,20 @@ std::unique_ptr<CharacterBank> open_character_bank(GameFiles& files, const std::
     if (world_bin.size() > 4)
         for (const char* family : {"07F0", "0780", "0790", "07A0"})
             if (const GameFile* f = files.find(family + world_bin.substr(4))) anims.push_back(files.read(*f));
-    return std::make_unique<CharacterBank>(files.read(*world), std::move(anims));
+    auto bank = std::make_unique<CharacterBank>(files.read(*world), std::move(anims));
+    // These maps reference uniforms stored in the next map's bank. Import only
+    // those skins and meshes to preserve the existing level chunk indices.
+    if (world_bin == "0700000c.bin" && !bank->skin(0x05000090)) {
+        if (const auto* next = files.find("0700000d.bin"))
+            bank->add_shared_skin(files.read(*next), 0x05000090, 0x010001c3);
+    } else if (world_bin == "07000014.bin" && (!bank->skin(0x05000090) || !bank->skin(0x050000b1))) {
+        if (const auto* next = files.find("07000015.bin")) {
+            const auto source = files.read(*next);
+            bank->add_shared_skin(source, 0x05000090, 0x010001c3);
+            bank->add_shared_skin(source, 0x050000b1, 0x010001fe);
+        }
+    }
+    return bank;
 }
 
 }  // namespace nf

@@ -49,6 +49,7 @@ struct ImpactEvent {
     int weapon;
     bool on_body;              // hit a player / target (blood) instead of the world
     int shooter;
+    std::size_t placement = SIZE_MAX;   // static or moving surface hit by the trace
 };
 struct ExplosionEvent {
     Vec3 position;
@@ -61,7 +62,26 @@ struct WeaponEvents {
     std::vector<SoundEvent> sounds;
     std::vector<ImpactEvent> impacts;
     std::vector<ExplosionEvent> explosions;
-    void clear() { sounds.clear(), impacts.clear(), explosions.clear(); }
+    std::vector<int> player_shots;
+    struct Beam { Vec3 from, to; bool mounted = false; };
+    std::vector<Beam> beams;
+    std::vector<Beam> photos;
+    struct QWormUse { Vec3 from, to; };
+    std::vector<QWormUse> q_worm_uses;
+    struct DecryptorUse { Vec3 from, to; int weapon; };
+    std::vector<DecryptorUse> decryptor_uses;
+    std::vector<int> ronin_deploys;
+    void clear() {
+        sounds.clear();
+        impacts.clear();
+        explosions.clear();
+        player_shots.clear();
+        beams.clear();
+        photos.clear();
+        q_worm_uses.clear();
+        decryptor_uses.clear();
+        ronin_deploys.clear();
+    }
 };
 
 // Per-player weapon state (BLData weapon fields + obj220 weapon bytes + the weapon anim object).
@@ -139,6 +159,7 @@ public:
     ~WeaponSystem() override;
 
     const WeaponTable& table() const { return table_; }
+    const Projectile* guided_projectile(int owner) const;
     DamageTuning& tuning() { return tuning_; }
     AutoaimTuning& autoaim() { return autoaim_; }
     void set_autoaim(AutoaimTuning t) { autoaim_ = t; }   // from TuningVars.txt (GLOBAL + level section)
@@ -148,6 +169,13 @@ public:
     void set_bank(CharacterBank* bank) { bank_ = bank; }
     void set_drone_system(const drone::DroneSystem* drones) { drones_ = drones; }   // threat gate for idle fidgets; null = none
     void set_match_rules(MatchRules* rules) { rules_ = rules; }
+    void set_mission_targets(const CollisionWorld* targets) { mission_targets_ = targets; }
+    using SceneryHit = std::function<void(std::size_t placement, float damage, std::uint16_t weapon_class, int attacker)>;
+    using SceneryBlast = std::function<void(const Vec3& position, float radius, float damage, int attacker)>;
+    void set_scenery_callbacks(SceneryHit hit, SceneryBlast blast) {
+        scenery_hit_ = std::move(hit);
+        scenery_blast_ = std::move(blast);
+    }
     // The world the shooters live in; tick() attaches it too, call this earlier when fire()/spawn_player() run before the first tick.
     void attach(World& world) { world_ = &world; }
     // Multiplayer view RNG runs after bot systems, matching Player_LaserPointer's source frame order.
@@ -166,6 +194,7 @@ public:
         bool owner_aiming = false;
         int shots_in_burst = 0;
         float damage_scale = 1.0f;   // multiplies the direct and blast damage of this shot (Drone_ModBulletDamage)
+        int ignored_target = -1;
     };
     struct LagCompVolume {
         int id = -1;
@@ -179,7 +208,8 @@ public:
     };
     using LagCompProvider = std::function<LagCompVolumes(int shooter)>;
     void set_lag_comp_provider(LagCompProvider provider) { lag_comp_provider_ = std::move(provider); }
-    void fire(const Shooter& shooter, int weapon_id);
+    void fire(const Shooter& shooter, int weapon_id, int sound_override = 0);
+    void fire_mounted_laser(const World& world, int slot, const Vec3& muzzle, const Vec3& target);
     // Explode_Create at `position` with the weapon's radius and damage.
     void explode(const Vec3& position, int weapon_id, int attacker);
     // Same, with an explicit def (map mines author their own radius/damage per placement).
@@ -198,6 +228,7 @@ public:
     bool give_weapon(int slot, int weapon_id, int rounds);   // Player_EquipWeapon; false if refused (model missing)
     bool give_ammo(int slot, int weapon_id, int rounds);     // Player_EquipAmmo; false when the pool is full
     bool give_armour(int slot, float amount);                // false when armour >= 50
+    bool spend_ronin(int slot);                             // after the mission finds valid ground
     // Damage from scripts / the environment (Player_Hurt).
     void hurt_player(int slot, float damage, DamageType type, int attacker = -1);
 
@@ -208,6 +239,7 @@ public:
     bool owns(int slot, int weapon_id) const;
     int clip(int slot, int weapon_id) const;               // Player_AmmoInGun
     int ammo_pool(int slot, int ammo_type) const;
+    void restore_clip(int slot, int weapon_id, int rounds);
     bool aiming(int slot) const;
     float zoom(int slot) const;                            // current zoom factor (BLData+2256)
     // Fills the weapon/aiming/ammo fields of the HUD state for the UI slice (HUD_UpdateAmmoPane,
@@ -255,7 +287,10 @@ private:
         Vec3 point{}, normal{};
         int surface = 0;
         int victim = -1;        // Victim::id
+        DamageTarget* target = nullptr;
         int part = bodypart::kNone;
+        std::size_t scenery = SIZE_MAX;
+        std::size_t placement = SIZE_MAX;
     };
 
     void ensure_player(int slot, World& world);
@@ -296,13 +331,12 @@ private:
     void spawn_projectile(const Shooter& shooter, const WeaponDef& def);
     void step_projectiles(World& world, FrameTiming timing);
     bool step_projectile(Projectile& b, World& world, FrameTiming timing, const std::vector<Victim>& victims);
-    Projectile* find_guided(int owner);              // live guided (F2 & 0x4) projectile of `owner`, if any
     void detonate_owned(int owner, int weapon_id);  // explode every live projectile of the pair (detonators)
     void update_owner_locks(World& world);           // guided / weapon-lock projectiles freeze their owner
     SegmentHit trace_segment(const World& world, const Vec3& from, const Vec3& to, int owner,
-                             const std::vector<Victim>& victims, bool solid_water = false) const;
+                             const std::vector<Victim>& victims, bool solid_water = false, int ignored_target = -1) const;
     void bullet_hit(Projectile& b, const SegmentHit& hit, const WeaponDef& def, const Vec3& dir);
-    void hurt_victim(int victim_id, const HitInfo& hit);
+    void hurt_victim(int victim_id, DamageTarget* target, const HitInfo& hit);
     void damage_player(int slot, const HitInfo& hit);
     void stun_blast(const Vec3& pos, const WeaponDef& def, int attacker, FrameTiming timing);
 
@@ -312,11 +346,14 @@ private:
     CharacterBank* bank_ = nullptr;
     const drone::DroneSystem* drones_ = nullptr;   // threat gate for idle fidgets (Bots-2 any_visible_threat)
     MatchRules* rules_ = nullptr;
+    const CollisionWorld* mission_targets_ = nullptr;  // shot-only geometry owned by the mission
     LagCompProvider lag_comp_provider_;
     LagCompVolumes active_lag_comp_{};
     std::array<std::unique_ptr<PlayerWeapons>, World::kMaxPlayers> players_;
     std::array<SpawnLoadout, World::kMaxPlayers> loadouts_{};
     std::vector<DamageTarget*> targets_;
+    SceneryHit scenery_hit_;
+    SceneryBlast scenery_blast_;
     std::vector<int> target_ids_;
     int next_target_id_ = World::kMaxPlayers;
     std::vector<Projectile> projectiles_;

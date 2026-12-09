@@ -146,6 +146,7 @@ bool set_anim(Drone& d, int id, int blend) {
     a.loop = (in.flags & 1) != 0;
     a.applied = true;
     a.clip_running = false;
+    a.clip_end_event = false;
     if (a.script != 0 && d.character) {
         const bool ok = d.character->blend_to(a.script, float(blend), a.loop);
         a.clip_running = ok && !a.loop;
@@ -234,11 +235,19 @@ void anim_update(Drone& d) {
     if (!data) return;
     Drone::Anim& a = d.anim;
     d.mv.root_motion = {};
+    if (!d.is_bot() && !d.alive() && !d.mv.disabled && (d.smi.cur == kStateDead || d.smi.cur == kStateFade)) return;
 
     // DroneAnim_CheckForAnimComplete / SetEndAnim: a non-looping clip finished -> chained anim, or complete.
-    if (a.clip_running && d.character && d.character->finished()) {
+    if (a.clip_running && d.character && (a.clip_end_event || d.character->finished())) {
         a.clip_running = false;
-        if (a.next_anim != 0) {
+        a.clip_end_event = false;
+        if (!d.is_bot() && a.end_state == kStateDead) {
+            // Hold the final death pose when its completion state is a corpse.
+            a.next_anim = 0;
+            a.req_state = 0;
+            call_complete(d);
+            return;
+        } else if (a.next_anim != 0) {
             set_anim(d, a.next_anim, 8);
         } else {
             call_complete(d);
@@ -249,10 +258,26 @@ void anim_update(Drone& d) {
     }
 
     // DroneAnim_CanSetAnimCall + GetDAnimForCall + SetAnimCall: turn the pending request into a clip.
-    if (a.req_state != 0) {
+    // Let an in-progress campaign posture transition reach its next clip before another
+    // idle/aim/locomotion request can replace it. Reactions like impacts and death can interrupt.
+    const bool changing_posture = !d.is_bot() && a.cur_type == 5 && a.clip_running;
+    if (a.req_state != 0 && !(changing_posture && a.req_state <= kWalkLimp)) {
         int blend = a.req_blend, flag = 0;
-        std::uint16_t id = data->anim_for(a.cur_state, a.req_state, a.req_variant, &blend, &flag);
-        if (id == 0xffff || id == 0) {
+        // The adjacent rope states share transition entries pointing at the old pose.
+        // Movement already switches between the two directly, so use each state's loop.
+        const bool rope_pose = a.req_state == kAbseilHang || a.req_state == kAbseilSlide;
+        std::uint16_t id = rope_pose ? data->state(a.req_state).default_anim
+                                     : data->anim_for(a.cur_state, a.req_state, a.req_variant, &blend, &flag);
+        const auto can_play = [&](std::uint16_t anim) {
+            return anim != 0xffff && anim != 0 && data->script(anim, d.sub_class) != 0;
+        };
+        if (a.req_state == kStunDart1 || a.req_state == kStunDart2) {
+            // The default states hold the fallen loop. Enter through the
+            // authored collapse, which chains to that loop after the fall.
+            const auto collapse = std::uint16_t(a.req_state == kStunDart1 ? 240 : 241);
+            if (can_play(collapse)) id = collapse;
+        }
+        if (!can_play(id)) {
             // GetDAnimForCall fallback: no transition record from the current anim (always the case on a
             // cold start from kUndefined) -> the requested state's default clip. Without this no drone anim
             // ever starts and locomotion (anim root motion) never engages.
@@ -266,11 +291,18 @@ void anim_update(Drone& d) {
         const int state = a.req_state;
         const int end_state = a.req_end_state, end_msg = a.req_end_msg;
         a.req_state = 0;
-        if (id != 0xffff && id != 0) {
+        if (can_play(id)) {
             a.end_state = end_state;
             a.end_msg = end_msg;
-            set_anim(d, id, blend > 0 ? blend : 8);
+            // A repeated aim request may select the draw clip that is already finishing.
+            // Let it reach its authored next clip instead of restarting the draw every tick.
+            if (id != a.cur_anim || !a.clip_running) set_anim(d, id, blend > 0 ? blend : 8);
             if (a.cur_state == 0) a.cur_state = state;
+        } else {
+            // A missing transition clip must release the caller's completion path.
+            a.end_state = end_state;
+            a.end_msg = end_msg;
+            call_complete(d);
         }
     }
 
@@ -286,6 +318,16 @@ void anim_update(Drone& d) {
         return;
     }
     d.character->tick(d.sys->timing().FRAME_RATE_MUL);
+    if (a.height_offset && !d.mv.disabled) {
+        // DroneAnim_PreTransCallback moves the object by the change in its animation height.
+        // The extracted pose and collision capsule then share a root without raising the feet.
+        const float root_height = d.character->root_height();
+        if (root_height != 0.0f) {
+            const float height = std::max(0.2f, root_height + *a.height_offset);
+            d.pos[1] += height - d.mv.applied_height;
+            d.stand_height = d.mv.applied_height = height;
+        }
+    }
     if (source_gate) {
         apply_animation_root_motion(d, d.character->root_motion(), a.source_root_yaw);
         d.mv.root_motion = {};
@@ -303,11 +345,18 @@ void anim_update(Drone& d) {
             // DroneAnim_EventFunc 0x13b750
             switch (e.arg) {
                 case 6: d.send_self(kMsgAnimEvent); break;
-                case 7: a.clip_running = false; break;
+                case 7:
+                    if (d.is_bot()) a.clip_running = false;
+                    else a.clip_end_event = a.clip_running;
+                    break;
                 case 15: d.weapon_ready = true; break;                         // +0x20
                 case 16: d.weapon_ready = d.fire_window = false; break;        // +0x20/+0x21
                 case 18: d.weapon_ready = d.fire_window = true; break;
                 default:
+                    if (d.dtype == kDtypeNinja && e.script == a.script) {
+                        if (e.arg == 3 || e.arg == 4) d.ninja_sword_drawn = e.arg == 3;
+                        if (e.arg == 5) weap::ninja_sword_impact(d);
+                    }
                     if (d.sys->callbacks().on_anim_event) d.sys->callbacks().on_anim_event(d, e.arg);
                     break;
             }

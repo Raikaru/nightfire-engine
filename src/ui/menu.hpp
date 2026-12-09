@@ -56,7 +56,8 @@ constexpr unsigned kHeld = 1, kPressed = 4, kRepeat = 8;
 class MenuInput {
 public:
     void update(const PadState& pad);   // once per 30 Hz frame (Input_Update)
-    void clear();                       // Input_ClearAllActions: a held button counts as newly pressed again
+    void clear();                       // Clear transient actions without rearming held buttons.
+    void consume_accept(int status);
     // Menu_InputAction(any controller, action, flags); `status` is MenuManager_GetStatus (>= 4 for the
     // multiplayer pause menu, which aliases the start and accept actions).
     bool action(int action, unsigned flags, int status = 0) const;
@@ -89,6 +90,7 @@ struct DrawCmd {
     std::uint32_t hash = 0;          // image
     Rect dst, src;
     Color color;
+    Blend blend = Blend::Alpha;
     std::string text;                // text
     TextStyle style;
     float x = 0, y = 0;
@@ -126,6 +128,7 @@ struct LabelState {
     std::uint32_t color = 0x7F7F7FC0;                  // +0xb4 current sprite colour
     std::uint32_t pulse_base = 0x808080FF;             // +0x104 (0x29)
     std::uint16_t u = 0, v = 0, uw = 0, vh = 0;        // +0xd4..0xda (0x2d)
+    std::uint16_t sprite_flags = 0;                    // +0xec (0x6c)
     bool outline = true;                               // +0x10e (0x62)
     bool pulse = false;                                // +0x10f (0x70)
     bool always_selected = false;                      // +0x110 (0x76)
@@ -174,6 +177,7 @@ public:
     std::uint16_t skin_set = 0;        // +0x14 high half
     std::uint16_t skin_comp = 0;       // +0x14 low half
     std::uint8_t state = 0;            // +0x7a: bit 0 hidden, bit 2 idle-hidden
+    bool accepts_confirmation = true; // Tabs can delegate confirmation to the visible list.
     std::uint32_t age = 0;             // +0x24
     std::array<const MenuScript*, 7> slots{};   // +0x7c..
     ScriptRun run;
@@ -245,6 +249,7 @@ public:
 
     void update(const PadInputs& pads);               // MenuManager_Update, 30 Hz (all four controllers)
     void update(const PadState& pad);                 // controller 0 only
+    void prime_input(const PadInputs& pads);          // Sample held buttons without activating the menu.
     void draw(Renderer& renderer, TextRenderer& text) const;
 
     const StringTable& strings() const { return strings_; }
@@ -255,6 +260,7 @@ public:
     unsigned idle_frames() const;                      // Menu_GetNoInputCount
     int controller() const { return controller_; }
     std::uint32_t current_page_id() const;
+    bool has_page_history() const { return !history_.empty(); }
     Page* current_page() { return current_; }
     Page* find_page(std::uint32_t id);
     bool input_locked() const { return input_lock_; }

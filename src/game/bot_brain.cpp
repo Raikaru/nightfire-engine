@@ -798,7 +798,6 @@ bool BotBrain::switch_weapon(int id) {
     self->weapon = id;
     self->sub_class = std::uint16_t(BotArmoury::weapon_anim_set(id));
     self->burst_left = 0;
-    self->look.weapon_model_hash = arm.table().weapon(id).model_gfx;
     log_event("weapon", std::to_string(id));
     return true;
 }

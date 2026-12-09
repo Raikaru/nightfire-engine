@@ -68,6 +68,7 @@ struct SkinDef {
     // skin+0x28 matrices' translation; only present when `skinned` is non-empty. The stored bind quaternions
     // are read by AnimProcessSkinData but psiBuildMatrixPalette ignores them (Mat_CopyRot of the world matrix).
     std::vector<Vec3> inverse_bind_translation;
+    std::vector<Quat> inverse_bind_rotation;  // stored beside each translation
     std::vector<Datum> datums;              // skin+0x20
 
     bool bone_active(std::size_t bone) const { return parent.at(bone) & 0x80; }

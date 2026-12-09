@@ -72,6 +72,7 @@ public:
         instance_.tick();
         return instance_.root_motion();
     }
+    const CharacterInstance* character() const override { return &instance_; }
     std::optional<Vec3> frame_translation(std::uint32_t sequence, int frame) const override {
         const AnimSeq* seq = bank_.sequence(sequence);
         const Skeleton* skeleton = seq ? bank_.skeleton(seq->skeleton) : nullptr;
@@ -156,7 +157,7 @@ void Player::update_grapple(const ActionInput& input, const CollisionWorld& worl
 // ---- Player: wire and zip line ---------------------------------------------------------------------------------
 
 void Player::wire_channel(bool on) {
-    if (object_world_ && rope_.wire && rope_.wire->channel != 0) object_world_->set_channel(rope_.wire->channel, on);
+    if (object_world_ && rope_.wire && rope_.wire->channel != 0) object_world_->write_channel(rope_.wire->channel, on);
 }
 
 void Player::release_rope(std::uint8_t lockout) {
@@ -175,8 +176,7 @@ void Player::play_rope_script(std::uint32_t script, float speed) {
 bool Player::rope_script_stopped() const { return !rope_animator_ || rope_animator_->stopped(); }
 
 void Player::apply_rope_root_motion() {
-    if (substate != SubState::Wire && substate != SubState::Zipline) return;
-    if (!rope_animator_) return;
+    if (!on_wire() || !rope_animator_) return;
     pos += axes_of(yaw).to_world(rope_animator_->tick());   // AnimObjectUpdate -> AnimFrameResolve
 }
 
@@ -330,19 +330,22 @@ void Player::update_zipline(FrameTiming timing) {
     const WireObject& w = *rope_.wire;
     if (rope_.wire_state == kZipLeaving) {
         if (rope_script_stopped()) release_rope(std::uint8_t(timing.FRAME_RATE_INT));
+        return;
     }
     wire_channel(true);
     if (rope_script_stopped()) play_rope_script(script::kZipSlide, 1.0f);
 
     const WireEnds ends = wire_ends(w, 0.0f, w.pitch);
-    pos[1] += kZipHangDrop;
+    const Vec3 closest = closest_point_on_segment(ends.a, ends.b, pos + Vec3{0, kZipHangDrop, 0});
+    pos = closest - Vec3{0, kZipHangDrop, 0};
     const Vec3& low = ends.b[1] <= ends.a[1] ? ends.b : ends.a;
-    if (length(pos - low) < kZipDismountRange) {
+    // Test the position on the cable so a fast frame can never skip its landing.
+    if (length(closest - low) < kZipDismountRange) {
         rope_.wire_state = kZipLeaving;
+        velocity = {};
         play_rope_script(script::kZipDismount, 1.0f);
+        return;
     }
-    const Vec3 closest = closest_point_on_segment(ends.a, ends.b, pos);
-    pos = {closest[0], closest[1] - kZipHangDrop, closest[2]};
     velocity[2] += timing.mul() * kZipAcceleration;   // BL+0x18 keeps growing until the dismount
 }
 
@@ -364,17 +367,14 @@ void Player::deal_with_wire_hits(const CylinderResult& result) {
 // Player_PositionCamera mode 0xB (camera_tracking): a third-person camera 4 units out from the wire, looking at
 // the player's hands.
 std::optional<RopeCamera> Player::rope_camera() const {
-    if ((substate != SubState::Wire && substate != SubState::Zipline) || !rope_.wire) return std::nullopt;
+    if (!on_wire() || !rope_.wire) return std::nullopt;
     const WireObject& w = *rope_.wire;
-    const Vec3 v = spherical_to_cartesian(w.radius, w.yaw + kHalfPi, w.pitch);
-    Vec3 a = {w.position[0] + v[0], w.position[1] + v[1] - 1.0f, w.position[2] + v[2]};
-    Vec3 b = {w.position[0] - v[0], w.position[1] - v[1] - 1.0f, w.position[2] - v[2]};
-    if (w.type == std::uint16_t(WireType::Reserved)) {
-        a[1] += 2.0f;
-        b[1] += 2.0f;
-    }
+    auto [a, b] = wire_ends(w, 0.0f, w.pitch);
+    a[1] -= 1.0f;
+    b[1] -= 1.0f;
     const Vec3 target = closest_point_on_segment(a, b, pos);
-    const float along = std::sqrt(dist_2d_sq(a, target)) / std::sqrt(dist_2d_sq(a, b));
+    const float length_sq = dist_2d_sq(a, b);
+    const float along = length_sq > 0.0f ? std::sqrt(dist_2d_sq(a, target) / length_sq) : 0.0f;
     const float orbit_pitch = kPi - along * 0.5235988f;
     float heading = w.yaw;
     if (rope_.wire_state == kShimmyRight) heading += kQuarterPi;

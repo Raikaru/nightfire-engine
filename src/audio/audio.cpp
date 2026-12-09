@@ -35,6 +35,15 @@ constexpr std::uint32_t kUnderwaterSfx[] = {335, 331, 332, 333, 334, 330, 279, 2
                                             1492, 1491, 136, 514, 10, 40, 33, 310, 311, 39, 9};
 constexpr float kGainRamp = 1.0f / 256.0f;    // per output frame, hides volume steps between updates
 
+// Occlusion (not in the original, see AudioSystem::set_occlusion_query).
+constexpr float kOccludedGain = 0.5f;        // level of a fully blocked effect (-6 dB)
+constexpr float kOpenCutoff = 8000.0f;       // Hz, low-pass corner as the muffling starts
+constexpr float kOccludedCutoff = 600.0f;    // Hz, corner of a fully blocked effect
+constexpr float kOutdoorMuffle = 0.75f;      // muffling of outdoor effects heard from indoors
+constexpr int kOcclusionPeriod = 4;          // updates between two queries of one effect
+constexpr float kOcclusionEase = 1.0f / 15;  // per update: a quarter of a second from clear to blocked
+constexpr float kLowPassRamp = 1.0f / 2048;  // per output frame
+
 struct Pcm {
     std::vector<std::int16_t> data;
     bool loops = false;
@@ -52,6 +61,10 @@ struct Slot {
     bool reverb_send = false;  // SFXParameters::reverb_send != 0: the voice also feeds the reverb
     float gain_l = 0, gain_r = 0;      // current
     float target_l = 0, target_r = 0;  // set by update()
+    // Occlusion low-pass (not in the original): two one-pole stages. `lp` is the stage coefficient,
+    // 1 = open; while both it and its target are 1 the filter is skipped and the voice is untouched.
+    float lp = 1, lp_target = 1;
+    float lp_z1 = 0, lp_z2 = 0;
 };
 
 // SFXItem: one started effect.
@@ -72,6 +85,7 @@ struct Item {
     std::array<int, kMaxCued> cue_timers{};
     std::array<const PoolSample*, kMaxCued> cued{};
     std::array<Slot, kMaxSlots> slots;
+    float occlusion = 0, occlusion_target = 0;  // 0 clear .. 1 fully blocked (set_occlusion_query)
 
     const SfxParams& params() const { return entry->params; }
 };
@@ -97,6 +111,7 @@ struct AudioSystem::Impl {
 
     // data
     std::map<int, std::shared_ptr<SoundBank>> banks;
+    std::shared_ptr<SoundBank> fallback_bank;
     std::map<std::pair<int, std::size_t>, std::shared_ptr<const Pcm>> sample_cache;
     std::map<std::uint32_t, std::shared_ptr<const Pcm>> stream_cache;
     // effect state
@@ -132,12 +147,15 @@ struct AudioSystem::Impl {
     int outdoor_target = 100, outdoor_level = 100;  // gain of effects flagged `outdoors`, eased 4 per update
     bool underwater = false;
     Reverb reverb;
+    OcclusionQuery occlusion_query;  // empty: no occlusion, the original's mix
     bool second_visit = false;  // Sound_Ready's toggle for level 0x07000048
 
     // music
     std::unique_ptr<MusicPlayer> music;
     std::uint32_t music_hash = 0;
     std::array<std::int16_t, kStereoBlockFrames * 2> music_a{}, music_b{};
+    bool music_a_valid = false, music_b_valid = false;
+    bool fade_music = true;
     double music_pos = 0;  // frame index into music_a (native 32 kHz)
     std::array<std::int32_t, 64> events{};
 
@@ -212,9 +230,38 @@ struct AudioSystem::Impl {
         return v * v / 100;
     }
 
+    // Occlusion (not in the original). Asks the game how blocked the path from the listener to the
+    // effect is; only effects with a place in the world are asked about.
+    bool occludable(const Item& it) const {
+        return occlusion_query &&
+               (it.params().tracking == Tracking::Positional || it.params().tracking == Tracking::Front);
+    }
+    float query_occlusion(const Item& it) const {
+        // A map emitter heard from inside its inner radius is the ambience of the place (the rain of a
+        // whole courtyard is one emitter), not a point that a wall can hide.
+        if (it.tag == kAmbientTag && distance_units(listener, it.real_pos) <= it.inner) return 0.0f;
+        auto v = [](const SfxPoint& p) { return Vec3{p.x / 1000.0f, p.y / 1000.0f, p.z / 1000.0f}; };
+        return std::clamp(occlusion_query(v(listener.pos), v(it.real_pos)), 0.0f, 1.0f);
+    }
+    // How muffled an effect is, 0..1: its own occlusion, or for an effect marked as an outdoor one
+    // how far the indoor halving has come in (the rain heard from inside a building).
+    float muffle(const Item& it) const {
+        if (!occlusion_query) return 0.0f;
+        float m = it.occlusion;
+        if (it.params().outdoors != 0) m = std::max(m, kOutdoorMuffle * static_cast<float>(100 - outdoor_level) / 50.0f);
+        return m;
+    }
+
     void refresh_gains(Item& it) {
         refresh_position(it);
         const SfxParams& p = it.params();
+        const float m = muffle(it);
+        // Fully blocked: kOccludedGain of the level and a low-pass at kOccludedCutoff, both reached
+        // smoothly from "no change" at m = 0.
+        const float level = 1.0f - (1.0f - kOccludedGain) * m;
+        const float cutoff = kOpenCutoff * std::pow(kOccludedCutoff / kOpenCutoff, m);
+        const float lp = m <= 0.0f ? 1.0f
+                                   : 1.0f - std::exp(-2.0f * 3.14159265f * cutoff / static_cast<float>(rate));
         for (Slot& s : it.slots) {
             if (!s.active) continue;
             int vol = combine_volumes(s.base_volume, it);
@@ -228,8 +275,9 @@ struct AudioSystem::Impl {
             }
             if (!stereo) cv.left = cv.right = (cv.left + cv.right) / 2;
             auto gain = [](int v) { return static_cast<float>(0x3FFF * std::clamp(v, 0, 100) / 100) / kSpuUnity; };
-            s.target_l = gain(cv.left);
-            s.target_r = gain(cv.right);
+            s.target_l = gain(cv.left) * level;
+            s.target_r = gain(cv.right) * level;
+            s.lp_target = lp;
         }
     }
 
@@ -255,6 +303,7 @@ struct AudioSystem::Impl {
         refresh_gains(it);
         s.gain_l = s.target_l;  // a new voice starts at its volume, only changes ramp
         s.gain_r = s.target_r;
+        s.lp = s.lp_target;
         return true;
     }
 
@@ -376,6 +425,8 @@ struct AudioSystem::Impl {
             (entry->params.tracking == Tracking::Positional || entry->params.tracking == Tracking::Front) &&
             distance_units(listener, it->real_pos) * 10 > it->outer * 11)
             return 0;
+        // A sound that starts behind a wall starts muffled.
+        if (occludable(*it)) it->occlusion = it->occlusion_target = query_occlusion(*it);
         Item* raw = it.get();
         items.push_back(std::move(it));
         SfxHandle handle = raw->handle;
@@ -463,6 +514,11 @@ struct AudioSystem::Impl {
     void tick_item(Item& it) {
         const SfxParams& p = it.params();
         ++it.counter;
+        // Each effect is asked again every kOcclusionPeriod updates (staggered by handle) and eases
+        // to the answer, so walking round a corner fades the muffling in and out.
+        if (!occludable(it)) it.occlusion = it.occlusion_target = 0.0f;
+        else if ((it.counter + static_cast<int>(it.handle)) % kOcclusionPeriod == 0) it.occlusion_target = query_occlusion(it);
+        it.occlusion += std::clamp(it.occlusion_target - it.occlusion, -kOcclusionEase, kOcclusionEase);
         auto ended = [](const Slot& s) { return !s.active; };
         if (p.multi_sample != 0 && p.polyphonic != 0) {
             bool all_done = true;
@@ -498,14 +554,16 @@ struct AudioSystem::Impl {
     // --- music ------------------------------------------------------------------------------
     int music_gain_percent() const {
         if (!music) return 0;
-        int v = music_volume * duck_level / 100 * fade / kFadeFull;
+        int v = music_volume * duck_level / 100;
+        if (fade_music) v = v * fade / kFadeFull;
         v = v * static_cast<int>(music->track().map.base_volume) / 100;
         return v * v / 100;
     }
 
     void next_music_block() {
         music_a = music_b;
-        music->next_block(music_b.data());
+        music_a_valid = music_b_valid;
+        music_b_valid = music->next_block(music_b.data());
     }
 
     void mix_music(float* acc, std::size_t frames) {
@@ -530,6 +588,7 @@ struct AudioSystem::Impl {
     void mix_slot(Slot& s, float* acc, float* wet, std::size_t frames) {
         const std::vector<std::int16_t>& d = s.pcm->data;
         const std::size_t n = d.size();
+        const bool filtered = s.lp < 1.0f || s.lp_target < 1.0f;
         for (std::size_t f = 0; f < frames; ++f) {
             s.gain_l += std::clamp(s.target_l - s.gain_l, -kGainRamp, kGainRamp);
             s.gain_r += std::clamp(s.target_r - s.gain_r, -kGainRamp, kGainRamp);
@@ -538,6 +597,12 @@ struct AudioSystem::Impl {
             float a = d[i];
             float b = i + 1 < n ? d[i + 1] : (s.pcm->loops ? d[s.pcm->loop_start] : 0.0f);
             float v = (a + (b - a) * frac) / 32768.0f;
+            if (filtered) {
+                s.lp += std::clamp(s.lp_target - s.lp, -kLowPassRamp, kLowPassRamp);
+                s.lp_z1 += s.lp * (v - s.lp_z1);
+                s.lp_z2 += s.lp * (s.lp_z1 - s.lp_z2);
+                v = s.lp_z2;
+            }
             acc[f * 2] += v * s.gain_l;
             acc[f * 2 + 1] += v * s.gain_r;
             if (s.reverb_send) {
@@ -645,10 +710,19 @@ void AudioSystem::load_bank_hash(std::uint32_t hash) {
     load_bank(*slot);
 }
 
+void AudioSystem::load_fallback_bank_hash(std::uint32_t hash) {
+    const auto slot = impl_->archive.bank_slot(hash);
+    if (!slot) return;
+    auto bank = std::make_shared<SoundBank>(impl_->archive.load_bank(*slot));
+    std::lock_guard lock(impl_->mutex);
+    impl_->fallback_bank = std::move(bank);
+}
+
 void AudioSystem::unload_all_banks() {
     std::lock_guard lock(impl_->mutex);
     impl_->items.clear();
     impl_->banks.clear();
+    impl_->fallback_bank.reset();
     impl_->sample_cache.clear();
     // SFXResetEnvironment
     impl_->env_target = impl_->env_level = 0;
@@ -684,6 +758,11 @@ void AudioSystem::set_environment(int room, bool indoors) {
     s.outdoor_target = indoors ? 50 : 100;
 }
 
+void AudioSystem::set_occlusion_query(OcclusionQuery query) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->occlusion_query = std::move(query);
+}
+
 void AudioSystem::set_stereo(bool stereo) {
     std::lock_guard lock(impl_->mutex);
     impl_->stereo = stereo;
@@ -693,6 +772,9 @@ SfxHandle AudioSystem::play_sfx(std::uint32_t id, const PlayOptions& options) {
     std::lock_guard lock(impl_->mutex);
     for (auto& [slot, bank] : impl_->banks)
         if (const SfxEntry* e = bank->find(id)) return impl_->start(id, bank, e, nullptr, options);
+    const auto& fallback = impl_->fallback_bank;
+    if (fallback)
+        if (const SfxEntry* e = fallback->find(id)) return impl_->start(id, fallback, e, nullptr, options);
     return 0;
 }
 
@@ -801,7 +883,8 @@ void AudioSystem::start_music_number(int number, std::uint32_t section) {
     std::lock_guard lock(impl_->mutex);
     impl_->music = std::move(player);
     impl_->music_hash = impl_->archive.music_hash(static_cast<std::size_t>(number - 1));
-    impl_->music->next_block(impl_->music_b.data());
+    impl_->fade_music = true;
+    impl_->music_b_valid = impl_->music->next_block(impl_->music_b.data());
     impl_->next_music_block();
     impl_->music_pos = 0;
 }
@@ -820,7 +903,7 @@ MusicStatus AudioSystem::music_status() const {
     std::lock_guard lock(impl_->mutex);
     MusicStatus s;
     if (!impl_->music) return s;
-    s.playing = !impl_->music->finished();
+    s.playing = impl_->music_a_valid || impl_->music_b_valid;
     s.track_hash = impl_->music_hash;
     s.now_playing = impl_->music->now_playing();
     s.last_jump = impl_->music->last_jump();
@@ -849,8 +932,9 @@ void AudioSystem::set_music_volume(int percent) {
     impl_->music_volume = std::clamp(percent, 0, 100);
 }
 
-void AudioSystem::fade_down() {
+void AudioSystem::fade_down(bool include_music) {
     std::lock_guard lock(impl_->mutex);
+    impl_->fade_music = include_music;
     if (impl_->fade_dir != -1 && impl_->fade != 0) impl_->fade_dir = -1;
 }
 

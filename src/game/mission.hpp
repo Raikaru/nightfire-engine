@@ -19,9 +19,12 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "assets/cutscene.hpp"
@@ -37,7 +40,12 @@ namespace sp {
 class SpSystem;
 }
 class WeaponSystem;
-struct StringTable;
+struct ImpactEvent;
+struct WeaponEvents;
+class CharacterBank;
+class CharacterInstance;
+class StringTable;
+class RoninVisuals;
 
 class MissionSystem : public System, public CutscenePlayer::Host {
 public:
@@ -53,9 +61,23 @@ public:
 
     // Result of the mission state machine (`Mission_Update` InternalState).
     enum class State { Playing, Succeeded, Failed, Done };
+    enum class VisionMode : std::uint8_t { Off, NightSight, XRay };
+    VisionMode vision_mode() const { return vision_mode_; }
+    float vision_charge() const { return vision_charge_; }
+    std::array<std::uint8_t, 10> space_lamps() const;
+    bool object_visible(const SpObjects::DrawOverride& draw) const {
+        return !draw.night_sight_only || vision_mode_ == VisionMode::NightSight;
+    }
 
+    // The 256 switch channels as bytes. ResetMap_GameInit (0x1d5080) only clears the table on a fresh
+    // mission start, so every channel survives into the next section of the same mission.
+    using ChannelTable = std::array<std::uint8_t, 256>;
+    ChannelTable channel_table() const;
+    // Channel set when a load point leaves for `level` without naming one of its own (see the definition
+    // of SpObjects::activate_load_level).
+    void set_section_handoffs(std::map<std::uint32_t, std::uint16_t> handoffs);
     MissionSystem(Level& level, std::uint32_t level_id, const MissionEntry& entry, WeaponSystem& weapons,
-                  sp::SpSystem* sp = nullptr);
+                  sp::SpSystem* sp = nullptr, const ChannelTable* carried = nullptr);
     ~MissionSystem() override;
 
     void set_hooks(Hooks hooks) { hooks_ = std::move(hooks); }
@@ -64,7 +86,8 @@ public:
 
     // Object updates that must run BEFORE the players collide (movers for this tick).
     // `use` = per-slot Cross pressed; call once per tick before `World::tick`.
-    void pre_tick(World& world, const std::vector<bool>& use);
+    void pre_tick(World& world, const std::vector<bool>& use, FrameTiming timing = FrameTiming{},
+                  const WeaponEvents* previous_weapon_events = nullptr);
 
     void tick(World& world, FrameTiming timing) override;
 
@@ -74,16 +97,23 @@ public:
     float fade() const { return fade_; }
     // Script-camera override for the renderer (eye + forward + fov), when a camera runs.
     std::optional<CutscenePlayer::Camera> script_camera() const;
+    const CutscenePlayer* skippable_cutscene() const;
+    void skip_cutscene(World& world, FrameTiming timing);
+    void finish_checkpoint_scene(World& world, std::uint32_t hash, FrameTiming timing);
+    std::vector<CutscenePlayer::ActorPose> script_actors() const;
+    std::vector<CutscenePlayer::Sprite> script_sprites() const;
+    const std::vector<Placement>& script_models() const { return script_models_; }
+    void set_character_bank(CharacterBank* bank) { character_bank_ = bank; }
     // Queued presentation (also delivered through Hooks): sounds, texts, music, drone spawns.
-    struct Sound {
-        std::uint32_t id = 0;
-        Vec3 pos{};
-        bool positional = false;
+    struct Sound : CutscenePlayer::Sound {
+        std::size_t script_instance = 0;
     };
     struct Text {
         std::uint32_t label = 0;
         int frames = 180;
         int type = 2;
+        std::uint32_t arg_label = 0;
+        int count = 0;
     };
     struct Music {
         int event = 0, value = 0;
@@ -102,6 +132,8 @@ public:
     std::vector<Music> take_music();
     std::vector<Spawn> take_spawns();
     std::vector<Light> take_lights();
+    std::optional<Vec3> take_copter_smoke();
+    bool hit_copter_hull(const ImpactEvent& impact) const;
     // Channel transitions since the last call (frame, channel, value): poll-based watch for
     // tracing objective drivers headless (e.g. which tick sets ch70 on 07000005).
     struct ChannelEvent {
@@ -120,6 +152,8 @@ public:
     void fail_mission(std::uint32_t label);
     sp::SwitchChannels& channels() { return channels_; }
     SpObjects& objects() { return *objects_; }
+    bool activate_at(const Vec3& center, float radius, const Vec3& actor_pos);
+    bool can_fold_ronin(const Vec3& center, float radius, const Vec3& actor_pos) const;
 
     // Apply the level's start loadout (`Player_InitWeapon`); `carried` restores a RamSave first.
     struct Inventory {
@@ -128,10 +162,13 @@ public:
         float armour = 0;
         int selected = 1;
         bool valid = false;
+        SpObjects::LaserTestState laser_tests{};
     };
     void apply_loadout(int slot);
     Inventory ram_save(int slot) const;
-    void ram_load(int slot, const Inventory& inv);
+    void ram_load(World& world, int slot, const Inventory& inv);
+    std::uint16_t exit_channel() const { return script_exit_channel_ ? script_exit_channel_ : objects_->exit_channel(); }
+    const Inventory& carried_inventory() const { return carried_inventory_; }
 
     // Mission stats (`PlrStat_*` essence): frames, shots, hits, kills (drones report via Bots).
     struct Stats {
@@ -158,10 +195,8 @@ public:
     void load_level(std::uint32_t id) override;
     void set_scriptcam(std::uint32_t id) override;
     void camera_mode(std::uint32_t mode) override;
-    void disable_player(bool disable) override;
     void ram_save() override;
     void text(std::uint32_t label, std::uint16_t frames) override;
-    void sound(std::uint32_t id, const std::array<float, 3>& pos, bool positional) override;
     void fade(float seconds) override;
     void music(std::uint32_t id, std::int32_t value) override;
     void message_callback(std::uint16_t arg, std::uint32_t data) override;
@@ -169,7 +204,25 @@ public:
 private:
     void monitor_objectives();
     void update_state(FrameTiming timing);
-    void play_script(std::uint32_t hash);
+    CutscenePlayer* play_script(std::uint32_t hash, bool stage = false, const Mat4& origin = identity(),
+                                bool repeat = false, float translation_scale = 1.0f, bool generic_holds = false);
+    void start_ready_scripts(World& world);
+    // The original script-player state machine.
+    Mat4 script_origin(const SpObjects::ScriptPlayerAnchor& anchor) const;
+    void load_script_player(SpObjects::ScriptPlayerAnchor& anchor);
+    void update_script_player(SpObjects::ScriptPlayerAnchor& anchor, World& world);
+    void apply_script_locks(World& world);
+    void finish_cutscene(World& world, CutscenePlayer& scene, FrameTiming timing);
+    void update_moving_geometry(World& world);
+    void update_script_models(World& world, const WeaponEvents& events);
+    void update_shaft_charge(const WeaponEvents& events, float frames);
+    void update_ceiling_guns(World& world, float frames);
+    void update_ronins(World& world, const WeaponEvents& events, float frames);
+    void update_vision(World& world, float frames);
+    void drop_drone_weapon(drone::Drone& drone);
+    void update_escape_copter(World& world, const WeaponEvents& events, FrameTiming timing);
+    void update_space_missile(std::size_t index);  // SpaceMissile_Update (0x1aa118)
+    void update_space_station(FrameTiming timing);
 
     Level& level_;
     std::uint32_t level_id_ = 0;
@@ -178,6 +231,7 @@ private:
     sp::SpSystem* sp_ = nullptr;
     Hooks hooks_;
     sp::SwitchChannels channels_;
+    std::map<std::uint32_t, std::uint16_t> section_handoffs_;
     std::unique_ptr<SpObjects> objects_;
     struct Objective {
         MissionObjective def;
@@ -185,20 +239,123 @@ private:
     };
     std::vector<Objective> objectives_;
     State state_ = State::Playing;
+    static constexpr float kVisionMaxCharge = 1800.0f;
+    VisionMode vision_mode_ = VisionMode::Off;
+    float vision_charge_ = kVisionMaxCharge;
     std::uint32_t fail_label_ = 0;
     std::uint32_t pending_level_ = 0;
+    Inventory carried_inventory_;
     float state_timer_ = 0;  // 60 Hz frames left in Succeeded/Failed before Done
     float fade_ = 0, fade_target_ = 0, fade_rate_ = 0;
     std::uint32_t scriptcam_ = 0;
     bool player_disabled_ = false;
+    bool drones_disabled_ = false;
+    bool spotlight_contact_ = false;
+    std::vector<int> suspended_drones_;
+    std::optional<CutscenePlayer::PlayerHandoff> player_handoff_;
+    bool fast_forwarding_ = false;
     std::vector<std::pair<std::uint32_t, CutsceneBin>> scripts_;
     std::vector<std::unique_ptr<CutscenePlayer>> players_;
+    CharacterBank* character_bank_ = nullptr;
+    std::unique_ptr<CharacterInstance> truck_;
+    std::optional<CutscenePlayer::ActorPose> parked_truck_pose_;
+    std::optional<std::size_t> truck_handle_;
+    std::optional<std::size_t> gondola_floor_handle_;
+    CollisionWorld* moving_geometry_ = nullptr;
+    std::vector<Placement> script_models_;
+    std::uint16_t script_exit_channel_ = 0;
+    float kiko_escape_elapsed_ = 0;
+    float shaft_charge_remaining_ = 30 * FrameTiming::kReferenceHz;
+    float shaft_charge_heat_ = 0;
+    float shaft_charge_lift_height_ = 0;
+    float shaft_charge_display_frames_ = 0;
+    bool shaft_charge_disarmed_ = false;
+    bool shaft_charge_collision_ = false;
+    struct SpaceMissile {
+        enum class State { Idle, Deploying, Resolving, Resolved };
+        State state = State::Idle;
+        std::size_t placement = 0;
+        float delay = 0;
+        std::uint16_t start = 0, launch_result = 0, disabled_result = 0;
+        std::uint32_t deploy = 0, launch = 0, divert = 0;
+        CutscenePlayer* flight = nullptr;
+        bool diverted = false;  // the bay's own channel was on when the deploy script held
+    };
+    std::array<SpaceMissile, 8> space_missiles_{};
+    struct SpaceLaserOverload {
+        float delay;
+        std::uint16_t start;
+        std::uint32_t script;
+    };
+    std::optional<SpaceLaserOverload> space_laser_overload_;
+    struct CeilingGun {
+        std::size_t placement = 0;
+        std::uint16_t wake_channel = 0;
+        std::uint16_t stop_channel = 0;
+        std::array<std::unique_ptr<CutscenePlayer>, 2> tracks;
+        // GT_Update states 0, 1, 4, 2 and 3.
+        enum class State { Hidden, Deploying, Tracking, Returning, Retracting };
+        State state = State::Hidden;
+        float pose_frame = 0;
+        float timer = 0;       // GUNTURRET+220, seconds
+        float fire_timer = 0;  // +224, seconds
+        float muzzle_flash = 0;
+        Vec3 aim{}, home{};
+    };
+    std::vector<CeilingGun> ceiling_guns_;
+    bool ceiling_guns_loaded_ = false;
+    struct RoninGun {
+        enum class State { Deploying, Active, Realigning, Folding, Folded, Collected, Dead };
+        Mat4 pose{};
+        std::optional<std::size_t> authored_placement;
+        std::size_t collision_handle = 0;
+        bool collision_ready = false;
+        int owner = -1;
+        State state = State::Active;
+        float frames = 0;
+        float yaw = 0;
+        float pitch = 0;
+        float fire_timer = 0;  // GUNTURRET+224, seconds; only runs while there is a target
+        float flash = 0;
+        int shots_left = 200;  // +240
+        float health = 100;    // +204
+    };
+    std::unique_ptr<RoninVisuals> ronin_visuals_;
+    std::vector<RoninGun> ronins_;
+    std::optional<std::size_t> find_ronin_to_fold(const Vec3& center, float radius, const Vec3& actor_pos) const;
+    struct ScriptCollider {
+        std::size_t handle;
+        bool active = false;
+        std::optional<float> health;
+    };
+    std::map<std::tuple<std::size_t, std::size_t, std::size_t, std::size_t>, ScriptCollider> script_colliders_;
+    std::set<std::tuple<std::size_t, std::size_t, std::uint32_t>> collected_script_pickups_;
+    struct EscapeCopter {
+        std::size_t placement;
+        std::uint16_t start, done, restart_key, path_duration;
+        std::uint32_t flight_script, crash_script;
+        PathTrack path;
+        CutscenePlayer* flight = nullptr;
+        std::uint32_t hull_model = 0;
+        struct Hull {
+            std::size_t handle;
+            Placement model;
+        };
+        std::optional<Hull> hull = std::nullopt;
+        float clock = 0, health = 0, max_health = 0, smoke_wait = 0;
+        float attack_wait = 240, burst_remaining = 0, shot_wait = 0;
+        Mat4 pose = identity();
+        bool destroyed = false, departed = false, rotor_playing = false;
+    };
+    std::optional<EscapeCopter> escape_copter_;
+    std::optional<Vec3> copter_smoke_;
+    std::vector<std::size_t> door_handles_;
+    std::unordered_map<std::size_t, std::size_t> breakable_models_;
     std::vector<Sound> sounds_;
     std::vector<Text> texts_;
     std::vector<Music> music_;
     std::vector<Spawn> spawns_;
     std::vector<Light> lights_;
-    World* world_ = nullptr;  // valid during tick() for player disable/enable
     std::vector<ChannelEvent> channel_log_;
     std::array<std::uint8_t, 256> channel_watch_{};
     bool watch_init_ = false;

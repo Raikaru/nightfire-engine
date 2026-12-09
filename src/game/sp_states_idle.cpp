@@ -23,11 +23,9 @@ int state_idle(Drone& d, const Msg& m) {
     case kMsgNone:
         return 1;
     case kMsgEnter: {
-        if (d.sys->config().level_id == 0x700001b) {
-            if (d.char_class == 0x14) {
-                d.set_state(0xc2);   // SpaceDrake
-                return 1;
-            }
+        if (d.sys->config().level_id == 0x0700001b && d.char_class == 0x14) {
+            d.set_state(kStSpaceDrake);
+            return 1;
         }
         d.flags |= flag::kAware | flag::kAlertableByDroneSight;
         if (d.has_beh(0x1d)) assign_ai_path(d, pathflag::kMission);
@@ -192,6 +190,19 @@ int state_stand_blind(Drone& d, const Msg& m) {
 // ---- WaitSwitch 0x01 (0x15b960) ---------------------------------------------------------------------------------------------
 // Resume after the start channel fired: TruckDriverInit for DTYPE 0x17, else the initial state, or PlayScript.
 void resume_from_wait(Drone& d, bool truck_check) {
+    if (d.sys->config().level_id == 0x07000014 && d.skin_hash == 0x05000066 && d.start_channel == 13) {
+        auto& npc = sx(d);
+        // Rook's activation is one-shot. His initial route brings him down A8
+        // to the last sliding door before the Delta vestibule.
+        d.start_channel = 0;
+        d.initial_state = kStAttack;
+        npc.return_state = kStAttack;
+        npc.home_pos = d.feet();
+        npc.scripted_approach = true;
+        set_ai_goal(d, {27.8f, 0.2f, -20.9f}, 2.0f);
+        d.set_state(kStGoToGoalPosition);
+        return;
+    }
     if (truck_check && d.dtype == 0x17) d.set_state(kStTruckDriverInit);
     else if (d.script_id == 0 || d.script_id == 0x6000000) d.set_state(d.initial_state);
     else d.set_state(kStPlayScript);

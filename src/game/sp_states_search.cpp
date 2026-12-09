@@ -117,7 +117,7 @@ int state_heard_noise_suspect(Drone& d, const Msg& m) {
         }
         e.noise_level = 3;
         drone::alert_status_set(d, AlertStatus::Alert);
-        talk(d, Speech::Other);   // DroneFunc_HeardNoiseTalk
+        talk(d, Speech::HeardNoise);
         e.heard_noise = true;
         d.flags |= flag::kAlertableByDroneSight;
         if ((d.flags & flag::kStationary) == 0 && !d.has_beh(beh::kNeverMovesInCombat)) {
@@ -324,6 +324,7 @@ int state_go_to_goal_position(Drone& d, const Msg& m) {
         return 1;
     case kMsgLeave:
         d.flags &= ~std::uint32_t(flag::kDeaf);
+        e.scripted_approach = false;
         return 1;
     case kMsgTick: {
         sp_of(d).note_attacker(d);
@@ -331,13 +332,14 @@ int state_go_to_goal_position(Drone& d, const Msg& m) {
         if (!(lvl >= 0x7000009 && lvl < 0x700000b) && (d.sight_flags & sight::kSeen)) {   // Tower 1 A/B drones just walk
             bool skip_look = false;
             if (d.sight_flags & sight::kFirstSighted) skip_look = d.engage_dist <= d.opp_dist;
-            if (!skip_look) skip_look = (d.alert_flags & 0x200000) != 0 || e.running_to_alarm;
+            if (!skip_look) skip_look = (d.alert_flags & 0x200000) != 0 || e.running_to_alarm || e.scripted_approach;
             if (!skip_look && look_and_switch(d)) return 1;
         }
         distance_to_ai_point(d);   // NDrone2_DistanceToAIPoint
         const int status = move_to_ai_goal(d);
         switch (status) {
         case 0: case 1: case 2:
+            set_angle_to_dest(d);
             anim_call(d, 0, kRun);
             return 1;
         case 9: case 0xc:

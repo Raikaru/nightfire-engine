@@ -53,13 +53,16 @@ struct CollisionStats {
 class TrackCollision final : public CollisionWorld {
 public:
     // Parses a track .crp (paris_mis01.crp, ...). Throws nf::FormatError on malformed data.
-    static TrackCollision load(const CarpFile& carp);
+    static TrackCollision load(const CarpFile& carp, std::span<const std::size_t> inactive_instances = {},
+                               bool include_wall_panels = false);
 
     // Highest floor triangle whose XZ footprint contains p with plane height <= p.y (skipping
     // down-facing one-sided triangles, near-vertical walls and non-solid flags). Normal is oriented up.
     bool ground_below(const Vec3& p, GroundHit& out) const override;
     // First solid triangle (either side) or cylinder crossed by the segment. Normal faces `from`.
     bool segment_hit(const Vec3& from, const Vec3& to, SegmentHit& out) const override;
+    void set_instance_enabled(std::size_t map_instance, bool enabled);
+    void translate_instance(std::size_t map_instance, const Vec3& displacement);
 
     const std::vector<Tri>& triangles() const { return tris_; }
     const std::vector<Cylinder>& cylinders() const { return cylinders_; }
@@ -67,10 +70,12 @@ public:
 
 private:
     TrackCollision() = default;
-    void build_grid();
+    void build_grid(bool subdivide = true);
 
     std::vector<Tri> tris_;
     std::vector<Cylinder> cylinders_;
+    std::vector<std::size_t> map_instances_;
+    std::vector<bool> disabled_instances_;
     CollisionStats stats_;
 
     // Uniform grid over XZ aligned with the original WGrid (`CGrd`); CSR layout, one triangle list per cell.

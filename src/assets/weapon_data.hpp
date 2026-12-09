@@ -34,7 +34,7 @@ struct WeaponDef {
     std::uint32_t fire_interval = 0;   // +64 frames
     std::uint16_t fire_delay = 0;      // +68 frames after the fire anim starts before the bullet spawns
     std::uint32_t muzzle_script = 0;   // +72
-    std::uint8_t drop_bone = 0xFF;     // +80 animation bone used by AnimDatumGetWeaponInfo/AnimGetBoneWorldTrans
+    std::uint8_t drop_bone = 0xFF;     // +80 drop bone / third-person grip datum ID (AnimDatumGetWeaponInfo)
     std::uint8_t flash_b = 0, flash_g = 0, flash_r = 0;   // +84,+85,+86 muzzle light colour
     std::uint32_t projectile_gfx = 0;  // +92
     std::uint32_t fire_sound = 0;      // +96 SFX id of the shot as heard by other players / from drones (SFX_WEAPON_DRONE_*_SHOT)
@@ -44,7 +44,7 @@ struct WeaponDef {
     std::int16_t trail_length = 0;     // +118
     std::uint8_t casing_speed = 0;     // +120
     std::uint32_t datum0_gfx = 0;      // +124
-    std::uint32_t pickup_celglist = 0; // +128
+    std::uint32_t pickup_celglist = 0; // +128 third-person mesh for pickups and held NPC weapons
     float zoom_max = 1.0f;             // +136
     std::uint8_t ammo_type = 0;        // +144 index into ammo_data / the ammo pool (0 = infinite)
     std::uint8_t rounds_per_shot = 0;  // +145
@@ -62,7 +62,7 @@ struct WeaponDef {
     std::uint32_t anim_aim_alt = 0;      // +188
     std::uint32_t anim_draw = 0;         // +192
     std::uint32_t anim_holster = 0;      // +196
-    std::uint32_t unk200 = 0;            // +200 (u32 of unknown purpose)
+    std::uint32_t anim_mode_switch = 0;  // +200: played by Player_WeaponSelect on changing fire mode
     std::uint32_t anim_deepidle = 0;     // +204 (long-idle one-shot fidget → phase 1)
     std::uint32_t anim_settle = 0;       // +208 (quiet-settle hold fidget → phase 3)
     std::uint32_t anim_misc = 0;         // +212 (disturbed one-shot fidget → phase 1)
@@ -120,9 +120,15 @@ struct SurfaceEffect {
     std::uint32_t puff_gfx[2] = {};   // +8, +12 smoke / dust sprites
     std::uint32_t spark_gfx = 0;      // +16 sparks
     std::uint16_t impact_sound = 0;   // +20 SFX id (SFX_IMPACT_*)
+    std::uint16_t footstep_sound = 0; // +22 SFX id (Effect_Player)
     std::uint16_t ricochet_sound = 0; // +24 SFX id
     std::uint8_t ricochet_prob = 0;   // +26 Effect_RicochetProb: Rand(prob) test
     float restitution = 0;            // +28 speed kept by a bouncing projectile
+    // Debris_Create (0x1aaa00): the chunk a hit on this surface throws off.
+    std::uint32_t debris_gfx = 0;     // +116 model hash (0 = none)
+    float debris_speed = 0;           // +120 units per second; a chunk leaves at half of it along the normal
+    float debris_spin = 0;            // +124 range of the per-frame tumble
+    std::uint8_t debris_life = 0;     // +129 frames: each chunk lives between half and all of it, then fades
 };
 
 class WeaponTable {

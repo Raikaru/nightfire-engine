@@ -9,6 +9,7 @@ namespace {
 // Record codes (low byte of the record's first word). Bits per texel come from byte_3438C8[code & 0x7F]
 // (sub_260058) and map to GS formats through sub_27F0E8: 4 -> PSMT4, 8 -> PSMT8, 24 -> PSMCT24, 32 -> PSMCT32.
 constexpr std::uint8_t kPalette16 = 32, kPalette32 = 33, kMetalBin = 105, kName = 112;
+constexpr std::uint8_t kHudAttachment = 124;  // auxiliary data on controller glyphs in DRIVING's HUD library
 
 // Bits 28..31 of the record's +12 flag dword (the top nibble of word14) hold mip levels - 1 (sub_27CD68); bit 12
 // of the same dword would put the texel data at record + word16 instead of record + 16, which no shipped file uses.
@@ -77,8 +78,13 @@ struct Palette {
 };
 
 Palette read_palette(Bytes file, const Record& r, std::uint32_t& entries_out) {
-    const std::uint32_t entries = load<std::uint16_t>(file, r.offset + 4);
+    const std::uint32_t named = load<std::uint16_t>(file, r.offset + 4);
     const std::size_t entry_bytes = r.code == kPalette32 ? 4 : 2;
+    // The record stores the colour table in raster order and can hold more slots than the named count
+    // (sky3: 49 named, 56 stored). Texels index every stored slot, so read them all.
+    std::uint32_t entries = named;
+    if (r.next > r.offset + kHeader)
+        entries = std::max<std::uint32_t>(named, std::uint32_t(std::min<std::size_t>(256, (r.next - r.offset - kHeader) / entry_bytes)));
     const Bytes data = slice(file, r.offset + kHeader, entries * entry_bytes);
     Palette p;
     p.bits = static_cast<std::uint8_t>(entry_bytes * 8);
@@ -93,7 +99,7 @@ Palette read_palette(Bytes file, const Record& r, std::uint32_t& entries_out) {
             p.colors.push_back(pack(c5(v & 31), c5(v >> 5 & 31), c5(v >> 10 & 31), v & 0x8000 ? 255 : 0));
         }
     }
-    entries_out = entries;
+    entries_out = named;
     return p;
 }
 
@@ -142,7 +148,7 @@ SshImage parse_entry(Bytes file, std::string name, std::size_t offset, std::size
                 if (pal) throw FormatError("SSH entry has two palette records");
                 pal = &r;
                 break;
-            case kMetalBin: case kName: {
+            case kMetalBin: case kName: case kHudAttachment: {
                 SshAttachment a;
                 a.code = r.code;
                 // sub_260090 prefers the 'p' record's name over the directory name; the two agree up to padding

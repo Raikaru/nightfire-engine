@@ -75,6 +75,9 @@ public:
     // Returns 0 if the sound does not exist in the loaded banks.
     VoiceId play_sample(std::string_view role, std::string_view name, const PlayParams& p = {});
     VoiceId play_slot(std::string_view role, int slot, const PlayParams& p = {});
+    // A mission script's sound: `bank` is the banks.ini path the script gives ("snox/g3_snomb.bnk") and `name`
+    // may omit the index tag (EaIndex::lookup_untagged). Returns 0 if that bank is not loaded or lacks it.
+    VoiceId play_bank_sample(std::string_view bank, std::string_view name, const PlayParams& p = {});
     void set_voice(VoiceId id, const VoiceParams& p);
     void stop_voice(VoiceId id);
     bool voice_playing(VoiceId id) const;
@@ -103,6 +106,7 @@ public:
     void render(std::int16_t* out, std::size_t frames);  // interleaved L,R
     bool open_device();                                  // false (last_error()) without a device
     void close_device();
+    void set_paused(bool paused);
     const std::string& last_error() const;
 
 private:

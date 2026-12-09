@@ -16,6 +16,7 @@
 
 #include "app/frontend_pads.hpp"
 #include "app/menu_background.hpp"
+#include "app/menu_music.hpp"
 #include "app/app.hpp"
 #include "app/movie.hpp"
 #include "app/session_drive.hpp"
@@ -28,6 +29,7 @@
 #include "app/settings_screen.hpp"
 #include "app/net_client.hpp"
 #include "audio/audio.hpp"
+#include "driving/mission_data.hpp"
 #include "render/window.hpp"
 #include "ui/art_sheet.hpp"
 #include "ui/frontend.hpp"
@@ -183,24 +185,40 @@ void report_result(const FrontendResult& r) {
 
 // One frontend screen (main menu at boot, or after a session ends). Returns
 // false when the application should exit.
+constexpr std::uint32_t kPageMissionSelect = 0x4000001C;
+constexpr std::uint32_t kPageMainMenu = 0x40000002;
+
+// The PS2 disc ships opening PSS files for these seven campaign entries.
+constexpr std::uint32_t mission_opening_movie(std::uint32_t level) {
+    switch (level) {
+    case 0x07000001: case 0x07000005: case 0x07000009: case 0x0700000c:
+    case 0x07000011: case 0x07000014:
+        return level + 0x00100000;
+    case 0x0700001b:
+        return 0x07100018;  // Equinox's video uses the earlier space-station map number.
+    default:
+        return 0;
+    }
+}
+
 bool run_frontend(AppContext& ctx, Window& window, ui::Renderer& ui, ui::TextRenderer& text, AppConfig& cfg,
                   audio::AudioSystem* audio, const std::string& press, const std::string& shot,
                   const std::optional<std::uint32_t>& first_page, FrontendResult& out, bool match_takes_shot = false) {
     Frontend frontend(ctx.assets, ctx.menu, &ctx.mp_data, &ctx.sp_data);
+    if (auto profile = load_profile(cfg.profile.empty() ? "Bond" : cfg.profile))
+        frontend.set_profile(std::move(*profile));
+    frontend.set_mission_difficulty(cfg.difficulty + 1);
     sync_config_to_frontend(cfg, frontend);
     frontend.open(FrontendMode::MainMenu, first_page);
     MenuBackground background(ctx.gamedir);
     background.advance();
     FrontendPads pads;
     ui::select_prompts(0, InputContext::Menu);
-    bool trace = true;
     std::uint32_t last_page = 0;
     auto play_sounds = [&] {
         if (!audio) return;
-        for (ui::MenuSound s : frontend.take_sounds()) {
-            const std::uint32_t id = menu_sound_sfx(s);
-            if (id != 0) audio->play_sfx(id);
-        }
+        pump_menu_sounds(frontend.take_sounds(), [audio](std::uint32_t id) { audio->play_sfx(id); });
+        audio->update();
         audio->update();
     };
     if (!press.empty() || !shot.empty()) {
@@ -237,9 +255,15 @@ bool run_frontend(AppContext& ctx, Window& window, ui::Renderer& ui, ui::TextRen
         return false;
     }
     SDL_Gamepad* gamepad = input_devices().gamepads().empty() ? nullptr : input_devices().gamepads().front();
+    SDL_PumpEvents();
+    pads.sample(frontend, 0, true);
     double accumulator = 0;
     Uint64 last = SDL_GetTicksNS();
     bool quit_app = false;
+    // Results owns the Bond cue and hands the same playing instance to the mission wheel.
+    const bool keeps_victory_theme = first_page == kPageMissionSelect && audio &&
+                                     audio->is_sfx_playing(kMenuBondTheme);
+    if (!keeps_victory_theme) play_menu_music(audio, kMenuNightfireTheme, cfg.music_volume);
     while (!frontend.wants_close() && !quit_app) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
@@ -251,16 +275,20 @@ bool run_frontend(AppContext& ctx, Window& window, ui::Renderer& ui, ui::TextRen
         while (accumulator >= 1.0 / 30.0) {
             pads.sample(frontend);
             background.advance();
+            play_sounds();
             // Movie pages hand their PSS id to the game (fallback transition when missing).
             if (std::uint32_t movie = frontend.take_movie_request()) {
+                stop_menu_music(audio);
                 MovieScreen screen(window, ui, text, audio, gamepad, ctx.gamedir);
                 screen.play(movie);
                 frontend.movie_finished();
+                play_menu_music(audio, kMenuNightfireTheme, cfg.music_volume);
             }
             accumulator -= 1.0 / 30.0;
         }
-        if (trace && frontend.page_id() != last_page) {
+        if (frontend.page_id() != last_page) {
             last_page = frontend.page_id();
+            if (last_page == kPageMainMenu) play_menu_music(audio, kMenuNightfireTheme, cfg.music_volume);
             std::printf("frontend page 0x%08x\n", last_page);
         }
         int w, h;
@@ -295,6 +323,10 @@ bool run_frontend(AppContext& ctx, Window& window, ui::Renderer& ui, ui::TextRen
     const PlayerOptions& p = frontend.player_options();
     cfg.controller_style = p.controller_style;
     cfg.invert_y = p.invert_y;
+    if (frontend.result().action == FrontendResult::Action::StartMission) {
+        cfg.profile = frontend.profile_name();
+        cfg.difficulty = std::clamp(frontend.result().difficulty - 1, 0, 2);
+    }
     save_config(config_path(), cfg);
     ui.set_pillarbox(cfg.pillarbox);
     report_result(frontend.result());
@@ -309,6 +341,7 @@ struct Args {
     // Session selection (empty = boot to the frontend).
     std::string mission;
     int difficulty = -1;
+    std::string checkpoint;
     std::vector<std::pair<int, int>> channels;  // --channel CH=VAL presets (nfgame debug hook)
     bool mp = false;
     std::vector<std::string> mp_args;
@@ -318,6 +351,8 @@ struct Args {
     long frames = -1;
     int logic_hz = 60;
     std::string shot;
+    int lighting = -1;
+    std::string debug;   // --debug mission,collision,markers,kill=N
     std::string inputs;
     std::string press;
     std::optional<std::uint32_t> first_page;  // start on a menu page, skipping title/movie navigation
@@ -368,6 +403,7 @@ bool parse_args(int argc, char** argv, Args& a) {
         if (v == "--help" || v == "-h") a.help = true;
         else if (v == "--mission") need(a.mission);
         else if (v == "--difficulty" && i + 1 < argc) a.difficulty = std::atoi(argv[++i]);
+        else if (v == "--checkpoint" && i + 1 < argc) a.checkpoint = argv[++i];
         else if (v == "--channel" && i + 1 < argc) {  // debug: preset a mission switch channel (CH=VAL)
             const std::string spec = argv[++i];
             const auto eq = spec.find('=');
@@ -421,6 +457,13 @@ bool parse_args(int argc, char** argv, Args& a) {
         }
         else if (v == "--frames" && i + 1 < argc) a.frames = std::atol(argv[++i]);
         else if (v == "--shot") need(a.shot);
+        else if (v == "--lighting") {  // original | enhanced, this run only
+            std::string mode;
+            need(mode);
+            if (mode != "original" && mode != "enhanced") throw std::runtime_error("--lighting must be original or enhanced");
+            a.lighting = mode == "enhanced";
+        }
+        else if (v == "--debug") need(a.debug);
         else if (v == "--inputs") need(a.inputs);
         else if (v == "--press") need(a.press);
         else if (v == "--page" && i + 1 < argc)
@@ -449,7 +492,7 @@ bool parse_args(int argc, char** argv, Args& a) {
                  takes_value("--spawn") || takes_value("--handicap") || takes_value("--seed") ||
                  takes_value("--bot-char") || takes_value("--cam") || takes_value("--follow-bot") ||
                  takes_value("--inputs2") || takes_value("--inputs3") || takes_value("--inputs4") ||
-                 takes_value("--ruleset")) &&
+                 takes_value("--ruleset") || takes_value("--mini-vehicles")) &&
                 i + 1 < argc) {
                 a.mp_args.push_back(argv[++i]);
                 if (last == "--cam") {
@@ -514,8 +557,8 @@ std::vector<nf::net::MatchConfig> make_host_rotation(const AppContext& ctx, cons
 
 void usage(const char* prog) {
     std::fprintf(stderr,
-                 "usage: %s [<gamedir>] [--mission level.bin [--difficulty 0|1|2] [--channel CH=VAL]] [--mp MAP_OPTS] "
-                 "[--drive name [--car name]] [--movie hexid] [--logic-hz 30|60] [--frames N] [--shot out.bmp] "
+                 "usage: %s [<gamedir>] [--mission level.bin [--difficulty 1|2|3] [--channel CH=VAL]] [--mp MAP_OPTS] "
+                 "[--drive name [--car name] [--difficulty 1|2|3]] [--movie hexid] [--logic-hz 30|60] [--lighting original|enhanced] [--debug LIST] [--frames N] [--shot out.bmp] "
                  "[--inputs file] [--press a,b,...] [--page 0x40000002] [--size WIDTHxHEIGHT] [--mute] [--give ID] "
                  "[--prompts ps|xbox|keyboard] [--virtual-pads xbox,ps,...] [--hold pad0:r1,...]\n"
                  "[--local-players 1..4] [--net-sim-loss 0..100] [--net-sim-latency ms] [--net-sim-jitter] joins a network server.\n"
@@ -524,7 +567,17 @@ void usage(const char* prog) {
                  "  --online-master IPv4[:port] adds the registry to that join screen; --listen-port and "
                  "--host-time-limit configure a listen host.\n"
                  "  --mp options: nfgame set (--mode/--players/--bots/--frag-limit/--time-limit/--weapons/...).\n"
-                 "  --give ID: debug equip (scoped-capture hook): give + select the weapon at session start.\n",
+                 "  --debug mission,collision,markers,kill=N: start with the F7 / F8 / F9 overlays on; kill=N kills the\n"
+                 "    NPCs within 40 m at logic tick N. In a mission F9 shows lights, start points, NPC and pickup\n"
+                 "    placements; F10 kills the NPC under the crosshair.\n"
+                 "  --give ID: debug equip (scoped-capture hook): give + select the weapon at session start.\n"
+                 "  --checkpoint truck|library|safe|gondola: start an Exchange debug checkpoint.\n"
+                 "  --checkpoint mayhew-escort|mayhew-computer|geishas|pond|dragon-safe|servants|assassin: start a Double Cross debug checkpoint.\n"
+                 "  --checkpoint phoenix-stairwell|phoenix-stair-exit|phoenix-offices|phoenix-shaft|phoenix-lobby: start a Phoenix Fire debug checkpoint.\n"
+                 "  --checkpoint countdown-rook: start Countdown at the Rook encounter.\n"
+                 "  --drive alps --checkpoint garage|forest|gate|bridge|chalet|pursuit|lower-forest: start Alpine Escape there.\n"
+                 "  --drive alps2 --checkpoint start|village|market|bridge-jump|ice-lake|airstrip: start Enemies Vanquished there.\n"
+                 "  --drive paris --checkpoint helicopter|chase|roadblock|quays|final-pursuit: start Paris Prelude there.\n",
                  prog);
 }
 
@@ -557,6 +610,17 @@ int run(int argc, char** argv) {
         save_config(config_path(), cfg);
     }
     cfg.logic_hz = args.logic_hz;
+    cfg.lighting_override = args.lighting;
+    for (std::string_view rest = args.debug; !rest.empty();) {
+        const auto comma = rest.find(',');
+        const std::string_view token = rest.substr(0, comma);
+        rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+        if (token == "mission") cfg.sp_debug_mission = true;
+        else if (token == "collision") cfg.sp_debug_collision = true;
+        else if (token == "markers") cfg.sp_debug_markers = true;
+        else if (token.starts_with("kill=")) cfg.sp_debug_kill_tick = std::atol(std::string(token.substr(5)).c_str());
+        else throw std::runtime_error("--debug takes mission, collision, markers, kill=N");
+    }
     if (args.password.size() > nf::net::kMaxPasswordBytes)
         throw std::runtime_error("--password is limited to 64 bytes");
     if (args.browse_lan || args.browse_master || !args.direct_lookup.empty()) {
@@ -621,7 +685,9 @@ int run(int argc, char** argv) {
                         !args.movie.empty() || !args.connect.empty();
     const bool headless_opts = args.frames >= 0 || !args.shot.empty() || !args.press.empty() || !args.inputs.empty();
     const bool hidden = (direct && headless_opts) || (!direct && (!args.press.empty() || !args.shot.empty()));
-    Window window("nightfire", args.width, args.height, hidden);
+    Window window("nightfire", args.width, args.height, hidden, cfg.msaa_samples);
+    if (cfg.msaa_samples != 0)
+        std::printf("MSAA samples: %d active (%d requested)\n", window.msaa_samples(), cfg.msaa_samples);
 
     // Frontend menu audio (best effort: the shared SFX ids, volumes from the settings).
     SoundArchive archive(args.gamedir);
@@ -630,6 +696,10 @@ int run(int argc, char** argv) {
     menu_audio.set_music_volume(cfg.music_volume);
     audio::AudioSystem* menu_audio_ptr = args.mute ? nullptr : &menu_audio;
     if (menu_audio_ptr && !menu_audio_ptr->open_device()) menu_audio_ptr = nullptr;
+    if (menu_audio_ptr) {
+        menu_audio.load_bank_hash(kMenuNightfireBank);
+        menu_audio.load_bank_hash(kMenuBondBank);
+    }
     ui::Renderer ui(ctx->assets.sprites);
     apply_settings(cfg, window, ui, menu_audio_ptr);
     {
@@ -697,25 +767,44 @@ int run(int argc, char** argv) {
         screen.play(id, args.shot, args.frames);
         return 0;
     }
-    if (!args.mission.empty()) {
+    if (!args.mission.empty() || (!args.checkpoint.empty() && args.drive.empty())) {
         SpLaunch launch{args.mission, args.difficulty >= 0 ? args.difficulty : cfg.difficulty + 1, args.channels,
                         args.give};
-        SpSession session(*ctx, window, ui, text, launch, cfg);
-        if (!session.ready()) return 1;
-        if (args.frames >= 0 || !args.shot.empty() || !args.inputs.empty()) {
-            SpHeadless h;
-            h.frames = args.frames >= 0 ? args.frames : 300;
-            h.shot = args.shot;
-            h.inputs = args.inputs;
-            session.run_headless(h);
-            return 0;
+        if (!args.checkpoint.empty()) {
+            auto checkpoint = checkpoint_launch(args.checkpoint, launch.difficulty);
+            if (!checkpoint) {
+                std::fprintf(stderr, "nightfire: unknown checkpoint '%s'\n", args.checkpoint.c_str());
+                return 2;
+            }
+            launch = std::move(*checkpoint);
         }
+        const bool scripted = args.frames >= 0 || !args.shot.empty() || !args.inputs.empty();
+        SpHeadless h{args.frames >= 0 ? args.frames : 300, args.shot, args.inputs};
+        bool show_mission_select = false;
         while (true) {
-            const SpResult r = session.run_interactive();
+            SpSession session(*ctx, window, ui, text, launch, cfg, menu_audio_ptr);
+            launch.section_load.reset();
+            if (!session.ready()) return 1;
+            const SpResult r = scripted ? session.run_headless(h) : session.run_interactive();
+            if (!r.checkpoint.empty()) launch = *checkpoint_launch(r.checkpoint, launch.difficulty);
             if (r.exit == SpExit::Restart) continue;
-            break;
+            if (r.exit == SpExit::MissionSelect) {
+                args.first_page = kPageMissionSelect;
+                cfg.difficulty = std::clamp(launch.difficulty - 1, 0, 2);
+                show_mission_select = true;
+                break;
+            }
+            if (r.exit != SpExit::NextMission || (r.next_level & 0x0F000000) != 0x07000000) break;
+            char bin[16];
+            std::snprintf(bin, sizeof(bin), "%08x.bin", r.next_level);
+            launch = SpLaunch{bin, launch.difficulty, {}, -1, r.inventory, r.entry_channel, r.bond_count};
+            launch.carried_channels = r.carried_channels;
+            launch.stats = r.stats;
+            launch.play_frames = r.play_frames;
+            launch.section_load = r.section_load;
+            h.inputs.clear();
         }
-        return 0;
+        if (!show_mission_select) return 0;
     }
     if (args.mp) {
         MpDirect direct_mp;
@@ -757,7 +846,21 @@ int run(int argc, char** argv) {
         return 0;
     }
     if (!args.drive.empty()) {
-        DriveSessionApp session(*ctx, window, ui, text, args.drive, args.car, cfg);
+        std::optional<driving::DrivingCheckpoint> checkpoint;
+        if (!args.checkpoint.empty()) {
+            const auto* level = driving::find_level(args.drive);
+            const auto options = driving::driving_checkpoints(level ? level->name : std::string_view{});
+            const auto option = std::ranges::find(options, args.checkpoint, &driving::DrivingCheckpointOption::key);
+            if (option == std::end(options)) {
+                std::fprintf(stderr, "nightfire: unknown checkpoint '%s' for %s\n", args.checkpoint.c_str(), args.drive.c_str());
+                return 2;
+            }
+            checkpoint = option->checkpoint;
+        }
+        // --difficulty counts from 1 like the missions on foot; without it the saved setting applies.
+        AppConfig drive_cfg = cfg;
+        if (args.difficulty >= 0) drive_cfg.difficulty = std::clamp(args.difficulty - 1, 0, 2);
+        DriveSessionApp session(*ctx, window, ui, text, args.drive, args.car, drive_cfg, args.mute, checkpoint, menu_audio_ptr);
         if (!session.ready()) return 1;
         if (args.frames >= 0 || !args.shot.empty() || !args.inputs.empty()) {
             DriveHeadless h;
@@ -767,17 +870,46 @@ int run(int argc, char** argv) {
             session.run_headless(h);
             return 0;
         }
+        bool show_mission_select = false;
         while (true) {
             const DriveResult r = session.run_interactive();
             if (r.exit == DriveExit::Restart) continue;
+            if (r.exit == DriveExit::MissionSelect) {
+                args.first_page = kPageMissionSelect;
+                show_mission_select = true;
+            }
             break;
         }
-        return 0;
+        if (!show_mission_select) return 0;
     }
 
     // ---- full game loop: frontend -> session -> results -> frontend ----
     // A mission win chains into the next sp_level row (ACTION level or driving mission).
     std::uint32_t pending_level = 0;  // nonzero: skip the frontend and launch this sp_level id
+    MissionSystem::Inventory pending_inventory;
+    std::uint16_t pending_entry = 0;
+    std::optional<MissionSystem::ChannelTable> pending_channels;
+    std::uint32_t pending_bond_count = 0;
+    int pending_difficulty = cfg.difficulty + 1;
+    PlrStats pending_stats;
+    std::uint64_t pending_play_frames = 0;
+    std::shared_ptr<SectionLoad> pending_section_load;
+    const auto continue_mission = [&](const SpResult& r, int difficulty) {
+        if (r.exit == SpExit::MissionSelect) {
+            args.first_page = kPageMissionSelect;
+            cfg.difficulty = std::clamp(difficulty - 1, 0, 2);
+        } else if (r.exit == SpExit::NextMission) {
+            pending_level = r.next_level;
+            pending_inventory = r.inventory;
+            pending_entry = r.entry_channel;
+            pending_channels = r.carried_channels;
+            pending_bond_count = r.bond_count;
+            pending_stats = r.stats;
+            pending_play_frames = r.play_frames;
+            pending_section_load = r.section_load;
+            pending_difficulty = difficulty;
+        }
+    };
     while (true) {
         if (pending_level == 0) {
             FrontendResult result;
@@ -798,8 +930,11 @@ int run(int argc, char** argv) {
             args.first_page.reset();
             args.shot.clear();
             if (result.action == FrontendResult::Action::Quit) return 0;
+            if (result.action != FrontendResult::Action::OpenSettings) stop_menu_music(menu_audio_ptr);
             if (result.action == FrontendResult::Action::OpenSettings) {
+                const int old_volume = cfg.music_volume;
                 run_settings(*ctx, window, ui, text, cfg, menu_audio_ptr, menu_press, menu_shot);
+                if (cfg.music_volume != old_volume) stop_menu_music(menu_audio_ptr);
                 if (!frontend_live) return 0;
                 args.first_page = 0x40000002;   // back on the main menu
                 continue;
@@ -940,24 +1075,38 @@ int run(int argc, char** argv) {
                 continue;
             }
             if (result.action == FrontendResult::Action::StartMission) {
+                if (const auto movie = mission_opening_movie(result.level_id)) {
+                    const auto& pads = input_devices().gamepads();
+                    MovieScreen screen(window, ui, text, menu_audio_ptr, pads.empty() ? nullptr : pads.front(),
+                                       ctx->gamedir);
+                    screen.play(movie, {}, -1, !args.mute);
+                    if (SDL_HasEvent(SDL_EVENT_QUIT)) return 0;
+                }
                 // The mission map can also name a driving mission: launch it on the DRIVING side.
-                if (driving::find_level(result.level_bin)) {
-                    DriveSessionApp drive(*ctx, window, ui, text, result.level_bin, "", cfg);
+                if (const auto* mission = driving::driving_mission_for_id(result.level_id)) {
+                    AppConfig driving_cfg = cfg;
+                    driving_cfg.difficulty = std::clamp(result.difficulty - 1, 0, 2);
+                    DriveSessionApp drive(*ctx, window, ui, text, std::string(mission->name), "", driving_cfg,
+                                          args.mute, std::nullopt, menu_audio_ptr);
                     if (drive.ready()) {
                         while (true) {
                             const DriveResult dr = drive.run_interactive();
-                            if (dr.exit != DriveExit::Restart) break;
+                            if (dr.exit == DriveExit::Restart) continue;
+                            if (dr.exit == DriveExit::MissionSelect)
+                                continue_mission(SpResult{SpExit::MissionSelect}, result.difficulty);
+                            break;
                         }
                     }
                     continue;
                 }
                 SpLaunch launch{result.level_bin, result.difficulty, {}};
                 while (true) {
-                    SpSession session(*ctx, window, ui, text, launch, cfg);
+                    SpSession session(*ctx, window, ui, text, launch, cfg, menu_audio_ptr);
                     if (!session.ready()) break;
                     const SpResult r = session.run_interactive();
+                    if (!r.checkpoint.empty()) launch = *checkpoint_launch(r.checkpoint, launch.difficulty);
                     if (r.exit == SpExit::Restart) continue;
-                    if (r.exit == SpExit::NextMission) pending_level = r.next_level;
+                    continue_mission(r, launch.difficulty);
                     break;
                 }
             } else if (result.action == FrontendResult::Action::StartMultiplayer && result.launch) {
@@ -1003,34 +1152,41 @@ int run(int argc, char** argv) {
         const std::uint32_t chained = pending_level;
         pending_level = 0;
         if ((chained & 0x0F000000) == 0x09000000) {
-            static const std::pair<std::uint32_t, const char*> kDriveMissions[] = {
-                {0x09000001, "paris"},      // MIS01
-                {0x09000002, "alps"},       // MIS3 SnowMobile (docs/driving-missions.md)
-                {0x09000003, "alps2"},      // MIS4 Alps chase
-                {0x09000005, "underwater"},  // MIS11
-                {0x09000006, "jungle1"}};   // MIS13A (chains to 13B/13C internally)
-            const char* name = nullptr;
-            for (const auto& [id, n] : kDriveMissions) {
-                if (id == chained) name = n;
-            }
-            if (!name) continue;  // unmapped driving row: back to the frontend
-            DriveSessionApp drive(*ctx, window, ui, text, name, "", cfg);
+            const auto* mission = driving::driving_mission_for_id(chained);
+            if (!mission) continue;
+            AppConfig driving_cfg = cfg;
+            driving_cfg.difficulty = std::clamp(pending_difficulty - 1, 0, 2);
+            DriveSessionApp drive(*ctx, window, ui, text, std::string(mission->name), "", driving_cfg,
+                                  args.mute, std::nullopt, menu_audio_ptr);
             if (!drive.ready()) continue;
             while (true) {
                 const DriveResult dr = drive.run_interactive();
-                if (dr.exit != DriveExit::Restart) break;
+                if (dr.exit == DriveExit::Restart) continue;
+                if (dr.exit == DriveExit::MissionSelect)
+                    continue_mission(SpResult{SpExit::MissionSelect}, pending_difficulty);
+                break;
             }
             continue;
         }
         char bin[16];
         std::snprintf(bin, sizeof(bin), "%08x.bin", chained);
-        SpLaunch launch{bin, cfg.difficulty + 1, {}};
+        SpLaunch launch{bin, pending_difficulty, {}, -1, std::move(pending_inventory), pending_entry,
+                        pending_bond_count};
+        launch.stats = std::exchange(pending_stats, {});
+        launch.play_frames = std::exchange(pending_play_frames, 0);
+        launch.section_load = std::move(pending_section_load);
+        launch.carried_channels = std::exchange(pending_channels, std::nullopt);
+        pending_inventory = {};
+        pending_entry = 0;
+        pending_bond_count = 0;
         while (true) {
-            SpSession session(*ctx, window, ui, text, launch, cfg);
+            SpSession session(*ctx, window, ui, text, launch, cfg, menu_audio_ptr);
+            launch.section_load.reset();
             if (!session.ready()) break;
             const SpResult r = session.run_interactive();
+            if (!r.checkpoint.empty()) launch = *checkpoint_launch(r.checkpoint, launch.difficulty);
             if (r.exit == SpExit::Restart) continue;
-            if (r.exit == SpExit::NextMission) pending_level = r.next_level;
+            continue_mission(r, launch.difficulty);
             break;
         }
     }

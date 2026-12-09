@@ -50,7 +50,6 @@ struct Frontend::Impl : ui::MenuHost {
     PauseInfo pause_info;
     PlayerOptions player_options;    // controller style / Y-inversion (pause CONTROLS tab, P_CNCONTROLS)
     bool quit_confirm = false;       // cGpffff8c5b: the confirm box asks about quitting (else restarting)
-    bool ignore_accept = false;      // cGpffff8c5c
     GameOptions options;             // session options (options/AV/controls/MP-options/screen pages)
     MissionResults mission_results;  // mission results screens (P_NFRESULTS and friends)
     DebriefInfo debrief;             // P_MPDEBRIEFING table
@@ -61,6 +60,8 @@ struct Frontend::Impl : ui::MenuHost {
     void apply_profile(Profile profile);
     bool save_profile_snapshot();
     std::map<std::uint32_t, int> tweaks;     // P_TWEAKS/P_TWEAKS2 cheats by control id (C_CH*)
+    std::string keypad_digits;
+    bool p_lock_keypad(ui::Control&, const ui::Msg&);
     std::string name_entry;          // P_CNNAME letter grid buffer (max 8 chars)
     bool av_confirmed = false;       // P_CNAVOPTIONS confirm keeps slider/radio edits
     int screen_entry_x = 0, screen_entry_y = 0;  // P_SCREENADJUST entry values (0x6b restores)
@@ -230,6 +231,7 @@ struct Frontend::Impl : ui::MenuHost {
     std::vector<WheelItem> ds_option_items() const;
     bool p_dossier(ui::Control&, const ui::Msg&);
     bool c_sb_dossier(ui::Control&, const ui::Msg&);
+    bool c_rb_ds_records(ui::Control&, const ui::Msg&);
     bool p_ds_weapons(ui::Control&, const ui::Msg&);
     bool p_ds_gadgets(ui::Control&, const ui::Msg&);
     bool c_sb_ds_weapons(ui::Control&, const ui::Msg&);

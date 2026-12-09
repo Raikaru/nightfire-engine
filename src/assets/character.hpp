@@ -49,13 +49,10 @@ struct SkinnedMesh {
     // vertex owns `morph_targets` consecutive position deltas, one per target.
     std::uint32_t morph_targets = 0;
     std::vector<std::array<float, 3>> morph_deltas;
-    // Box 0 flags +0x34 bit 0, like GfxMesh::envmap: the skin VU variant builds ST from the camera axes
-    // (FillMatrixChainSkin always uploads them). Set by CharacterBank from the model's box.
-    bool envmap = false;
     std::size_t triangles() const;
 };
 
-// Box 0 flags +0x34 bit 0 of a map-chunk model: environment-mapped (FillMatrixChainRot / the skin VU variant).
+// Box 0 flags +0x34 bit 0 of a map-chunk model: environment-map flag read by FillMatrixChainRot.
 bool model_envmapped(const Model& model);
 
 // The (at most eight) strongest facial weights, ascending by target index (AnimObjectDraw -> Morph_Index /
@@ -160,6 +157,12 @@ struct LightZone {
     Vec3 lo, hi;                               // cel bounding box (model box through the placement)
     std::array<std::uint8_t, 3> ambient{}, ambient_off{};
     std::uint8_t channel = 0;
+    // parseentity_fixup_entity (0x1d0390): param 3 sets cel flag 0x10000000 (enclosed), and a room
+    // (class 0xC047) keeps param 9 at cel+152, its reverb amount. A water area (0xC023) has the
+    // underwater marker there instead.
+    bool enclosed = false;
+    bool water = false;
+    std::int16_t reverb = 0;
     std::size_t chunk = SIZE_MAX, instance = SIZE_MAX;
 };
 
@@ -198,10 +201,12 @@ public:
 
     const std::vector<ChunkFile>& chunks() const { return chunks_; }
     std::size_t animation_bins() const { return bins_.size() - 1; }
+    std::size_t local_chunk_count() const { return chunks_.size() - shared_meshes_.size(); }
     const std::map<std::uint16_t, Skeleton>& skeletons() const { return skeletons_; }
     const std::map<std::uint32_t, SkinDef>& skins() const { return skins_; }
     const std::map<std::uint32_t, AnimSeq>& sequences() const { return seqs_; }
     const std::map<std::uint32_t, AnimScript>& scripts() const { return scripts_; }
+    const std::map<std::uint32_t, Bytes>& cutscenes() const { return cutscenes_; }
     const std::vector<LightZone>& light_zones() const { return zones_; }
     // The room cel containing `pos` (build_FindCel): candidates are the zones whose box contains it (original
     // order, at most 64); one candidate wins directly, otherwise each candidate's geometry is ray-tested
@@ -241,12 +246,16 @@ public:
     const GfxMesh& static_mesh(ModelRef r);
 
 private:
+    friend std::unique_ptr<CharacterBank> open_character_bank(GameFiles&, const std::string&);
+    void add_shared_skin(Bytes source, std::uint32_t skin_hash, std::uint32_t model_chunk);
     std::vector<std::vector<std::uint8_t>> bins_;   // world bin first; entries below point into these
+    std::vector<std::vector<std::uint8_t>> shared_meshes_;  // backing storage for appended chunks
     std::vector<ChunkFile> chunks_;
     std::map<std::uint16_t, Skeleton> skeletons_;
     std::map<std::uint32_t, SkinDef> skins_;
     std::map<std::uint32_t, AnimSeq> seqs_;
     std::map<std::uint32_t, AnimScript> scripts_;
+    std::map<std::uint32_t, Bytes> cutscenes_;
     std::vector<MapLight> lights_;
     std::vector<LightZone> zones_;
     std::unordered_map<std::uint32_t, ModelRef> by_hash_;
@@ -304,6 +313,8 @@ public:
     // play: replaces every body layer (AnimListDelete + AnimScriptAppend); `speed` is the layer's frames per tick
     // (AnimScriptAddSpeed: Player_Wire plays its shimmy scripts at 1.2).
     bool play(std::uint32_t clip, bool loop = true, float speed = 1.0f);
+    // Cutscene actor: hold the final frame and sample any authored facial sequence on the body script's clock.
+    bool play_cutscene(std::uint32_t clip);
     // blend_to: keeps the running layers, fading them out over `frames` (AnimScriptAppendBlend).
     bool blend_to(std::uint32_t clip, float frames = kBlendFrames, bool loop = true);
     // Bind pose: no layers, skinning matrices are the identity.
@@ -443,6 +454,7 @@ private:
         // exempt). Distance still accumulates, blends still step, no events fire.
         bool fresh = true;
         bool strafe = false;
+        bool cutscene = false;
         const DistanceTable* table = nullptr;
         bool anim_set = false;                 // created by update_locomotion
         float weight() const { return blend_time / blend_duration; }

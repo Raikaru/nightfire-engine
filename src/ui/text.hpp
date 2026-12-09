@@ -59,7 +59,7 @@ public:
     static PromptGlyphs* prompts() { return prompts_; }
 
 private:
-    TextMetrics layout(float x, float y, std::string_view text, const TextStyle& style, Color color, bool emit);
+    TextMetrics layout(float x, float y, std::string_view text, const TextStyle& style, Color color, bool emit, bool inline_colors = true);
 
     Renderer* renderer_ = nullptr;
     const FontSet& fonts_;

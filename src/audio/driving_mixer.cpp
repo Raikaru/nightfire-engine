@@ -190,6 +190,7 @@ struct DrivingAudio::Impl {
     };
 
     std::mutex mu;
+    bool paused = false;
     std::vector<LoadedBank> banks;
     std::map<std::pair<const EaBank*, std::size_t>, std::shared_ptr<const EaSample>> decoded;
     std::vector<Voice> voices;
@@ -219,6 +220,13 @@ struct DrivingAudio::Impl {
             if (!slot) continue;
             if (const EaSound* s = b.bank->find(static_cast<std::size_t>(*slot))) return Found{&b, s};
         }
+        return std::nullopt;
+    }
+    std::optional<Found> find_vehicle_sample(std::string_view role, std::string_view name) const {
+        if (auto sample = find_by_name(role, name)) return sample;
+        // The snow2a bank uses alp-prefixed names for the ice skid slots.
+        if (name == "SFX_iceskidfront") return find_by_name(role, "SFX_alp_iceskidFront");
+        if (name == "SFX_iceskidback") return find_by_name(role, "SFX_alp_iceskidBack");
         return std::nullopt;
     }
     SampleInfo info_of(const Found& f) {
@@ -276,6 +284,10 @@ struct DrivingAudio::Impl {
     // --- rendering -------------------------------------------------------------------------------------------
     void render(std::int16_t* out, std::size_t frames) {
         std::lock_guard lock(mu);
+        if (paused) {
+            std::fill_n(out, frames * 2, 0);
+            return;
+        }
         acc.assign(frames * 2, 0.0f);
         for (Voice& v : voices) {
             if (!v.playing) {
@@ -348,6 +360,17 @@ DrivingAudio::VoiceId DrivingAudio::play_sample(std::string_view role, std::stri
     return impl_->start(impl_->find_by_name(role, name), p);
 }
 
+DrivingAudio::VoiceId DrivingAudio::play_bank_sample(std::string_view bank, std::string_view name, const PlayParams& p) {
+    std::lock_guard lock(impl_->mu);
+    for (const auto& b : impl_->banks) {
+        if (!iequals(b.path, bank)) continue;
+        const auto slot = b.index->lookup_untagged(name);
+        if (!slot) continue;
+        if (const EaSound* s = b.bank->find(static_cast<std::size_t>(*slot))) return impl_->start(Impl::Found{&b, s}, p);
+    }
+    return 0;
+}
+
 DrivingAudio::VoiceId DrivingAudio::play_slot(std::string_view role, int slot, const PlayParams& p) {
     std::lock_guard lock(impl_->mu);
     return impl_->start(impl_->find_by_slot(role, slot), p);
@@ -385,7 +408,8 @@ void DrivingAudio::start_vehicle(const VehicleConfig& cfg) {
         const auto v = static_cast<VehicleVoice>(i);
         if (v == VehicleVoice::RoadNoise) continue;
         const VoiceSource src = voice_source(v, cfg.player_skids);
-        if (auto f = impl_->find_by_name(src.bank_role, src.name)) link.voice[i] = impl_->add_voice(*f, true, false).id;
+        if (auto f = impl_->find_vehicle_sample(src.bank_role, src.name))
+            link.voice[i] = impl_->add_voice(*f, true, false).id;
     }
     impl_->bind_road_noise(link);
 }
@@ -462,6 +486,11 @@ void DrivingAudio::render(std::int16_t* out, std::size_t frames) { impl_->render
 
 bool DrivingAudio::open_device() { return impl_->sink.open(); }
 void DrivingAudio::close_device() { impl_->sink.close(); }
+
+void DrivingAudio::set_paused(bool paused) {
+    std::lock_guard lock(impl_->mu);
+    impl_->paused = paused;
+}
 const std::string& DrivingAudio::last_error() const { return impl_->sink.error(); }
 
 }  // namespace nf::audio

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
@@ -11,6 +12,8 @@
 #include "core/math.hpp"
 
 namespace nf {
+
+class RoomMap;
 
 // Static-level collision, a port of ACTION.ELF's Collide_* / Intersect_* family.
 //
@@ -58,6 +61,7 @@ struct CylinderQuery {
     // Placement (Level::placements() index) whose collision is skipped: HITTEST+0x78, the object the
     // capsule must ignore (Player_CollWire stores the wire it hangs on there).
     std::size_t ignore = SIZE_MAX;
+    int tracked_room = -1;  // player cel for queries in overlapping room bounds
 };
 
 struct CylinderResult {
@@ -99,6 +103,7 @@ struct PlaceResult {
 
 class CollisionWorld {
 public:
+    CollisionWorld();
     // Parses the coll_data_new block of every world placement (map_data_static flag 0x8000: the
     // original's cels) and builds their world-space bounds. Placements without collision, and the
     // object-class statics (spawn markers, props, pickups: parsemap_create_dynamic_objects), are
@@ -114,7 +119,9 @@ public:
     CollisionWorld& operator=(CollisionWorld&&) noexcept;
 
     // Collide_RayIntersect: all hits of the segment from->to, ascending by distance (empty = none).
-    std::vector<CollisionHit> ray_hits(const Vec3& from, const Vec3& to, unsigned pick, unsigned hit = 0) const;
+    std::vector<CollisionHit> ray_hits(const Vec3& from, const Vec3& to, unsigned pick, unsigned hit = 0,
+                                       bool use_portals = true) const;
+    void set_room_map(const RoomMap& rooms) { rooms_ = &rooms; }
     std::optional<CollisionHit> ray(const Vec3& from, const Vec3& to, unsigned pick, unsigned hit = 0) const;
 
     // Collide_LineOfSight: true when nothing blocks the segment (pick | 4, hit = kFirstHit).
@@ -126,10 +133,11 @@ public:
     // Player_FeetOnPoint. `pos` = obj+0x30, `top` = HITTEST+0x30 after the cylinder pass,
     // `up` = Mat_GetUp(obj+0x90), `stand_height` = collbody+0xCC, `contact` = CylinderResult::contact.
     FeetResult feet_on_point(const Vec3& pos, const Vec3& top, const Vec3& up, float stand_height,
-                             unsigned contact) const;
+                             unsigned contact, unsigned extra_pick = 0) const;
 
     // build_PointOnFloor: casts `pos` along `dir` (default straight down) for `range` and returns the hit point.
-    std::optional<Vec3> point_on_floor(const Vec3& pos, float range, const Vec3& dir = {0, -1, 0}) const;
+    std::optional<Vec3> point_on_floor(const Vec3& pos, float range, const Vec3& dir = {0, -1, 0},
+                                      unsigned extra_pick = 0) const;
 
     // Collide_PlaceObject (GT_DeployMiniGun): drops `pos` onto the surface under `frame.up`, offsets
     // it by `height` along the surface normal and checks the surrounding triangles are flat enough
@@ -146,6 +154,18 @@ public:
         const Mat4& transform;       // model -> world
     };
     Solid solid(std::size_t i) const;
+    // Replace a dynamic prop's collision at its authored transform.
+    void set_object_model(const Level& level, std::size_t placement, std::size_t model);
+    void add_model(const Level& level, std::size_t handle, std::size_t chunk, std::size_t model,
+                   const Mat4& transform, std::optional<std::uint8_t> material = std::nullopt);
+    // A thin sheet (a glass pane) that rays must hit from either face: the stored triangles face one way
+    // and ray tests cull back faces.
+    void add_two_sided_model(const Level& level, std::size_t handle, std::size_t chunk, std::size_t model,
+                             const Mat4& transform);
+    void add_floor(std::size_t handle, const Mat4& transform, const Vec3& min, const Vec3& max);
+    void move_model(std::size_t handle, const Mat4& transform);
+    void set_model_enabled(std::size_t handle, bool enabled);
+    Vec3 carry_point(std::size_t handle, const Mat4& next, const Vec3& point) const;
 
     // Instrumentation for tools.
     struct Stats {
@@ -155,9 +175,12 @@ public:
 
 private:
     CollisionWorld(Level& level, std::optional<std::span<const std::uint32_t>> object_classes);
+    void add_solid(std::size_t placement, const Mat4& transform, std::shared_ptr<const Collision> collision);
 
     struct Item;
+    static bool set_transform(Item& item, const Mat4& transform);
     std::vector<Item> items_;
+    const RoomMap* rooms_ = nullptr;
     Stats stats_;
 };
 

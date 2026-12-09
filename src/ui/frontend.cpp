@@ -45,7 +45,8 @@ bool Frontend::Impl::handle(ui::MenuManager&, ui::Control& ctrl, const ui::Msg& 
 
 // MenuManager_Monitor: the start button closes the pause menu.
 void Frontend::Impl::after_update() {
-    if (mode == FrontendMode::Pause && mgr->current_page_id() != 0 && mgr->act(ui::menu_action::kActStart, ui::menu_action::kPressed)) {
+    if (!closed && mode == FrontendMode::Pause && mgr->current_page_id() != 0 &&
+        mgr->act(ui::menu_action::kActStart, ui::menu_action::kPressed)) {
         result.action = FrontendResult::Action::Resume;
         closed = true;
     }
@@ -306,6 +307,7 @@ const FrontendResult& Frontend::result() const { return impl_->result; }
 std::uint32_t Frontend::page_id() const { return impl_->mgr ? impl_->mgr->current_page_id() : 0; }
 std::vector<ui::MenuSound> Frontend::take_sounds() { return impl_->mgr ? impl_->mgr->take_sounds() : std::vector<ui::MenuSound>{}; }
 void Frontend::set_pause_info(PauseInfo info) { impl_->pause_info = std::move(info); }
+std::string_view Frontend::keypad_entry() const { return impl_->keypad_digits; }
 void Frontend::set_dossier(DossierInfo info) { impl_->dossier = std::move(info); }
 PlayerOptions& Frontend::player_options() { return impl_->player_options; }
 void Frontend::set_mission_results(MissionResults results) { impl_->mission_results = std::move(results); }

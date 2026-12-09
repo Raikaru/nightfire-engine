@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "assets/menu_file.hpp"
@@ -86,6 +87,7 @@ struct MissionResults {
     std::uint32_t subtitle_label = 0;  // rank subtitle (label 0x2b), 0 = leave the script text
     std::string next_target_text;  // next rank target (label 0x168)
     std::uint32_t medal_sprite = 0;    // medal sprite hash (label 0x166), 0 = no medal
+    bool show_score = true;
     int bonus_kind = 0;            // Menu_SetLevelBonus kind the results awarded (P_NFBONUS chain)
     std::string bonus_text;        // P_NFBONUS bonus lines (label 0x1d0), empty = none
     bool leads_to_wingame = false;  // P_NFBONUS accept goes to P_WINGAME (else P_NFMAP)
@@ -102,9 +104,10 @@ struct DossierInfo {
     std::uint32_t gadget_sprite = 0;
     std::uint32_t gadget_name = 0;
     std::uint32_t gadget_desc = 0;
-    std::vector<std::pair<std::string, std::string>> records;  // mission records rows
-    std::vector<std::pair<std::string, std::string>> rewards;  // reward rows
+    std::uint32_t mission_level = 0;  // initial mission in the records/rewards selector
 };
+
+constexpr std::uint32_t kCampaignMedalSprites[] = {0x0300019a, 0x0300013d, 0x03000140, 0x0300013e, 0x0300013f};
 
 // One P_MPDEBRIEFING 0x33 table row (MP_SortOutWhoWon order, best first): what only the match knows.
 // The handler fills the per-row labels (name 0x156, portrait 0x157, short name 0x158, numbers
@@ -130,6 +133,7 @@ enum class FrontendMode { MainMenu, Pause };
 struct PauseObjective {
     std::uint32_t label = 0;   // label hash of the objective text
     bool complete = false;
+    std::string text;
 };
 struct PauseScoreRow {
     std::string name;
@@ -172,9 +176,11 @@ public:
     std::vector<ui::MenuSound> take_sounds();
 
     void set_pause_info(PauseInfo info);
+    std::string_view keypad_entry() const;
     void set_dossier(DossierInfo info);
     PlayerOptions& player_options();
     void set_mission_results(MissionResults results);
+    void set_mission_difficulty(int difficulty);
     void set_debriefing(DebriefInfo info);
     GameOptions& game_options();
     const std::string& profile_name() const;

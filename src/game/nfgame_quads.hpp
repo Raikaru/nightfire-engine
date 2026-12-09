@@ -16,7 +16,8 @@ class QuadRenderer {
 public:
     // Textured multiply (color = tex * tint, alpha = tex.a * tint.a) or flat (color = tint).
     void draw(const Mat4& vp, const Vec3& center, const Vec3& axis_x, const Vec3& axis_y, float size_x,
-              float size_y, const std::array<float, 4>& tint, unsigned texture = 0);
+              float size_y, const std::array<float, 4>& tint, unsigned texture = 0,
+              const std::array<float, 4>& uv = {0, 0, 1, 1});   // uv: x, y, width, height of the part to draw
     void set_additive(bool on);   // off = normal alpha blend (decals, puffs); on = glow (flash, sparks)
 
     // Shared 64x64 radial-falloff texture for glows (flash, sparks, blasts) and texture-less puffs.
@@ -24,6 +25,6 @@ public:
 private:
     void ensure();
     GLuint program_ = 0, vao_ = 0, vbo_ = 0, dot_ = 0;
-    GLint u_mvp_ = -1, u_tint_ = -1, u_tex_ = -1, u_flat_ = -1;
+    GLint u_mvp_ = -1, u_tint_ = -1, u_tex_ = -1, u_flat_ = -1, u_uv_ = -1;
 };
 }  // namespace nf

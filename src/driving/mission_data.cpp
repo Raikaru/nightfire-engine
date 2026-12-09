@@ -1,9 +1,11 @@
 #include "driving/mission_data.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <optional>
 
 namespace nf::driving {
 namespace {
@@ -42,23 +44,33 @@ std::string printable_run(Bytes b, std::size_t o, std::size_t n) {
     return s;
 }
 
-const char* power_kind(const std::string& article) {
-    // Smackable articles (attrib.dir): PowerUpMissiles, PowerUpOilSlick, PowerUpSmokescreen,
-    // PowerUpEMP, PowerUpBooster, PowerUpShield, PowerUpHealth, PowerUpRockets, PowerUpTankCannon...
-    if (article.find("Missile") != std::string::npos) return "missiles";
-    if (article.find("Rocket") != std::string::npos) return "rockets";
-    if (article.find("Oil") != std::string::npos) return "oil";
-    if (article.find("Smoke") != std::string::npos) return "smoke";
-    if (article.find("EMP") != std::string::npos) return "emp";
-    if (article.find("Boost") != std::string::npos) return "boost";
-    if (article.find("Shield") != std::string::npos) return "shield";
-    if (article.find("Health") != std::string::npos) return "health";
-    if (article.find("Cannon") != std::string::npos) return "cannon";
-    if (article.find("007") != std::string::npos) return "bonus";
-    return "bonus";
+std::optional<int> record_index(std::string_view name, std::string_view prefix, int stride) {
+    if (!name.starts_with(prefix)) return std::nullopt;
+    name.remove_prefix(prefix.size());
+    int offset = -1;
+    const auto [end, error] = std::from_chars(name.data(), name.data() + name.size(), offset);
+    if (error != std::errc{} || end != name.data() + name.size() || offset < 0 || offset % stride != 0)
+        return std::nullopt;
+    return offset / stride;
 }
 
 }  // namespace
+
+std::string_view power_up_kind(std::string_view name) {
+    if (!name.starts_with("PHYS::PowerUp")) return {};
+    name.remove_prefix(std::string_view("PHYS::PowerUp").size());
+    if (name == "Missiles") return "missiles";
+    if (name == "Rockets") return "rockets";
+    if (name == "OilSlick") return "oil";
+    if (name == "Smokescreen") return "smoke";
+    if (name == "EMP") return "emp";
+    if (name == "Booster") return "boost";
+    if (name == "Shield") return "shield";
+    if (name == "Health") return "health";
+    if (name == "TankCannon") return "cannon";
+    if (name == "007") return "bonus";
+    return {};
+}
 
 MissionData MissionData::load(const CarpFile& carp) {
     MissionData md;
@@ -76,6 +88,9 @@ MissionData MissionData::load(const CarpFile& carp) {
         const auto it = sr.find(idx);
         return it == sr.end() ? "" : it->second;
     };
+    const auto reference_name = [&](std::uint32_t reference) {
+        return (reference >> 16) == 0x7372 ? sr_name(std::uint16_t(reference)) : std::string{};
+    };
 
     for (const CarpEntry* x : carp.find("MSet")) {
         const Bytes b = carp.payload(*x, x->size ? x->size : 760);
@@ -83,7 +98,9 @@ MissionData MissionData::load(const CarpFile& carp) {
         md.mset_name = std::string(load_cstr(b, 0));
         for (std::size_t k = 32; k + 4 <= b.size(); k += 4) md.mset_words.push_back(u32(b, k));
     }
-    for (const CarpEntry* x : carp.find("AICo")) md.ai_controllers += x->count ? 0 : x->size / 160;
+    Bytes controllers;
+    for (const CarpEntry* x : carp.find("AICo"))
+        if (x->group == mission_group && x->size % 160 == 0) controllers = carp.payload(*x);
     for (const CarpEntry* x : carp.find("AIEl")) {
         const Bytes b = carp.payload(*x, x->size);
         for (std::size_t k = 0; k + 256 <= b.size(); k += 256) {
@@ -91,8 +108,12 @@ MissionData MissionData::load(const CarpFile& carp) {
             // dormant/empty (verified: all named MIS3/13A entries have kind 1, all empty kind 0).
             if (static_cast<std::int32_t>(u32(b, k + 0x44)) != 1) continue;
             AiSpawn s;
+            s.roster_slot = static_cast<int>(k / 256);
             s.pos = {f32(b, k + 0x30), f32(b, k + 0x34), f32(b, k + 0x38)};
-            s.yaw = yaw_of(b, k);
+            s.yaw = md.mset_name == "vanquishalps" || md.mset_name == "helicopter" ||
+                    md.mset_name == "vanquishsub" || md.mset_name == "jungle_truck"
+                ? std::atan2(f32(b, k + 0x20), f32(b, k + 0x28))
+                : yaw_of(b, k);
             s.id = static_cast<std::int32_t>(u32(b, k + 0x40));
             s.kind = 1;
             s.wake = f32(b, k + 0x4C);
@@ -111,7 +132,9 @@ MissionData MissionData::load(const CarpFile& carp) {
         for (std::size_t k = 0; k + 112 <= b.size(); k += 112) {
             AiSpawnPoint p;
             p.pos = {f32(b, k + 0x30), f32(b, k + 0x34), f32(b, k + 0x38)};
-            p.yaw = yaw_of(b, k);
+            p.yaw = md.mset_name == "vanquishsub"
+                ? std::atan2(f32(b, k + 0x20), f32(b, k + 0x28))
+                : yaw_of(b, k);
             // Inline path name: longest printable run in the tail half of the stride.
             std::string best;
             for (std::size_t j = 64; j < 112; ++j) {
@@ -131,6 +154,7 @@ MissionData MissionData::load(const CarpFile& carp) {
             r.a = u32(b, k + 4);
             r.b = u32(b, k + 8);
             if (b[k + 0x0E] == 'l' && b[k + 0x0F] == 'e') r.element = u16(b, k + 0x0C);
+            for (std::size_t i = 0; i < r.parameters.size(); ++i) r.parameters[i] = u32(b, k + 16 + 4 * i);
             md.rules.push_back(r);
         }
     }
@@ -142,6 +166,9 @@ MissionData MissionData::load(const CarpFile& carp) {
             t.radius = f32(b, k + 12);
             t.flags = u32(b, k + 16);
             if (b[k + 0x1A] == 'l' && b[k + 0x1B] == 'e') t.element = u16(b, k + 0x18);
+            t.right = {f32(b, k + 0x20), f32(b, k + 0x24), f32(b, k + 0x28)};
+            t.forward = {f32(b, k + 0x30), f32(b, k + 0x34), f32(b, k + 0x38)};
+            t.half = {f32(b, k + 0x2C), f32(b, k + 0x14), f32(b, k + 0x3C)};
             md.triggers.push_back(t);
         }
     }
@@ -149,8 +176,60 @@ MissionData MissionData::load(const CarpFile& carp) {
     for (const CarpEntry* x : carp.find("Cams")) md.cams += x->size / 64;
     md.windows = carp.find("wn").size();
     md.paths = carp.find("pt").size();
-    for (const CarpEntry* x : carp.find("el"))
-        if (x->group == mission_group) md.elements += 1;
+    for (const CarpEntry* x : carp.find("el")) {
+        if (x->group != mission_group) continue;
+        ++md.elements;
+        const Bytes b = carp.payload(*x);
+        if (b.size() < 16) continue;
+        const std::size_t count = u32(b, 0);
+        if (count > (b.size() - 16) / 16) continue;
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::size_t header = 16 + i * 16;
+            const auto opcode = u32(b, header);
+            if (opcode != 0x2e && opcode != 0x41 && opcode != 0x42 && opcode != 0x43 &&
+                opcode != 0xc0 && opcode != 0xca && opcode != 0xcc) continue;
+            const std::size_t relative = u32(b, header + 8);
+            const std::size_t length = u32(b, header + 4);
+            if (relative > b.size() - header || length > b.size() - (header + relative) || length < 8) continue;
+            const auto args = b.subspan(header + relative, length);
+            if (opcode == 0x2e) {
+                if (u32(args, 4) == 1) md.success_events.push_back(x->index);
+                continue;
+            }
+            if (opcode == 0x41 && args.size() >= 16) {
+                const auto controller = record_index(reference_name(u32(args, 4)), "CARP::<<Map>>::{AICo}::", 160);
+                const auto slot = record_index(reference_name(u32(args, 12)), "CARP::<<Map>>::{AIEl}::", 256);
+                if (controller && slot && std::size_t(*controller) < controllers.size() / 160) {
+                    const std::size_t offset = std::size_t(*controller) * 160 + 0x40;
+                    const Vec3 target{f32(controllers, offset), f32(controllers, offset + 4), f32(controllers, offset + 8)};
+                    if (std::ranges::all_of(target, [](float value) { return std::isfinite(value); }))
+                        md.actor_controllers.push_back({x->index, *slot, target});
+                }
+                continue;
+            }
+            if (opcode == 0xc0 && args.size() >= 16) {
+                const auto trigger = record_index(reference_name(u32(args, 8)), "CARP::<<Map>>::{Trgr}::", 64);
+                const float range = f32(args, 12);
+                if (trigger && std::size_t(*trigger) < md.triggers.size() && std::isfinite(range) && range > 0)
+                    md.vehicle_interactions.push_back({x->index, u32(args, 4), std::size_t(*trigger), range});
+                continue;
+            }
+            if (opcode == 0xca && args.size() >= 12) {
+                const auto spawn = record_index(reference_name(u32(args, 8)), "CARP::<<Map>>::{AISp}::", 112);
+                if (spawn && std::size_t(*spawn) < md.spawns.size())
+                    md.vehicle_paths.push_back({x->index, std::size_t(*spawn)});
+                continue;
+            }
+            const auto name = reference_name(u32(args, 4));
+            if (opcode == 0xcc) {
+                if (const auto spawn = record_index(name, "CARP::<<Map>>::{AISp}::", 112);
+                    spawn && std::size_t(*spawn) < md.spawns.size())
+                    md.player_placements.push_back({x->index, std::size_t(*spawn)});
+            } else if (const auto slot = record_index(name, "CARP::<<Map>>::{AIEl}::", 256)) {
+                md.actor_activations.push_back({x->index, *slot, opcode == 0x42});
+            }
+        }
+    }
 
     for (const CarpEntry* x : carp.find("rs")) {
         const Bytes b = carp.payload(*x, x->size ? x->size : 100);
@@ -178,31 +257,44 @@ MissionData MissionData::load(const CarpFile& carp) {
         for (const Rn& n : all) md.route.push_back(n.pos);
     }
 
-    // PowerUp pickups: Map-group instances whose sr article name holds "PowerUp". Instance rows
-    // are 64 bytes (track_model.cpp): u16 sr ref at +28, translation at +48..+59.
-    std::map<int, std::string> world_ref;
-    for (const CarpEntry& e : entries)
-        if (e.tag == "sr" && !e.is_head && e.index >= 0) {
-            const auto it = world_ref.find(e.index);
-            if (it == world_ref.end()) world_ref[e.index] = std::string(load_cstr(carp.payload(e), 0));
+    // Resolve the world Map instance table in its own sr namespace.
+    // Pickup kinds are the PHYS bindings of those placed articles.
+    std::map<std::string_view, std::string_view> pickup_articles;
+    std::map<int, std::string_view> world_refs;
+    const CarpEntry* world_instances = nullptr;
+    for (const CarpEntry& head : entries) {
+        if (!head.is_head) continue;
+        if (head.tag == "Arti") {
+            std::string_view article, kind;
+            for (std::size_t j = head.first_member; j < head.first_member + head.count; ++j) {
+                const auto& entry = entries[j];
+                if (entry.tag == "Name") article = load_cstr(carp.payload(entry), 0);
+                if (entry.tag != "sr") continue;
+                if (const auto resolved = power_up_kind(load_cstr(carp.payload(entry), 0)); !resolved.empty())
+                    kind = resolved;
+            }
+            if (!article.empty() && !kind.empty()) pickup_articles.emplace(article, kind);
+        } else if (head.tag == "Map ") {
+            for (std::size_t j = head.first_member; j < head.first_member + head.count; ++j) {
+                const auto& entry = entries[j];
+                if (entry.tag == "sr") world_refs[entry.index] = load_cstr(carp.payload(entry), 0);
+                if (entry.tag == "in" && (!world_instances || entry.count > world_instances->count))
+                    world_instances = &entry;
+            }
         }
-    for (const CarpEntry& e : entries) {
-        if (e.tag != "in" || e.is_head || e.count < 2) continue;
-        const Bytes inst = carp.payload(e);
-        for (std::size_t i = 0, n = e.count; i < n; ++i) {
-            const std::size_t base = i * 64;
-            if (base + 64 > inst.size()) break;
-            const auto it = world_ref.find(u16(inst, base + 28));
-            if (it == world_ref.end()) continue;
-            const std::string& name = it->second;
-            if (name.find("PowerUp") == std::string::npos) continue;
-            PowerUpSpot p;
-            p.pos = {f32(inst, base + 48), f32(inst, base + 52), f32(inst, base + 56)};
-            const auto open = name.rfind("::{as  ");
-            const std::string article =
-                open == std::string::npos ? name : name.substr(0, open) + name.substr(open + 8);
-            p.kind = power_kind(article);
-            md.powerups.push_back(std::move(p));
+    }
+    if (world_instances) {
+        const Bytes instances = carp.payload(*world_instances);
+        for (std::size_t base = 0; base + 64 <= instances.size(); base += 64) {
+            const auto ref = world_refs.find(u16(instances, base + 28));
+            if (ref == world_refs.end() || !ref->second.starts_with("CARP::")) continue;
+            auto article = ref->second.substr(6);
+            article = article.substr(0, article.find("::{as"));
+            const auto kind = pickup_articles.find(article);
+            if (kind != pickup_articles.end()) {
+                md.powerups.push_back({{f32(instances, base + 48), f32(instances, base + 52), f32(instances, base + 56)},
+                                       std::string(kind->second)});
+            }
         }
     }
     return md;
@@ -218,22 +310,21 @@ std::string player_car_for(std::string_view viv, const MissionData& md) {
     if (viv == "MIS11") return "vanquishsub";
     if (viv == "MIS13A") return "jungle_truck";
     if (viv == "MIS13B") return "ultralight";
-    if (viv == "MIS13C") return "ultralightbig";
+    if (viv == "MIS13C") return "fodbase";
     if (viv == "RACE") return "cobra_player";
     if (!m.empty()) return md.mset_name;
     return "vanquish";
 }
 
 const std::vector<DrivingMissionId>& driving_mission_ids() {
-    // ACTION.ELF Menu_IsDrivingLevel (0x9000001-3,5,6) + HT_Level_Driving_*_ST tokens
-    // (Paris/SnowMobile/Alps/Underwater/JungleA); the JungleA slot chains 13A->13B->13C via
-    // CHAIN_NEXT_MISSION, and RACE is the standalone mini-mission (Menu_RunMiniMission).
+    // ACTION.ELF sp_level IDs and their localized mission names, matched to the DRIVING
+    // archives. JungleA chains 13A->13B->13C via CHAIN_NEXT_MISSION.
     static const std::vector<DrivingMissionId> ids = {
         {0x9000001, "MIS01", "paris"},
-        {0x9000002, "MIS3", "alps"},
-        {0x9000003, "MIS4", "alps2"},
-        {0x9000005, "MIS11", "underwater"},
-        {0x9000006, "MIS13A", "jungle1"},
+        {0x9000002, "MIS11", "underwater"},
+        {0x9000003, "MIS13A", "jungle1"},
+        {0x9000005, "MIS3", "alps"},
+        {0x9000006, "MIS4", "alps2"},
     };
     return ids;
 }

@@ -136,7 +136,9 @@ std::array<std::uint32_t, 10> canonical_key(const LocalTri& t) {
     return key;
 }
 
-std::vector<LocalTri> parse_article(Bytes ca, std::size_t& strip_triangles) {
+Vec3 vec3_at(Bytes b, std::size_t off) { return {load<float>(b, off), load<float>(b, off + 4), load<float>(b, off + 8)}; }
+
+std::vector<LocalTri> parse_article(Bytes ca, std::size_t& strip_triangles, bool include_wall_panels) {
     const std::size_t groups = load<std::uint16_t>(ca, 0);
     std::vector<LocalTri> out;
     std::set<std::array<std::uint32_t, 10>> seen;  // colliders (spatial chunks) repeat straddling triangles
@@ -164,6 +166,22 @@ std::vector<LocalTri> parse_article(Bytes ca, std::size_t& strip_triangles) {
             t.flags = flags;
             t.two_sided = two_sided;
             if (seen.insert(canonical_key(t)).second) out.push_back(t);
+        }
+    }
+    if (include_wall_panels && load<std::uint16_t>(ca, 4) != 0) {
+        // The second ca section contains vertical panels. Each pair gives
+        // opposite corners: two XZ endpoints and the lower and upper Y.
+        // Preserve the gaps between panels for doors and drive-through glass.
+        const std::size_t start = 0x20 + load<std::uint16_t>(ca, 2);
+        const std::size_t count = load<std::uint16_t>(ca, 4);
+        const Bytes panels = slice(ca, start, 32 * count);
+        for (std::size_t off = 0; off < panels.size(); off += 32) {
+            const Vec3 a = vec3_at(panels, off), b = vec3_at(panels, off + 16);
+            const auto flags = panels[off + 13];
+            const Vec3 top_a{a[0], b[1], a[2]}, bottom_b{b[0], a[1], b[2]};
+            constexpr auto material = static_cast<std::uint8_t>(Surface::Terrain);
+            out.push_back({{a, bottom_b, b}, material, flags, true});
+            out.push_back({{a, b, top_a}, material, flags, true});
         }
     }
     return out;
@@ -260,13 +278,13 @@ std::size_t validate_cells(const Directory& dir, std::span<const Record> cdat, c
     return cells;
 }
 
-Vec3 vec3_at(Bytes b, std::size_t off) { return {load<float>(b, off), load<float>(b, off + 4), load<float>(b, off + 8)}; }
 
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------------
 
-TrackCollision TrackCollision::load(const CarpFile& carp) {
+TrackCollision TrackCollision::load(const CarpFile& carp, std::span<const std::size_t> inactive_instances,
+                                    bool include_wall_panels) {
     const Directory dir(carp.file());
     const Record* cdat_head = dir.head("CDat");
     if (!cdat_head) throw FormatError("track has no CDat group");
@@ -297,6 +315,8 @@ TrackCollision TrackCollision::load(const CarpFile& carp) {
         if (r.tag == "sr") reference.emplace(r.index, load_cstr(dir.payload(r), 0));
 
     TrackCollision tc;
+    tc.map_instances_.resize(ci->count);
+    tc.disabled_instances_.resize(ci->count);
     CollisionStats& stats = tc.stats_;
     stats.boxes = ci->count;
 
@@ -308,6 +328,9 @@ TrackCollision TrackCollision::load(const CarpFile& carp) {
     constexpr std::string_view kPrefix = "CARP::";
     for (std::size_t i = 0; i < ci->count; ++i) {
         const Bytes rec = slice(instances, i * kInstanceBytes, kInstanceBytes);
+        const std::size_t map_instance = nf::load<std::uint16_t>(rec, 0x1A);
+        tc.map_instances_[i] = map_instance;
+        if (std::ranges::find(inactive_instances, map_instance) != inactive_instances.end()) continue;
         if (nf::load<std::uint16_t>(rec, 0x1E) != 0x7372)  // bytes 'r','s': the `sr` tag stored reversed
             throw FormatError("collision instance without article reference");
         const auto ref = reference.find(nf::load<std::uint16_t>(rec, 0x1C));
@@ -320,7 +343,7 @@ TrackCollision TrackCollision::load(const CarpFile& carp) {
         auto it = parsed.find(art->second);
         if (it == parsed.end()) {
             Article a;
-            a.tris = parse_article(dir.payload(*art->second), a.strip_triangles);
+            a.tris = parse_article(dir.payload(*art->second), a.strip_triangles, include_wall_panels);
             it = parsed.emplace(art->second, std::move(a)).first;
         }
         stats.strip_triangles += it->second.strip_triangles;
@@ -415,12 +438,16 @@ bool overlaps_cell(const Tri& t, float x0, float z0, float x1, float z1) {
 
 }  // namespace
 
-void TrackCollision::build_grid() {
-    cell_ /= kSubdivision;
+void TrackCollision::build_grid(bool subdivide) {
+    if (subdivide) {
+        cell_ /= kSubdivision;
+        cells_x_ *= kSubdivision;
+        cells_z_ *= kSubdivision;
+    }
     inv_cell_ = 1.0f / cell_;
     // Cover the original domain and every triangle.
     float min_x = grid_x0_, min_z = grid_z0_;
-    float max_x = grid_x0_ + cells_x_ * (cell_ * kSubdivision), max_z = grid_z0_ + cells_z_ * (cell_ * kSubdivision);
+    float max_x = grid_x0_ + cells_x_ * cell_, max_z = grid_z0_ + cells_z_ * cell_;
     min_x = std::min(min_x, stats_.min[0]);
     min_z = std::min(min_z, stats_.min[2]);
     max_x = std::max(max_x, stats_.max[0]);
@@ -483,6 +510,26 @@ bool contains_xz(const Tri& t, double x, double z) {
 
 }  // namespace
 
+void TrackCollision::set_instance_enabled(std::size_t map_instance, bool enabled) {
+    for (std::size_t i = 0; i < map_instances_.size(); ++i)
+        if (map_instances_[i] == map_instance) disabled_instances_[i] = !enabled;
+}
+
+void TrackCollision::translate_instance(std::size_t map_instance, const Vec3& displacement) {
+    if (std::ranges::find(map_instances_, map_instance) == map_instances_.end()) return;
+    for (Tri& triangle : tris_) {
+        if (map_instances_[triangle.instance] != map_instance) continue;
+        for (Vec3& point : triangle.v) {
+            point += displacement;
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                stats_.min[axis] = std::min(stats_.min[axis], point[axis]);
+                stats_.max[axis] = std::max(stats_.max[axis], point[axis]);
+            }
+        }
+    }
+    build_grid(false);
+}
+
 bool TrackCollision::ground_below(const Vec3& p, GroundHit& out) const {
     const int i = int(std::floor((p[0] - grid_x0_) * inv_cell_)), j = int(std::floor((p[2] - grid_z0_) * inv_cell_));
     if (i < 0 || j < 0 || i >= cells_x_ || j >= cells_z_) return false;
@@ -491,7 +538,7 @@ bool TrackCollision::ground_below(const Vec3& p, GroundHit& out) const {
     double best_h = 0;
     for (std::uint32_t n = cell_start_[cell]; n < cell_start_[cell + 1]; ++n) {
         const Tri& t = tris_[cell_tris_[n]];
-        if (!t.solid() || std::abs(t.normal[1]) < kMinGroundNormalY) continue;
+        if (disabled_instances_[t.instance] || !t.solid() || std::abs(t.normal[1]) < kMinGroundNormalY) continue;
         if (!t.two_sided && t.normal[1] < 0) continue;
         if (!contains_xz(t, p[0], p[2])) continue;
         const double h = t.v[0][1] - (double(t.normal[0]) * (p[0] - t.v[0][0]) + double(t.normal[2]) * (p[2] - t.v[0][2])) /
@@ -584,7 +631,7 @@ bool TrackCollision::segment_hit(const Vec3& from, const Vec3& to, SegmentHit& o
             const std::size_t cell = std::size_t(j) * cells_x_ + i;
             for (std::uint32_t n = cell_start_[cell]; n < cell_start_[cell + 1]; ++n) {
                 const Tri& t = tris_[cell_tris_[n]];
-                if (!t.solid()) continue;
+                if (disabled_instances_[t.instance] || !t.solid()) continue;
                 const double h = segment_triangle(t, from, dir);
                 if (h >= 0 && h < best_t) {
                     best_t = h;

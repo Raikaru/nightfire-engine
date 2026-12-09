@@ -316,7 +316,7 @@ WeaponDef decode(const std::vector<std::uint8_t>& b, std::size_t o) {
     d.anim_aim_alt = get<std::uint32_t>(b, at(188));
     d.anim_draw = get<std::uint32_t>(b, at(192));
     d.anim_holster = get<std::uint32_t>(b, at(196));
-    d.unk200 = get<std::uint32_t>(b, at(200));
+    d.anim_mode_switch = get<std::uint32_t>(b, at(200));
     d.anim_deepidle = get<std::uint32_t>(b, at(204));
     d.anim_settle = get<std::uint32_t>(b, at(208));
     d.anim_misc = get<std::uint32_t>(b, at(212));
@@ -379,9 +379,14 @@ WeaponTable WeaponTable::from_elf(const Elf32& elf) {
         e.puff_gfx[1] = load<std::uint32_t>(fx, o + 12);
         e.spark_gfx = load<std::uint32_t>(fx, o + 16);
         e.impact_sound = load<std::uint16_t>(fx, o + 20);
+        e.footstep_sound = load<std::uint16_t>(fx, o + 22);
         e.ricochet_sound = load<std::uint16_t>(fx, o + 24);
         e.ricochet_prob = fx[o + 26];
         e.restitution = load<float>(fx, o + 28);
+        e.debris_gfx = load<std::uint32_t>(fx, o + 116);
+        e.debris_speed = load<float>(fx, o + 120);
+        e.debris_spin = load<float>(fx, o + 124);
+        e.debris_life = fx[o + 129];
         t.surfaces_.push_back(std::move(e));
     }
 

@@ -185,10 +185,13 @@ SpLevel parse_sp_level(const nf::Level& level, std::uint32_t level_id) {
             AiVolumeDef v;
             v.center = {s.position[0], s.position[1], s.position[2]};
             {
-                const auto [x, y, z, w] = s.quat;   // the placement's orientation (same convention as instance_transform)
-                v.axes = {1 - 2 * (y * y + z * z), 2 * (x * y + z * w),     2 * (x * z - y * w),
-                          2 * (x * y - z * w),     1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
-                          2 * (x * z + y * w),     2 * (y * z - x * w),     1 - 2 * (x * x + y * y)};
+                // Drone_AIVolume_Create gets the Euler angles like every other object (View_RotTransMatrix).
+                const float cx = std::cos(s.euler[0]), sx = std::sin(s.euler[0]);
+                const float cy = std::cos(s.euler[1]), sy = std::sin(s.euler[1]);
+                const float cz = std::cos(s.euler[2]), sz = std::sin(s.euler[2]);
+                v.axes = {cy * cz,                sz,       -sy * cz,
+                          sx * sy - cx * cy * sz, cx * cz,  sx * cy + cx * sy * sz,
+                          cx * sy + sx * cy * sz, -sx * cz, cx * cy - sx * sy * sz};
             }
             const std::uint32_t kind_param = s.param(1);
             if (level_id == 0x7000005 || kind_param == 4) v.center[1] += s.scale[1] * 1.5f;

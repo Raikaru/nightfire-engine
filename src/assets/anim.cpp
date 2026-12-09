@@ -144,6 +144,7 @@ SkinDef parse_skin(Bytes d, const Skeleton& skeleton) {
         mesh_hashes(skinned_count, true, s.skinned);
         for (std::size_t i = 0; i < bones; ++i) {
             s.inverse_bind_translation.push_back(load_vec3(d, p));
+            s.inverse_bind_rotation.push_back(load_quat(d, p + 12));
             p += kSkinBoneBytes;
         }
     }

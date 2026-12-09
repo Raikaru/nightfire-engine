@@ -14,12 +14,29 @@ std::vector<std::uint8_t> read_level_bin(GameFiles& files, std::string& name) {
 }
 
 std::array<float, 16> instance_transform(const StaticInstance& s) {
-    auto [x, y, z, w] = s.quat;
-    // Rotation from unit quaternion, then scale columns, then translate.
+    if (s.flags == kClassWire) {
+        // Wire_Create negates roll and passes a null quaternion. Rebuild the
+        // control matrix with View_RotTransMatrix so its X axis follows the wire.
+        const float cx = std::cos(s.euler[0]), sx = std::sin(s.euler[0]);
+        const float cy = std::cos(s.euler[1]), sy = std::sin(s.euler[1]);
+        const float cz = std::cos(-s.euler[2]), sz = std::sin(-s.euler[2]);
+        return {cy * cz, sz, -sy * cz, 0,
+                sx * sy - cx * cy * sz, cx * cz, sx * cy + cx * sy * sz, 0,
+                cx * sy + sx * cy * sz, -sx * cz, cx * cy - sx * sy * sz, 0,
+                s.position[0], s.position[1], s.position[2], 1};
+    }
+    // The original never reads the placement's quaternion here. World pieces go through
+    // View_RotTransScaleMatrix (0x1e4ff0, from parseentity_fixup_entity) and objects through
+    // View_RotTransMatrix (0x1e5168, control_create_object with a null quaternion); both build the same
+    // rotation from the Euler angles. The stored quaternion is the inverse of that rotation, so using it
+    // turned every rotated piece the wrong way (a 45 degree bridge ended up 90 degrees off).
+    const float cx = std::cos(s.euler[0]), sx = std::sin(s.euler[0]);
+    const float cy = std::cos(s.euler[1]), sy = std::sin(s.euler[1]);
+    const float cz = std::cos(s.euler[2]), sz = std::sin(s.euler[2]);
     std::array<float, 9> r = {
-        1 - 2 * (y * y + z * z), 2 * (x * y + z * w),     2 * (x * z - y * w),
-        2 * (x * y - z * w),     1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
-        2 * (x * z + y * w),     2 * (y * z - x * w),     1 - 2 * (x * x + y * y),
+        cy * cz,                sz,       -sy * cz,
+        sx * sy - cx * cy * sz, cx * cz,  sx * cy + cx * sy * sz,
+        cx * sy + sx * cy * sz, -sx * cz, cx * cy - sx * sy * sz,
     };
     std::array<float, 16> m{};
     for (int c = 0; c < 3; ++c)
@@ -34,6 +51,7 @@ std::array<float, 16> instance_transform(const StaticInstance& s) {
 Level::Level(std::vector<std::uint8_t> bin) : bin_(std::move(bin)) {
     std::unordered_map<std::int32_t, std::pair<std::size_t, std::size_t>> by_hash;
     for (auto& entry : parse_bin_archive(Bytes(bin_))) {
+        if (entry.type == EntryType::Script) scripts_.try_emplace(entry.hash, entry.data);
         if (!is_map_chunk_file(entry.type)) continue;
         std::size_t index = chunks_.size();
         if (entry.type == EntryType::Map) {
@@ -65,6 +83,11 @@ Level::Level(std::vector<std::uint8_t> bin) : bin_(std::move(bin)) {
         }
         placements_.push_back({target.first, target.second, instance, instance_transform(s)});
     }
+}
+
+Bytes Level::script(std::uint32_t hash) const {
+    const auto found = scripts_.find(hash);
+    return found == scripts_.end() ? Bytes{} : found->second;
 }
 
 const GfxMesh& Level::mesh(std::size_t chunk, std::size_t model) {

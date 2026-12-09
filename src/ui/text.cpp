@@ -45,7 +45,7 @@ TextStyle apply_format(TextStyle base, std::string_view format) {
 }
 
 TextMetrics TextRenderer::layout(float x0, float y0, std::string_view text, const TextStyle& style, Color color,
-                                 bool emit) {
+                                 bool emit, bool inline_colors) {
     const Font& font = fonts_.font(style.font);
     const Glyph& g0 = font.glyphs.front();  // line metrics come from the first glyph
     const float sx = style.scale_x, sy = style.scale_y;
@@ -63,7 +63,8 @@ TextMetrics TextRenderer::layout(float x0, float y0, std::string_view text, cons
         if (prev) x += g.lead * sx;
         if (emit) {
             Rect dst{x, y + g.y_offset * sy - (g0.h + g0.y_offset) * sy, w, h};
-            renderer_->draw(font.texture_hash, dst, {float(g.u), float(g.v), float(g.w), float(g.h)}, color);
+            const float raster = float(font.raster_scale);
+            renderer_->draw(font.texture_hash, dst, {g.u * raster, g.v * raster, g.w * raster, g.h * raster}, color);
         }
         x += g.trail * sx + w;
         width = std::max(width, x - x0);
@@ -77,7 +78,8 @@ TextMetrics TextRenderer::layout(float x0, float y0, std::string_view text, cons
         } else if (c == ' ' || c == 0xA0) {
             x += font.space_width * sx * 1.25f;
         } else if (c == kHighlightToggle) {
-            if (highlights < 2) color = Color::from_rgba(kHighlightColors[highlights]);
+            // The shadow, outline and highlight copies keep their one colour through the markers.
+            if (highlights < 2 && inline_colors) color = Color::from_rgba(kHighlightColors[highlights]);
             ++highlights;
         } else if (c == '~') {
             char key = ++i < text.size() ? text[i] : 0;
@@ -121,12 +123,12 @@ TextMetrics TextRenderer::draw(float x, float y, std::string_view text, const Te
 
     const Color shadow = Color::from_rgba(style.shadow_color);
     if (style.drop_shadow) {
-        layout(x + 1, y + 1, text, style, shadow, true);
+        layout(x + 1, y + 1, text, style, shadow, true, false);
     } else if (style.outline) {
         for (float dy : {-1.0f, 1.0f})
-            for (float dx : {-1.0f, 1.0f}) layout(x + dx, y + dy, text, style, shadow, true);
+            for (float dx : {-1.0f, 1.0f}) layout(x + dx, y + dy, text, style, shadow, true, false);
     }
-    if (style.highlight) layout(x - 1, y - 1, text, style, Color::from_rgba(style.highlight_color), true);
+    if (style.highlight) layout(x - 1, y - 1, text, style, Color::from_rgba(style.highlight_color), true, false);
     layout(x, y, text, style, Color::from_rgba(style.color), true);
     return m;
 }

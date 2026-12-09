@@ -28,6 +28,8 @@ struct SpawnPoint {
     // Marker parameter 3 (Player_Init's switch, single player only): 1 starts swimming (substate 3), 2 zero-G
     // (substate 8), 3 crouched (substate 4); anything else walks.
     std::uint32_t start_type = 0;
+    std::uint16_t entry_channel = 0;
+    bool preferred = false;  // class 36, taken ahead of class 45 markers
 };
 // Single-player markers first, then multiplayer ones, each in map order.
 std::vector<SpawnPoint> find_spawn_points(const Level& level);
@@ -91,6 +93,14 @@ public:
     const ObjectWorld& objects() const { return objects_; }
     // The rooms ("cels") the water levels and the player's cel link come from: docs/gameplay.md "Water, zero-G and scan mode".
     const RoomMap& rooms() const { return rooms_; }
+    void enable_portal_geometry(std::string_view room) {
+        rooms_.enable_portal_geometry(room);
+        collision_.set_room_map(rooms_);
+    }
+    void hide_room_overlap(std::string_view room, std::string_view overlap, bool block_collision = false) {
+        rooms_.hide_room_overlap(room, overlap, block_collision);
+        if (block_collision) collision_.set_room_map(rooms_);
+    }
 
 private:
     friend class MpSeedImporter;

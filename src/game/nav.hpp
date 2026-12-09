@@ -474,7 +474,7 @@ public:
     // ---- patrol / mission routes (NDrone2_AssignAIPath + NDrone2_InitAIPath, mode once/loop/pingpong) ----
     // `path_mask`: pathflag::kPatrol or kMission. The agent must stand within 0.3 of one of the path's
     // nodes (same cel). Builds the ordered node list and the first waypoint. False if no path is there.
-    bool assign_ai_path(const Vec3& feet, int cel, std::uint32_t path_mask);
+    bool assign_ai_path(const Vec3& feet, int cel, std::uint32_t path_mask, int preferred_path = -1);
     bool has_ai_path() const { return mission_route_.valid(); }
     // Follows the patrol/mission route with link creep; Arrived at the end of a once-route.
     NavMove follow_ai_path(const Vec3& feet, int cel = kNoCel);

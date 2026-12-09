@@ -16,7 +16,7 @@ struct LevelMusic {
     std::uint32_t level = 0;          // w0: level id (0x07000001 = Mayhew A)
     std::uint32_t track_hash = 0;     // w1: MFXINFO.MXI hash passed to SFXStartMusic; 0 = level has no music
     std::int32_t start_section = 0;   // w2: section SFXStartMusic begins at
-    std::int32_t on_death = 0;        // w3: Music_Event(6): section jumped to (instant) and the music fades out
+    std::int32_t on_death = 0;        // w3: Music_Event(6): one-shot campaign death or failure cue
     std::int32_t on_success = 0;      // w4: Music_Event(7): same, for the mission-success event
     std::int32_t finale_combat = 0;   // w5: end-of-level (events 3/8): section to jump to when a combat section plays
     std::int32_t finale_calm = 0;     // w6: ... when any other section plays

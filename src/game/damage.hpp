@@ -36,6 +36,7 @@ public:
     virtual float radius() const = 0;
     virtual float half_height() const = 0;
     virtual bool alive() const = 0;
+    virtual bool autoaim_target() const { return true; }
     // The damage is already the raw weapon damage (bullet: def+12, explosion: distance scaled); modifiers that
     // depend on the victim (armour, head multipliers, difficulty) belong to the implementor.
     virtual void hurt(const HitInfo& hit) = 0;
@@ -62,6 +63,9 @@ public:
 };
 
 enum class GameMode : std::uint8_t { SinglePlayer, Multiplayer };
+
+// ReadTuningVars selects the same level group for player and drone tuning.
+std::string_view level_tuning_section(std::uint32_t level_id);
 
 // Tunables of Player_HandlePain: TuningVars.txt Plr_DMod_* (ELF .sdata defaults 0x30CC40..0x30CC58 apply
 // when a key is missing) and the MP option flags (dword_2A4968 location damage, dword_2A495C rapid mode).

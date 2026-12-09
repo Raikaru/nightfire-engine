@@ -22,6 +22,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "assets/bin_archive.hpp"
@@ -39,6 +40,7 @@
 #include "game/arena_view.hpp"   // kViewFovY (Camera_CalcViewAngles 1.0471976)
 #include "game/drone_cli.hpp"
 #include "game/drone_render.hpp"
+#include "game/local_pad.hpp"
 #include "game/nfgame_effects.hpp"
 #include "game/nfgame_weapon_view.hpp"
 #include "game/weapon_script.hpp"
@@ -147,7 +149,10 @@ public:
             pad_ = nullptr;
         }
     }
-    void set_captured(bool c) { captured_ = c; }
+    void set_captured(bool c) {
+        captured_ = c;
+        if (!c) mouse_dx_ = mouse_dy_ = 0;
+    }
     void open_gamepads() {
         int count = 0;
         if (SDL_JoystickID* ids = SDL_GetGamepads(&count)) {
@@ -157,7 +162,7 @@ public:
     }
 
     // Samples the devices for one tick; sticks are returned in game form (after the dead zone).
-    PadState sample() {
+    PadState sample(bool invert_mouse_y) {
         PadState raw;
         const bool* k = SDL_GetKeyboardState(nullptr);
         auto axis = [](bool neg, bool pos) { return std::uint8_t(neg == pos ? 0x80 : neg ? 0x00 : 0xFF); };
@@ -180,11 +185,7 @@ public:
         }
         if (pad_) apply_gamepad(raw);
         PadState out = compensate_sticks(raw);
-        // Mouse look bypasses the dead zone: pixels per tick map straight onto stick deflection.
-        if (mouse_dx_ != 0 || mouse_dy_ != 0) {
-            out.lx = stick_from_delta(mouse_dx_, out.lx);
-            out.ry = stick_from_delta(mouse_dy_, out.ry);
-        }
+        out.mouse = mouse_look_from_motion(mouse_dx_, invert_mouse_y ? -mouse_dy_ : mouse_dy_);
         if (captured_) {
             const Uint32 mb = SDL_GetMouseState(nullptr, nullptr);
             if (mb & SDL_BUTTON_LMASK) out.buttons |= kPadR1;
@@ -195,12 +196,6 @@ public:
     }
 
 private:
-    static std::uint8_t stick_from_delta(float delta, std::uint8_t current) {
-        constexpr float kUnitsPerPixel = 4.0f;
-        const int v = int(std::lround(float(current) + delta * kUnitsPerPixel));
-        return std::uint8_t(std::clamp(v, 0, 255));
-    }
-
     void apply_gamepad(PadState& raw) {
         auto stick = [this](SDL_GamepadAxis a) { return std::uint8_t(std::clamp(int(std::lround(SDL_GetGamepadAxis(pad_, a) / 32767.0 * 127.0)) + 0x80, 0, 255)); };
         auto pressed = [this](SDL_GamepadButton b) { return SDL_GetGamepadButton(pad_, b); };
@@ -281,7 +276,7 @@ struct View {
     float yaw, pitch;
 };
 
-View view_of(const Player& p) { return {p.shaken_eye(), p.yaw, p.view_pitch()}; }   // render: shake rides along
+View view_of(const Player& p) { return {p.shaken_eye(), p.view_yaw(), p.view_pitch()}; }
 
 Camera camera_for(const View& prev, const View& cur, float alpha) {
     auto lerp = [alpha](float a, float b) { return a + (b - a) * alpha; };
@@ -382,14 +377,11 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "no such level .bin: %s\n", bin_name.c_str());
         return 1;
     }
-    // Cutscene scripts (type-7 entries) for the mission system, parsed before the move below.
-    std::vector<std::pair<std::uint32_t, CutsceneBin>> level_scripts;
     std::vector<std::pair<std::uint32_t, Bytes>> effect_script_data;
     try {
         for (const BinEntry& e : parse_bin_archive(Bytes(bin))) {
             if (e.type != EntryType::Script) continue;
             if (e.hash == 0x06000052 || e.hash == 0x060007C4) effect_script_data.emplace_back(e.hash, e.data);
-            level_scripts.emplace_back(e.hash, parse_cutscene_bin(e.data));
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s: scripts: %s\n", bin_name.c_str(), e.what());
@@ -405,23 +397,30 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "%s has no player start markers\n", bin_name.c_str());
         return 1;
     }
-    // Arenas use TuningVars.txt [MULTIPLAYER] (Plr_DMod_*), the single-player levels their own section (not modelled: [GLOBAL]).
+    // Use the same Plr_DMod_* tuning as the campaign and arena sessions.
+    const std::uint32_t level_id = level_id_from_bin_name(bin_name);
     const bool multiplayer = spawns.front().kind == SpawnPoint::Kind::Multiplayer;
     PlayerParams params;
     std::string tuning_text;
     if (const GameFile* tuning = gf.find("TuningVars.txt")) {
         const auto bytes = gf.read(*tuning);
         tuning_text.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        params = player_params_from_tuning(tuning_text, multiplayer ? "MULTIPLAYER" : "");
+        params = player_params_from_tuning(tuning_text, multiplayer ? "MULTIPLAYER" : level_tuning_section(level_id));
     }
     params.health.damage.mode = multiplayer ? GameMode::Multiplayer : GameMode::SinglePlayer;
+    const DamageTuning weapon_tuning = params.health.damage;  // WeaponSystem also uses its copy for auto-aim.
+    if (!multiplayer) params.health.damage.difficulty = drone_cli.difficulty();
 
     World world(level, InputTables::from_elf(action_elf), params);
     Player& player = world.spawn_player(0, spawns.front());
     // Weapons: weapon_data / ammo_data from the ELF's static initializer, skins and anim scripts from the level's
     // animation bank; damage to players goes through Player::hurt (params.health.damage).
     std::unique_ptr<CharacterBank> weapon_bank = open_character_bank(gf, bin_name);
-    auto weapon_system = std::make_unique<WeaponSystem>(WeaponTable::from_elf(action_elf), params.health.damage);
+    if (!multiplayer && weapon_bank) {
+        if (const auto* bond = weapon_bank->skin(0x05000007))
+            player.set_rope_animator(make_rope_animator(*weapon_bank, *bond));
+    }
+    auto weapon_system = std::make_unique<WeaponSystem>(WeaponTable::from_elf(action_elf), weapon_tuning);
     weapon_system->set_autoaim(AutoaimTuning::load(tuning_text, multiplayer ? "MULTIPLAYER" : ""));
     weapon_system->seed_match(std::uint32_t(weapon_seed));   // --seed drives the global Rand stream
     WeaponSystem& weapons = *weapon_system;
@@ -439,12 +438,18 @@ int run(int argc, char** argv) {
             const auto bytes = gf.read(*txt);
             strings = std::make_unique<StringTable>(StringTable::parse(Bytes(bytes), false));
         }
-        const std::uint32_t level_id = level_id_from_bin_name(bin_name);
         for (const MissionEntry& e : load_mission_data(action_elf)) {
             if (e.level != level_id) continue;
             auto m = std::make_unique<MissionSystem>(level, level_id, e, weapons, drone_cli.sp_system());
             mission_ptr = m.get();
-            mission_ptr->add_scripts(std::move(level_scripts));
+            mission_ptr->set_character_bank(weapon_bank.get());
+            for (const auto& [hash, data] : weapon_bank->cutscenes()) {
+                try {
+                    mission_ptr->add_scripts({{hash, parse_cutscene_bin(data)}});
+                } catch (const std::exception& ex) {
+                    std::fprintf(stderr, "%s: cutscene %08x skipped: %s\n", bin_name.c_str(), hash, ex.what());
+                }
+            }
             mission_ptr->apply_loadout(0);
             world.add_system(std::move(m));
             std::printf("mission: %08x base %08x order %u, %zu objectives, %zu doors\n", level_id, e.base, e.order,
@@ -471,8 +476,8 @@ int run(int argc, char** argv) {
     if (mission_ptr)
         for (int i = 0; i < World::kMaxPlayers; ++i)
             if (Player* pl = world.player(i))
-                pl->set_use_handler([mission_ptr](const Player::ActivationProbe& probe) {
-                    return mission_ptr->objects().activate_at(probe.center, probe.radius);
+                pl->set_use_handler([mission_ptr, pl](const Player::ActivationProbe& probe) {
+                    return mission_ptr->activate_at(probe.center, probe.radius, pl->pos);
                 });
     std::optional<WeaponScript> script;
     std::unique_ptr<GameAudio> game_audio;
@@ -496,6 +501,7 @@ int run(int argc, char** argv) {
         return strings ? std::string(strings->label(label)) : std::string();
     };
     for (long i = 0; i < scripted; ++i) {
+        const auto prior_weapon_events = std::exchange(weapons.events(), {});
         PadInputs pads{};
         const ReplayFrame* f = i < long(replay.frames.size()) ? &replay.frames[std::size_t(i)] : nullptr;
         if (f) pads[0] = f->pad;
@@ -503,8 +509,8 @@ int run(int argc, char** argv) {
         if (sync && f && f->sync_pos) player.pos = *f->sync_pos;
         if (script) script->apply(i, world, weapons, pads);
         // Cross/use goes through Movement's Player_Activate -> SpObjects::activate_at hook now.
-        if (mission_ptr) mission_ptr->pre_tick(world, std::vector<bool>(4, false));
         const FrameTiming timing{f && f->has_rate ? f->rate : float(logic_hz)};
+        if (mission_ptr) mission_ptr->pre_tick(world, {}, timing, &prior_weapon_events);
         world.tick(pads, timing);
         drone_cli.after_tick(world);
         if (mission_ptr) {
@@ -514,9 +520,11 @@ int run(int argc, char** argv) {
             for (const auto& m : mission_ptr->take_music())
                 std::printf("mission music: event %d value %d\n", m.event, m.value);
             for (int id : drone_cli.drain_coder_spawns(*mission_ptr)) (void)id;   // coder spawns (event 8)
-            for (const auto& s : mission_ptr->take_sounds())
+            for (const auto& s : mission_ptr->take_sounds()) {
+                if (s.action != CutscenePlayer::SoundAction::Start) continue;
                 std::printf("mission sound: %u at %.1f,%.1f,%.1f%s\n", s.id, s.pos[0], s.pos[1], s.pos[2],
                             s.positional ? " 3D" : "");
+            }
             for (const auto& c : mission_ptr->take_channel_log())
                 std::printf("mission channel: f%llu ch %d = %d\n", (unsigned long long)c.frame, c.channel,
                             (int)c.value);
@@ -526,7 +534,6 @@ int run(int argc, char** argv) {
         if (print_events) WeaponScript::dump_events(i, weapons.events());
         effects.consume(weapons.events());
         effects.tick(timing.FRAME_RATE_MUL, weapons.projectiles());
-        weapons.events().clear();
         if (trace) write_trace_line(trace, f ? f->frame : long(world.frame()), world, pads[0]);
     }
     const bool headless = shot.empty() && (trace || script || drone_cli.enabled()) && (!inputs_path.empty() || frames >= 0 || script);
@@ -539,6 +546,7 @@ int run(int argc, char** argv) {
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");   // pads keep working when the window is not focused
     Window window("nfgame - " + bin_name, 1280, 720, !shot.empty());
     LevelRenderer renderer(level);
+    renderer.set_level(level_id);
     CharacterRenderer chars(*weapon_bank);
     WeaponView weapon_view(*weapon_bank, chars);
     std::optional<drone::DroneRenderer> drone_renderer;
@@ -555,11 +563,19 @@ int run(int argc, char** argv) {
     auto apply_mission_camera = [&](Camera& cam) {
         if (!mission_ptr) return false;
         const auto sc = mission_ptr->script_camera();
-        if (!sc) return false;
+        if (!sc) {
+            const auto gun = mission_ptr->objects().mounted_gun_view();
+            if (!gun) return false;
+            cam.eye = gun->eye;
+            cam.yaw = gun->yaw + kPi;
+            cam.pitch = gun->pitch;
+            cam.fovy = kViewFovY * .5f;
+            return true;
+        }
         cam.eye = {sc->eye[0], sc->eye[1], sc->eye[2]};
         cam.yaw = std::atan2(-sc->forward[0], -sc->forward[2]);
         cam.pitch = std::asin(std::clamp(sc->forward[1], -1.0f, 1.0f));
-        cam.fovy = sc->fov * 3.14159265f / 180.0f;
+        cam.fovy = sc->fov;
         return true;
     };
     auto draw = [&](const Camera& cam, float interpolation) {
@@ -568,23 +584,41 @@ int run(int argc, char** argv) {
         const float aspect = float(width) / float(std::max(height, 1));
         Camera wc = cam;
         if (weapons.zoom(0) > 1.0f) wc.fovy = kViewFovY / weapons.zoom(0);   // Player_Zoom (script fov wins)
-        glClearColor(0.25f, 0.3f, 0.4f, 1);
+        const auto clear = renderer.clear_color();
+        glClearColor(clear[0], clear[1], clear[2], 1);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         if (mission_ptr) renderer.set_hidden_placements(mission_ptr->hides());
         renderer.draw(wc, aspect, show_collision);
         std::vector<LevelRenderer::ObjectDraw> objs = effects.take_blast_draws(interpolation);
         if (mission_ptr) {
             for (const auto& d : mission_ptr->draws()) {
+                if (!mission_ptr->object_visible(d)) continue;
                 const Placement& pl = level.placements()[d.placement];
                 LevelRenderer::ObjectDraw o;
                 o.chunk = pl.chunk;
-                o.model = pl.model;
+                o.model = d.model == SIZE_MAX ? pl.model : d.model;
+                o.tint = d.tint;
                 for (int k = 0; k < 16; ++k) o.transform[k] = d.transform[std::size_t(k)];
                 objs.push_back(o);
             }
+            for (const auto& model : mission_ptr->script_models())
+                objs.push_back({model.chunk, model.model, model.transform});
         }
+        const auto rockets = effects.projectile_draws(weapons.projectiles(), interpolation);
+        objs.insert(objs.end(), rockets.begin(), rockets.end());
         if (!objs.empty()) renderer.draw_objects(wc, aspect, objs);
-        if (drone_renderer) drone_renderer->draw(wc, aspect, *drone_cli.system(), interpolation);
+        const Mat4 world_projection = renderer.view_projection(wc, aspect);
+        if (drone_renderer) drone_renderer->draw(wc, world_projection, *drone_cli.system(), interpolation);
+        if (player.on_wire()) {
+            if (const auto* actor = player.rope_character()) {
+                const float s = std::sin(player.yaw), c = std::cos(player.yaw);
+                const Mat4 transform{c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0,
+                                     player.pos[0], player.pos[1], player.pos[2], 1};
+                const Vec3 right = wc.right();
+                chars.draw_projected(world_projection, right, cross(right, wc.forward()), actor->skin(),
+                                     actor->palette(), transform, 0, actor->facial());
+            }
+        }
         effects.draw(wc, aspect, chars, weapons.projectiles(), interpolation);
         // Weapon layer (Player_SetWeaponAnimObj / Player_MuzzleFlash): drawn last, after the Z buffer
         // is cleared, camera-attached.
@@ -596,7 +630,7 @@ int run(int argc, char** argv) {
             vm.muzzle_flash =
                 previous_viewmodel.muzzle_flash + (vm.muzzle_flash - previous_viewmodel.muzzle_flash) * interpolation;
         }
-        if (vm.visible && vm.skin && vm.anim) {
+        if (player.vehicle().kind != VehicleKind::Gun && vm.visible && vm.skin && vm.anim) {
             const Vec3 muzzle =
                 weapon_view.draw(wc, aspect, vm, weapons.table().weapon(vm.weapon), effects.lighting_at(wc.eye, 2.0f),
                                  &world.collision());
@@ -657,10 +691,12 @@ int run(int argc, char** argv) {
         while (accumulator >= kStep) {
             prev = view_of(player);
             PadInputs pads{};
-            pads[0] = human.sample();
+            pads[0] = human.sample(world.settings(0).invert_look);
             // Cross/use goes through Movement's Player_Activate -> SpObjects::activate_at hook now.
             if (drone_renderer && drone_cli.system()) drone_renderer->capture_previous(*drone_cli.system());
             previous_viewmodel = weapons.viewmodel(0);
+            const auto prior_weapon_events = std::exchange(weapons.events(), {});
+            if (mission_ptr) mission_ptr->pre_tick(world, {}, timing, &prior_weapon_events);
             world.tick(pads, timing);
             drone_cli.after_tick(world);
             if (mission_ptr) {
@@ -671,6 +707,7 @@ int run(int argc, char** argv) {
                     std::printf("mission music: event %d value %d\n", m.event, m.value);
                 for (int id : drone_cli.drain_coder_spawns(*mission_ptr)) (void)id;   // coder spawns (event 8)
                 for (const auto& s : mission_ptr->take_sounds()) {
+                    if (s.action != CutscenePlayer::SoundAction::Start) continue;
                     std::printf("mission sound: %u at %.1f,%.1f,%.1f%s\n", s.id, s.pos[0], s.pos[1], s.pos[2],
                                 s.positional ? " 3D" : "");
                     if (game_audio) game_audio->play_mission(s.id, s.pos, s.positional);
@@ -684,7 +721,6 @@ int run(int argc, char** argv) {
             if (game_audio) game_audio->frame(player, weapons.events(), timing);
             effects.consume(weapons.events());
             effects.tick(timing.FRAME_RATE_MUL, weapons.projectiles());
-            weapons.events().clear();
             if (trace) write_trace_line(trace, long(world.frame()), world, pads[0]);
             accumulator -= kStep;
         }

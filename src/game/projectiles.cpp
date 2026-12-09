@@ -11,6 +11,7 @@ namespace nf {
 namespace {
 
 constexpr float kPi = 3.14159265358979f;
+constexpr int kDrakeRocket = 48;
 
 Vec3 normalized(const Vec3& v) {
     const float l = length(v);
@@ -157,6 +158,7 @@ void WeaponSystem::spawn_projectile(const Shooter& shooter, const WeaponDef& def
     Projectile b;
     b.weapon = def.id;
     b.owner = shooter.id;
+    b.ignored_target = shooter.ignored_target;
     b.damage_scale = shooter.damage_scale;
     b.pos = shooter.origin;
     // Spec 7.3 (Bullet_init): shots = trunc(min(fired_in_cycle, clipSize) * growth); the draw order is
@@ -178,7 +180,7 @@ void WeaponSystem::spawn_projectile(const Shooter& shooter, const WeaponDef& def
     projectiles_.push_back(b);
 }
 
-void WeaponSystem::fire(const Shooter& shooter, int weapon_id) {
+void WeaponSystem::fire(const Shooter& shooter, int weapon_id, int sound_override) {
     if (weapon_id <= 0 || weapon_id >= WeaponTable::kWeaponCount) return;
     const WeaponDef& def = table_.weapon(weapon_id);
     if (def.pellets == 0) {
@@ -190,8 +192,40 @@ void WeaponSystem::fire(const Shooter& shooter, int weapon_id) {
         return;
     }
     for (int i = 0; i < def.pellets; ++i) spawn_projectile(shooter, def);
-    if (def.fire_sound)
-        sound(int(def.fire_sound), shooter.origin, true, -1, shooter.id >= 0 && shooter.id < World::kMaxPlayers ? shooter.id : -1);
+    const int effect = sound_override ? sound_override : int(def.fire_sound);
+    // A caller supplying a positional effect (such as a remote vehicle) has no separate first-person gun sound.
+    const int exclude = sound_override == 0 && shooter.id >= 0 && shooter.id < World::kMaxPlayers ? shooter.id : -1;
+    if (effect) sound(effect, shooter.origin, true, -1, exclude);
+}
+
+void WeaponSystem::fire_mounted_laser(const World& world, int slot, const Vec3& muzzle, const Vec3& target) {
+    constexpr int laser = 103;
+    const auto& def = table_.weapon(laser);
+    const auto victims = collect_victims(world);
+    const SegmentHit hit = trace_segment(world, muzzle, target, slot, victims);
+    events_.player_shots.push_back(slot);
+    events_.beams.push_back({muzzle, hit.world || hit.victim >= 0 ? hit.point : target, true});
+    if (!hit.world && hit.victim < 0) return;
+    Projectile ray;
+    ray.weapon = laser;
+    ray.owner = slot;
+    const Vec3 direction = normalized(target - muzzle);
+    bullet_hit(ray, hit, def, direction);
+    if (!hit.world) return;
+    // GunImp_Update propagates a small splash at its world ray hit. It does
+    // not create the large explosion visuals used by launched explosives.
+    for (const auto& victim : victims) {
+        const float distance = length(victim.blast_ref - hit.point);
+        if (distance >= 4.0f) continue;
+        HitInfo splash;
+        splash.damage = 5.0f * (1.0f - distance / 4.0f);
+        splash.type = DamageType::Bullet;
+        splash.attacker = slot;
+        splash.weapon = laser;
+        splash.point = hit.point;
+        splash.part = bodypart::kNone;
+        hurt_victim(victim.id, victim.target, splash);
+    }
 }
 
 void WeaponSystem::explode(const Vec3& position, int weapon_id, int attacker) {
@@ -203,7 +237,7 @@ void WeaponSystem::explode(const Vec3& position, int weapon_id, int attacker) {
 
 WeaponSystem::SegmentHit WeaponSystem::trace_segment(const World& world, const Vec3& from, const Vec3& to, int owner,
                                                      const std::vector<Victim>& victims,
-                                                     bool solid_water) const {
+                                                     bool solid_water, int ignored_target) const {
     SegmentHit best;
     const Vec3 delta = to - from;
     const float len = length(delta);
@@ -214,15 +248,33 @@ WeaponSystem::SegmentHit WeaponSystem::trace_segment(const World& world, const V
     // class 0x10 is likewise filtered (mask bit 0x2) unless F2 & 0x800 (mask 520: water stays solid).
     unsigned pick = pick::kIgnoreGhost | pick::kIgnoreMaterial10;
     if (solid_water) pick &= ~pick::kIgnoreMaterial10;   // mask 520: no F2&0x800 row exists in the table
-    if (auto h = world.collision().ray(from, to, pick)) {
+    const auto apply_surface = [&](const CollisionHit& h) {
         best.world = true;
-        best.t = std::min(1.0f, h->dist / len);
-        best.point = h->point;
-        best.normal = h->normal;
-        best.surface = h->material & 0x3F;
+        best.t = std::min(1.0f, h.dist / len);
+        best.point = h.point;
+        best.normal = h.normal;
+        best.surface = h.material & 0x3F;
+        best.placement = h.placement;
+    };
+    if (auto h = world.collision().ray(from, to, pick)) apply_surface(*h);
+    if (const auto* moving = world.objects().moving_meshes()) {
+        // Animated window panes use material 0x10 on their object collider, like the
+        // gondola's glass. The world-water exclusion applies only to the static sweep.
+        if (auto h = moving->ray(from, to, pick & ~pick::kIgnoreMaterial10);
+            h && (!best.world || h->dist < best.t * len)) apply_surface(*h);
+    }
+    if (mission_targets_) {
+        if (auto h = mission_targets_->ray(from, to, pick); h && (!best.world || h->dist < best.t * len))
+            apply_surface(*h);
+    }
+    if (const auto* scenery = world.objects().scenery()) {
+        if (auto h = scenery->ray(from, to, pick); h && (!best.world || h->dist < best.t * len)) {
+            apply_surface(*h);
+            best.scenery = h->placement;
+        }
     }
     for (const Victim& v : victims) {
-        if (v.id == owner) continue;
+        if (v.id == owner || v.id == ignored_target) continue;
         if (auto h = ray_capsule(from, delta, v.a, v.b, v.radius)) {
             if (h->t > 1.0f) continue;
             if ((best.world || best.victim >= 0) && h->t >= best.t) continue;
@@ -231,23 +283,23 @@ WeaponSystem::SegmentHit WeaponSystem::trace_segment(const World& world, const V
             best.point = from + delta * h->t;
             best.normal = h->normal;
             best.victim = v.id;
+            best.target = v.target;
             best.part = part_at(best.point, v.a, v.b, v.radius);
             best.surface = 0;
+            best.scenery = SIZE_MAX;
+            best.placement = SIZE_MAX;
         }
     }
     return best;
 }
 
-void WeaponSystem::hurt_victim(int victim_id, const HitInfo& hit) {
-    if (victim_id >= 0 && victim_id < World::kMaxPlayers) {
+void WeaponSystem::hurt_victim(int victim_id, DamageTarget* target, const HitInfo& hit) {
+    // Multiplayer bots and humans share the same slot range. Use the victim found by the hit test.
+    if (target) {
+        if (target->alive()) target->hurt(hit);
+    } else {
         damage_player(victim_id, hit);
-        return;
     }
-    for (std::size_t i = 0; i < targets_.size(); ++i)
-        if (target_ids_[i] == victim_id) {
-            if (targets_[i]->alive()) targets_[i]->hurt(hit);
-            return;
-        }
 }
 
 // Explode_Create + Explode_Propagate: every combatant whose obj+128 lies within `radius` takes
@@ -293,8 +345,9 @@ void WeaponSystem::explode_at(const Vec3& pos, const WeaponDef& def, int attacke
         h.weapon = def.id;
         h.point = pos;
         h.part = bodypart::kNone;
-        hurt_victim(v.id, h);
+        hurt_victim(v.id, v.target, h);
     }
+    if (scenery_blast_) scenery_blast_(pos, def.blast_radius, def.damage * scale, attacker);
     // Other explosives caught in the blast (weapon ids 43, 52-55, 58) detonate: Bullet_handle_object_destruction.
     for (Projectile& o : projectiles_) {
         if (o.delete_me || !(o.weapon == 43 || (o.weapon >= 52 && o.weapon <= 55) || o.weapon == 58)) continue;
@@ -354,14 +407,14 @@ void WeaponSystem::stun_blast(const Vec3& pos, const WeaponDef& def, int attacke
 // Bullet_CollisionHandler for one hit.
 void WeaponSystem::bullet_hit(Projectile& b, const SegmentHit& hit, const WeaponDef& def, const Vec3& dir) {
     const bool on_body = !hit.world;
-    if (!on_body && (def.flags3 & wf3::kGrapple) != 0 && b.owner >= 0 && b.owner < World::kMaxPlayers && world_) {
-        // Grapple hook caught (Bullet_Delete on a type-81 'Q' object -> Player_SetGrapplePoint). Our world
-        // hit-test has no object classes, so any solid world hit counts [INFERENCE].
-        if (Player* pl = world_->player(b.owner); pl && pl->alive()) pl->begin_grapple(hit.point);
-    }
     // (Taser validity is decided pre-spawn in init_bullet now; a world hit here only happens when the victim
     // moved away mid-flight, so the round stays spent.)
-    events_.impacts.push_back({hit.point, hit.normal, hit.surface, def.id, on_body, b.owner});
+    events_.impacts.push_back({hit.point, hit.normal, hit.surface, def.id, on_body, b.owner, hit.placement});
+    if ((def.flags2 & wf2::kLaserBeam) != 0) {
+        b.pos = hit.point;
+        b.delete_me = true;
+        return;  // cutting beams heat locks through the impact event
+    }
     if (on_body) {
         float dmg = def.damage;
         if (def.blast_radius > 0.0f) {   // splash weapons: direct damage is 1 or 0, the explosion does the rest
@@ -376,7 +429,7 @@ void WeaponSystem::bullet_hit(Projectile& b, const SegmentHit& hit, const Weapon
         h.point = hit.point;
         h.direction = dir;   // HITDATA+48 (pain vector) is the normalized ray direction: the travel dir
         h.part = hit.part;
-        hurt_victim(hit.victim, h);
+        hurt_victim(hit.victim, hit.target, h);
     } else {
         const std::uint16_t snd = table_.surface(hit.surface).impact_sound;
         if (snd) sound(snd, hit.point, true);
@@ -472,6 +525,32 @@ bool WeaponSystem::step_projectile(Projectile& b, World& world, FrameTiming timi
     } else if (def.range < b.travelled) {
         return false;                               // state 4: out of range
     }
+    if ((def.flags2 & wf2::kGuided) != 0 && b.owner >= 0 && b.owner < World::kMaxPlayers) {
+        const auto& input = world.input(b.owner);
+        constexpr float turn_per_frame = 0.024543693f;  // Bullet_update, in radians at full deflection
+        const MouseLook mouse = input.mouse_look();
+        const float limit = turn_per_frame * mul;
+        float yaw_step = -input.actionf(kActTurn) * turn_per_frame * mul;
+        float pitch_step = input.actionf(kActLookPitch) * turn_per_frame * mul;
+        if (mouse.moved()) {
+            yaw_step = std::clamp(yaw_step + mouse.yaw, -limit, limit);
+            pitch_step = std::clamp(pitch_step + mouse.pitch, -limit, limit);
+        }
+        const float yaw = std::atan2(b.dir[0], b.dir[2]) + yaw_step;
+        const float pitch = std::clamp(std::asin(std::clamp(b.dir[1], -1.0f, 1.0f)) +
+                                      pitch_step, -1.47075f, 1.47075f);
+        const float c = std::cos(pitch);
+        b.dir = {std::sin(yaw) * c, std::sin(pitch), std::cos(yaw) * c};
+    }
+    if (def.id == kDrakeRocket && tuning_.mode == GameMode::SinglePlayer && b.owner >= World::kMaxPlayers) {
+        if (const Player* bond = world.player(0); bond && bond->alive()) {
+            const Vec3 heading = normalized(bond->pos - b.pos);
+            // Bullet_homing applies a proportional correction capped per axis.
+            Vec3 correction = (heading - b.dir) * .0333f;
+            for (float& component : correction) component = std::clamp(component, -.01f, .01f);
+            b.dir = normalized(b.dir + correction * mul);
+        }
+    }
     if ((def.flags2 & wf2::kGravity) && !b.resting) {
         // dir = normalise(dir * speed + WldGravity * dt^2), with speed in units per 60 Hz frame.
         const float dt = timing.rec();
@@ -486,12 +565,47 @@ bool WeaponSystem::step_projectile(Projectile& b, World& world, FrameTiming timi
     if (step <= 0.0f) return b.travelled <= def.range;
     const Vec3 to = b.pos + b.dir * step;
     const SegmentHit hit =
-        trace_segment(world, b.pos, to, b.owner, victims, (def.flags2 & wf2::kSolidWater) != 0);
+        trace_segment(world, b.pos, to, b.owner, victims, (def.flags2 & wf2::kSolidWater) != 0, b.ignored_target);
+    if (b.owner == 0 && (def.id == 50 || def.id == 51) && tuning_.mode == GameMode::SinglePlayer) {
+        Projectile* intercepted = nullptr;
+        float nearest = hit.t;
+        for (Projectile& rocket : projectiles_) {
+            if (rocket.weapon != kDrakeRocket || rocket.owner < World::kMaxPlayers || rocket.delete_me) continue;
+            if (const auto t = ray_sphere(b.pos, to - b.pos, rocket.pos, .35f); t && *t < nearest) {
+                nearest = *t;
+                intercepted = &rocket;
+            }
+        }
+        if (intercepted) {
+            intercepted->delete_me = true;
+            explode_at(intercepted->pos, table_.weapon(kDrakeRocket), b.owner, intercepted->damage_scale);
+            return false;
+        }
+    }
+    if ((def.flags2 & wf2::kLaserBeam) != 0) {
+        const Vec3 right = normalized(cross(Vec3{0, 1, 0}, b.dir));
+        events_.beams.push_back({b.pos + right * .14f + Vec3{0, -.17f, 0},
+                                 hit.world || hit.victim >= 0 ? hit.point : to});
+    }
+    if ((def.flags3 & wf3::kGrapple) != 0 && b.owner >= 0 && b.owner < World::kMaxPlayers) {
+        if (const auto hook = world.rope_world().grapple_ray(b.pos, to);
+            hook && ((!hit.world && hit.victim < 0) || length(hook->point - b.pos) <= hit.t * step + 0.1f)) {
+            if (Player* player = world.player(b.owner); player && player->alive())
+                player->begin_grapple(hook->point);
+            return false;
+        }
+    }
     if (hit.world || hit.victim >= 0) {
         bullet_hit(b, hit, def, b.dir);
+        if (hit.scenery != SIZE_MAX && scenery_hit_)
+            scenery_hit_(hit.scenery, def.damage * b.damage_scale, def.class_flags, b.owner);
         return !b.delete_me;
     }
     b.pos = to;
+    // Bullet_DoTrails accelerates these rockets from the quarter-speed launch
+    // to the weapon table's cruising speed.
+    if ((def.flags2 & wf2::kQuarterSpeed) != 0 && b.speed < def.speed)
+        b.speed = std::min(def.speed, b.speed + def.speed * .02f * mul);
     return true;
 }
 
@@ -507,8 +621,8 @@ void WeaponSystem::step_projectiles(World& world, FrameTiming timing) {
 }
 
 // Helpers for detonators, guided missiles and weapon locks.
-Projectile* WeaponSystem::find_guided(int owner) {
-    for (Projectile& b : projectiles_) {
+const Projectile* WeaponSystem::guided_projectile(int owner) const {
+    for (const Projectile& b : projectiles_) {
         if (!b.delete_me && b.owner == owner && (table_.weapon(b.weapon).flags2 & wf2::kGuided) != 0) return &b;
     }
     return nullptr;

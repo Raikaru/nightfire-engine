@@ -180,8 +180,8 @@ std::size_t validate_script(GameFiles& files, const std::filesystem::path& gamed
                 ++notes;
             }
             if (a.hash != 0)
-                std::printf("script: %s: anchor %08x auto=%d trigger_ch=%u placement=%zu\n", f.name.c_str(), a.hash,
-                            int(a.auto_play), a.trigger_channel, a.placement);
+                std::printf("script: %s: anchor %08x mode=%u trigger_ch=%u placement=%zu\n", f.name.c_str(), a.hash,
+                            unsigned(a.modes[0]), a.trigger_channel, a.placement);
         }
         // LoadLevel destinations exist; channel params fit in u8.
         SpObjects::Census census = objects.census();

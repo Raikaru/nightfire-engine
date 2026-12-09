@@ -49,7 +49,7 @@ struct DroneSystem::Target final : DamageTarget {
     }
     bool alive() const override {
         const Drone* d = sys->find(drone_id);
-        return d && d->alive();
+        return d && d->alive() && !d->hidden && !d->ghost;
     }
     void hurt(const HitInfo& hit) override {
         DroneHit h;
@@ -258,12 +258,22 @@ Drone& DroneSystem::spawn(SpawnInfo info) {
     d->ext = std::move(info.ext);
     d->yaw = info.yaw;
     d->mv.dest_angle = info.yaw;   // no steering target yet: keep facing
-    d->pos = {info.feet[0], info.feet[1] + d->stand_height, info.feet[2]};
+    d->pos = {info.feet[0], info.feet[1] + (info.feet_is_origin ? 0.0f : d->stand_height), info.feet[2]};
     d->smi.cur = d->smi.prev = d->smi.next = d->smi.saved = kStateGlobal;
     d->smi.entry_time = now();
 
-    if (const SkinDef* skin = bank_.skin(info.skin_hash))
+    if (const SkinDef* skin = bank_.skin(info.skin_hash)) {
         d->character = std::make_unique<CharacterInstance>(bank_, *skin);
+        const Skeleton* skeleton = bank_.skeleton(skin->skeleton);
+        // AnimObjectNew enables animation-driven height for the full character rigs.
+        if (!d->is_bot() && skeleton && skeleton->bone_count >= 0x47 && !skin->skinned.empty() && skin->scale[1] > 0.0f) {
+            if (const auto model = bank_.find_model(bank_.resolve_skinned(skin->skinned.front(), 0))) {
+                const float min_y = bank_.skinned_mesh(*model).bbox_min[1];
+                const float reference = skeleton->id == 1 ? -0.995208f : -1.160398f;
+                d->anim.height_offset = reference - min_y / skin->scale[1];
+            }
+        }
+    }
     if (nav_) {
         d->nav = std::make_unique<NavAgent>(*nav_);
         d->nav->set_path_for(d->nav_pos(), nav_->find_cel(d->nav_pos()));
@@ -366,17 +376,19 @@ std::uint32_t DroneSystem::rand_int(std::uint32_t n, const std::source_location&
 
 float DroneSystem::frand(float range, const std::source_location& loc) { return game_rng().frand(range, loc); }
 
-void DroneSystem::emit_noise(const Vec3& pos, float loudness, int source) {
-    // DroneFunc_HandleSoundAlerts 0x148a30 + Sound_Alertness: every drone that hears (behaviour 0x1f) within 50 m gets
-    // its alertness raised by the distance-attenuated loudness * 0.01, and (once per second unless louder than the last
-    // noise it reacted to) a message 0x14 with the noise position.
+void DroneSystem::emit_noise(const Vec3& pos, float loudness, float inner, float outer, int source) {
+    // DroneFunc_HandleSoundAlerts 0x148a30 + Sound_Alertness 0x1ddc48: every drone that hears (behaviour 0x1f) gets
+    // its alertness raised by the loudness at its position * 0.01, and (once per second unless louder than the last
+    // noise it reacted to) a message 0x14 with the noise position. A sound is at full loudness inside its inner
+    // radius, falls off in a straight line to nothing at its outer radius, and is not heard beyond that.
+    // [The original sums every sound still playing, each update; here each sound counts once, as it starts.]
     (void)source;
     for (auto& dp : drones_) {
         Drone& d = *dp;
         if (!d.alive() || !d.has_beh(beh::kHearsNoise) || (d.flags & flag::kDeaf) || (d.flags & flag::kActive) == 0) continue;
         const float dist = length(d.pos - pos);
-        if (dist > 50.0f) continue;
-        const float value = loudness * (1.0f - dist / 50.0f);
+        if (dist > outer) continue;
+        const float value = dist < inner || outer <= inner ? loudness : loudness * (outer - dist) / (outer - inner);
         if (value <= 0.0f) continue;
         d.noise_loudness = value;
         d.noise_delta = value * 0.01f;
@@ -424,7 +436,22 @@ void DroneSystem::tick(World&, FrameTiming timing) {
             --delivery_depth_;
             if (d->smi.pending) run_transition(*d);
         }
-        if (d->hidden) continue;   // NDrone2_Enable(false): no control
+        if (d->hidden) {
+            // A channel-gated drone remains invisible but still receives its local switch poll.
+            // Broadcasts and external messages to WaitSwitch are still suppressed by post().
+            if (d->smi.cur == kStateWaitSwitch) {
+                Msg m;
+                m.id = kMsgTick;
+                m.sender = m.dest = d->id;
+                m.sent = m.deliver_at = now();
+                deliver(*d, m);
+            }
+            continue;
+        }
+        if (d->riding_scripted_platform && d->platform_holds_ai && d->alive()) {
+            anim_update(*d);
+            continue;
+        }
         pre_drone_control(*d);     // timers -> msgs 4/0xc/0xd
         control_standard(*d);      // Drone_Control -> NDrone2_ControlSTANDARD
     }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "core/math.hpp"
@@ -39,13 +40,21 @@ struct AiEvents {
     bool mg_hit = false;  // an MG burst struck the player (accuracy roll; mission damages)
 };
 
+struct TrafficTarget {
+    Vec3 aim;
+    Vec3 heading;
+    float speed;
+    bool grade_checked = false;
+    bool scripted_turret = false; // the mission owns the chassis pose; the gun can traverse
+};
+
 class AiDriver {
 public:
     AiDriver(const VehicleParams& params, const PhysicsGlobals& globals, const Vec3& half_extents,
              const WeaponSpec& weapons, AiRole role, float max_health = 100.0f,
-             AiDynamics dyn = AiDynamics::Car);
+             AiDynamics dyn = AiDynamics::Car, RoadHandling handling = {});
 
-    void reset(const Vec3& pos, float yaw, const TrackCollision& collision);
+    void reset(const Vec3& pos, float yaw, const TrackCollision& collision, bool body_clearance = false);
     AiRole role() const { return role_; }
     void set_role(AiRole r) { role_ = r; }
 
@@ -54,11 +63,12 @@ public:
     AiEvents step(const Vec3& player_pos, const Vec3& player_vel, const RoadNetwork& road, int node,
                   const TrackCollision& collision, const std::vector<Vec3>& blockers,
                   std::vector<Projectile>& projectiles, std::vector<HazardZone>& zones,
-                  std::vector<SoundEvent>& sfx, float now);
+                  std::vector<SoundEvent>& sfx, float now, const TrafficTarget* traffic = nullptr);
 
     // Dynamics-dispatched state for the mission/renderer (valid per dyn()).
     AiDynamics dyn() const { return dyn_; }
     const Vehicle& vehicle() const { return *vehicle_; }  // Car dynamics only
+    Vehicle& vehicle() { return *vehicle_; }
     Vec3 position() const;
     Vec3 forward() const;
     Mat4 body_matrix() const;
@@ -66,6 +76,11 @@ public:
     float heli_yaw() const { return heli_yaw_; }
     WeaponSet& weapons() { return weapons_; }
     void set_heli_anchor(const Vec3& a) { heli_anchor_ = a; }
+    void set_fire_delay(float seconds) { fire_timer_ = seconds; }
+    void enable_helicopter_gunner(bool strafing_pass = false) {
+        helicopter_gunner_ = true;
+        strafing_pass_ = strafing_pass;
+    }
     const WeaponSet& weapons() const { return weapons_; }
     void set_wake_range(float r) { wake_range_ = r; }  // per-spawn AIEl wake (clamped by caller)
     void nudge(const Vec3& dp);                        // car-car separation (kind-dispatched)
@@ -74,6 +89,9 @@ public:
 
 private:
     DriveInput lane_drive(const Vec3& from, float yaw_now, const Vec3& target, float target_speed);
+    DriveInput drive_road_target(const TrafficTarget& lane, const Vec3& pos, float yaw, float speed);
+    DriveInput follow_traffic(const TrafficTarget& lane, const Vec3& pos, float yaw, const Vec3& player,
+                             const std::vector<Vec3>& blockers, std::vector<SoundEvent>& sfx);
     std::unique_ptr<Vehicle> vehicle_;      // Car dynamics only
     std::unique_ptr<Snowmobile> sled_;     // Sled dynamics only
     std::unique_ptr<Submarine> sub_;        // Sub dynamics only
@@ -87,9 +105,12 @@ private:
     float smoke_blind_ = 0;     // seconds of lost target after smoke (GetBeenInSmoke)
     float accuracy_ = 0.6f;
     float cruise_speed_ = 14.0f;
+    float horn_delay_ = 0.0f;
     Vec3 heli_pos_{};            // Heli: kinematic flight position (mission-driven)
     float heli_yaw_ = 0;
     Vec3 heli_anchor_{};         // Heli: current path target
+    bool helicopter_gunner_ = false;
+    bool strafing_pass_ = false;
 };
 
 }  // namespace nf::driving

@@ -12,11 +12,12 @@
 //   scenery     LogShotHitScenery: DECREMENTS shots (floor 0) and clamps hits
 //   dispatched  LogEnemyDispatched: kills; disabled/surrendered tracked apart
 //   spawned     LogEnemySpawned: mission-global enemy spawns (kill par source)
-//   bond        LogBondBonus/DoneBondMoment: one-shot Bond moments (also drives the HUD flag)
+//   bond        LogBondBonus: 007 tokens
+//   bond moves  DoneBondMoment: one award per mission switch (also drives the HUD flag)
 //   health      LogHealth: last logged health fraction
 //   elapsed     LogUpdateElapsedTime: mission wall time in 100ths of a second
 // What the session cannot observe stays 0 (detections, disabled/surrendered
-// detail, health, bond ids) and is noted at the feed points.
+// detail, health) and is noted at the feed points.
 #pragma once
 
 #include <array>
@@ -70,6 +71,11 @@ public:
     void log_detection() { ++detections_; }
     void log_health(float fraction) { health_ = fraction; }
     void log_bond() { ++bond_; }
+    std::uint32_t bond_count() const { return bond_; }
+    void carry_bond_count(std::uint32_t count) { bond_ = count; }
+    static constexpr unsigned kFirstBondMoveChannel = 0x65, kLastBondMoveChannel = 0x6e;
+    bool log_bond_move(unsigned channel);
+    unsigned bond_move_count() const;
     void add_elapsed_100ths(std::uint32_t ticks) { elapsed_100ths_ += ticks; }
     void set_elapsed_100ths(std::uint32_t v) { elapsed_100ths_ = v; }
     struct Score {
@@ -92,6 +98,7 @@ public:
 private:
     std::uint32_t detections_ = 0, shots_ = 0, hits_ = 0, dispatched_ = 0, disabled_ = 0, surrendered_ = 0,
                   spawned_ = 0, bond_ = 0;
+    std::uint16_t bond_move_mask_ = 0;
     float health_ = 0;
     std::uint32_t elapsed_100ths_ = 0;
     mutable std::uint32_t best_ = 0;  // session best (row+48); updated by compute(), profile owns the rest

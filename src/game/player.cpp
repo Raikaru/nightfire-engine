@@ -169,6 +169,8 @@ void Player::set_substate(SubState s, FrameTiming timing) {
     const SubState previous = substate;
     const bool was_matrix_driven = matrix_driven();
     substate = s;
+    if (params_.crouch_body_height > 0 && (s == SubState::Crouch || previous == SubState::Crouch))
+        stand_height = s == SubState::Crouch ? params_.crouch_body_height : kStandingBodyHeight;
     if (matrix_driven() && !was_matrix_driven) body_ = yaw_basis(yaw);   // Player_ChangeSubState sets obj+0xFA bit 2
     if ((previous == SubState::Walk && s == SubState::Crouch) || (previous == SubState::Crouch && s == SubState::Walk))
         crouch_timer_ = std::uint8_t(timing.FRAME_RATE_INT);  // PlayerAnimStand2Crouch / Crouch2Stand
@@ -367,7 +369,12 @@ void Player::update(const ActionInput& input, const PlayerSettings& settings, co
     yaw += yaw_step_;
 
     // Pitch recentring while walking (Player_Update, after Player_MonitorAir).
-    if (look_state_ >= 2 && look_state_ < 4) {
+    const int sub = int(substate);
+    const bool can_aim = (sub < 8 || sub > 12) && sub != 16;
+    const MouseLook mouse = input.mouse_look();
+    const bool mouse_aiming = mouse.moved() && can_aim && !input_frozen_ && !movement_frozen &&
+                              !matrix_driven() && !rope_camera();
+    if (!mouse_aiming && look_state_ >= 2 && look_state_ < 4) {
         const float step = (pitch_target_ - pitch) * 0.075f;
         if (substate != SubState::Walk || jump_state == 0) {
             pitch = std::clamp(pitch + step, -1.0f, 1.0f);
@@ -375,8 +382,14 @@ void Player::update(const ActionInput& input, const PlayerSettings& settings, co
         }
     }
     // Player_Aiming returns at once for substates 8..12 and 16 (flying, riding, driven).
-    const int sub = int(substate);
-    if ((sub < 8 || sub > 12) && sub != 16) aim(input, timing);
+    if (can_aim) aim(input, timing);
+    if (mouse_aiming) {
+        const float look_zoom = (body_flags & body::kZoomed) != 0 ? zoom : 1.0f;
+        yaw += mouse.yaw / look_zoom;
+        pitch += mouse.pitch / (kHalfPi * look_zoom);
+        aim_state_.cursor_x = aim_state_.cursor_y = 0.0f;
+        look_state_ = 1;
+    }
     pitch = std::clamp(pitch, -1.0f, 1.0f);   // Player_ViewClamping
 
     // The animation keeps the feet planted: obj+0x30 follows drops in collbody+0xCC vertically
@@ -436,7 +449,7 @@ void Player::collision_setup(FrameTiming timing) {
                             unsigned& pick, std::size_t& ignore) const {
      radius = 0.55f;
      if (substate == SubState::Dead || substate == SubState::DeadInWater) radius = std::min(h, 0.55f);
-     pick = 0;
+     pick = params_.health.damage.mode == GameMode::SinglePlayer ? pick::kIgnoreMaterials0D0E : 0;
      ignore = SIZE_MAX;
      if (substate == SubState::Crouch) {
          a = {base[0], base[1] + (0.1f - (h - 0.55f)), base[2]};
@@ -449,7 +462,7 @@ void Player::collision_setup(FrameTiming timing) {
          a = {base[0], base[1] + 0.275f, base[2]};
          b = {base[0], base[1] + (2.1f - h), base[2]};
          if (rope_.wire) ignore = rope_.wire->placement;
-         if (substate == SubState::Zipline) pick = 0x1C0;
+         if (substate == SubState::Zipline) pick |= 0x1C0;
      } else {
          const Vec3 up = orientation()[1];   // Mat_GetUp: the capsule follows a tilted (zero-G) body
          a = base + up * 0.275f;
@@ -465,6 +478,7 @@ void Player::resolve_collisions(const CollisionWorld& world) {
     q.radius = capsule_radius;
     q.pick = capsule_pick_;
     q.ignore = capsule_ignore_;
+    q.tracked_room = water.room;
     last_cylinder_ = world.cylinder(q);
     ObjectContacts contacts;
     if (object_world_) object_world_->collide(q, last_cylinder_, contacts);
@@ -481,7 +495,12 @@ void Player::resolve_collisions(const CollisionWorld& world) {
         return;
     }
     const Vec3 up = orientation()[1];
-    const FeetResult feet = world.feet_on_point(pos, result.b, up, stand_height, result.contact);
+    FeetResult feet = world.feet_on_point(pos, result.b, up, stand_height, result.contact,
+                                         q.pick & pick::kIgnoreMaterials0D0E);
+    if (const auto* moving = object_world_ ? object_world_->moving_meshes() : nullptr) {
+        auto platform = moving->feet_on_point(pos, result.b, up, stand_height, result.contact);
+        if (platform.ground && (!feet.ground || platform.ground->dist < feet.ground->dist)) feet = platform;
+    }
     // Player_FeetOnPoint's ray hits script solids too: with no static floor, a mover top
     // under the sole still grounds the player (the 4a lift platform has no static collision).
     const Vec3 sole = {pos[0] - up[0] * stand_height, pos[1] - up[1] * stand_height,
@@ -535,6 +554,8 @@ void Player::reset_motion(const Vec3& position, float new_yaw) {
     pos = position;
     yaw = new_yaw;
     pitch = 0.0f;
+    if (params_.crouch_body_height > 0 && substate == SubState::Crouch)
+        stand_height = applied_height_ = kStandingBodyHeight;
     substate = SubState::Walk;
     velocity = prev_velocity_ = fall_velocity = {};
     yaw_step_ = 0.0f;
@@ -577,7 +598,19 @@ void Player::stand_at(const Vec3& position, float new_yaw, const CollisionWorld&
     water.surfaced = true;
     // build_PointOnFloor from 0.1 above the marker (range 3), then 1.1 above the floor.
     const Vec3 probe = {position[0], position[1] + 0.1f, position[2]};
-    if (auto floor = world.point_on_floor(probe, 3.0f)) pos[1] = (*floor)[1] + 1.1f;
+    const unsigned floor_pick =
+        params_.health.damage.mode == GameMode::SinglePlayer ? pick::kIgnoreMaterials0D0E : 0;
+    const bool crouched_start = substate == SubState::Crouch && params_.crouch_body_height > 0;
+    if (crouched_start) applied_height_ = stand_height;
+    if (auto floor = world.point_on_floor(probe, 3.0f, {0, -1, 0}, floor_pick)) {
+        pos[1] = (*floor)[1] + (crouched_start ? stand_height : 1.1f);
+    } else if (auto above = world.point_on_floor({position[0], position[1] + 1.5f, position[2]}, 1.5f, {0, -1, 0},
+                                                 floor_pick)) {
+        // Nothing under the marker: 0700000b's start marker sits 0.7 below the terrace it belongs to,
+        // and Bond dropped through onto the fall volume beneath. [INFERENCE: how the original gets
+        // him onto that floor was not read; this looks for one up to 1.5 above the marker.]
+        pos[1] = (*above)[1] + (crouched_start ? stand_height : 1.1f);
+    }
     settled_pos = prev_pos_ = pos;
     water.room = rooms ? rooms->find(pos, world) : RoomMap::kNone;   // build_LinkToRoom
     water.room_from = pos;
@@ -605,7 +638,7 @@ void Player::update_camera(FrameTiming timing) {
     // Rand_FRand_MVar2 draws (one per axis), then one Rand_FRand decay draw.
     if (shake_ > 0.0f) {
         const float k = shake_ * timing.rec();
-        for (int a = 0; a < 3; ++a) shake_offset_[std::size_t(a)] += game_rng().mvar2(k, k);
+        for (float& offset : shake_offset_) offset = game_rng().mvar2(k, k);
         shake_ -= game_rng().frand(shake_ * 0.25f);
         if (shake_ < 0.0f) shake_ = 0.0f;
     } else {

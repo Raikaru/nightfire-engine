@@ -21,6 +21,7 @@ namespace {
 
 constexpr std::uint32_t kPageEndMission = 0x40000042, kPageNis = 0x4000000C, kPageCheatMedal = 0x4000004C,
                         kPageTweaks = 0x40000044, kPageTweaks2 = 0x40000046;
+constexpr std::uint32_t kLockKeypad = 0x40000021, kLockDigit = 0x100000BA, kLockReadout = 0x10000075;
 constexpr std::uint32_t kEndChoice = 0x100001A4;   // retry/current/base-map/quit radio
 constexpr std::uint32_t kMedalChoice = 0x1000021C;  // cheat medal radio
 constexpr std::uint32_t kNisList = 0x1000003E;      // NIS sequence list (C_NIS)
@@ -32,6 +33,7 @@ constexpr std::uint32_t kNisList = 0x1000003E;      // NIS sequence list (C_NIS)
 // The list takes the cursor on show (the page has no buttons to land on).
 bool Frontend::Impl::p_end_mission(ui::Control&, const ui::Msg& m) {
     if (m.type == kPageShown) {
+        send(0x10000184, kLabelSpriteFlags, 0x100);  // P_ENDMISSION shares the pause silhouette
         mgr->send_manager(kSelectControl, kEndChoice);
     } else if (m.type == kAccept) {
         const int choice = mgr->send(kEndChoice, kGetValue);
@@ -43,6 +45,25 @@ bool Frontend::Impl::p_end_mission(ui::Control&, const ui::Msg& m) {
         }
         closed = true;
     }
+    return true;
+}
+
+// The authored keypad uses ten copies of the same button control, with
+// the digit encoded in the control index.
+bool Frontend::Impl::p_lock_keypad(ui::Control&, const ui::Msg& m) {
+    if (m.type == kPageShown) {
+        keypad_digits.clear();
+        set_text(kLockReadout, "****");
+        mgr->send_manager(kSelectControl, kLockDigit);
+    } else if (m.type == kAccept && m.cb && m.cb->id == kLockDigit && m.cb->index <= 9 && keypad_digits.size() < 4) {
+        keypad_digits.push_back(char('0' + m.cb->index));
+        set_text(kLockReadout, keypad_digits + std::string(4 - keypad_digits.size(), '*'));
+        if (keypad_digits.size() == 4) closed = true;
+    } else if (m.type == kBack || m.type == kAlt) {
+        keypad_digits.clear();
+        closed = true;
+    }
+    if (closed) result.action = FrontendResult::Action::Resume;
     return true;
 }
 
@@ -141,6 +162,7 @@ bool Frontend::Impl::p_tweaks_cheat(ui::Control& c, const ui::Msg& m) {
 
 void Frontend::Impl::register_level_handlers() {
     handlers[kPageEndMission] = &Impl::p_end_mission;
+    handlers[kLockKeypad] = &Impl::p_lock_keypad;
     handlers[kPageNis] = &Impl::p_nis;
     handlers[kNisList] = &Impl::c_nis;
     handlers[kPageCheatMedal] = &Impl::p_cheat_medal;
